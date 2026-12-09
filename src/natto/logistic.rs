@@ -9,15 +9,191 @@
 
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
+use std::sync::Arc;
 
 use crate::stats::sigmoid;
 
-const MAX_ITER: usize = 100;
-const TOL: f64 = 1e-8;
+/// How a propensity is fitted: the ridge on every coefficient but the
+/// intercept, and Newton's iteration limit and stopping tolerance: a fit
+/// stops once a step changes the penalized log-likelihood by at most `tol`
+/// times `1 + |log-likelihood|`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LogitParams {
+    pub ridge: f64,
+    pub max_iter: usize,
+    pub tol: f64,
+}
+
+impl Default for LogitParams {
+    fn default() -> Self {
+        Self {
+            ridge: 1e-4,
+            max_iter: 100,
+            tol: 1e-10,
+        }
+    }
+}
+
+/// A propensity design: dense columns (intercept, standardized covariates),
+/// then one-hot factor columns (reference level dropped), stored as each
+/// row's column rather than as columns of zeros and ones. The dense block
+/// depends only on `W` and the rows, so designs that differ only in their
+/// factors share it. Newton's Hessian fills the factor blocks from per-level
+/// sums of the weights, and its dense block in f32: the Hessian only steers
+/// Newton's steps, while the linear predictor, gradient and likelihood stay
+/// f64, so the fit's fixed point is the f64 optimum.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Design {
+    dense: Arc<DMatrix<f64>>,
+    /// Per factor: each row's design column, 0 for the reference level (column
+    /// 0 is the intercept, never a factor column).
+    levels: Vec<Vec<u32>>,
+    ncols: usize,
+}
+
+#[cfg(test)]
+impl From<DMatrix<f64>> for Design {
+    /// Every column dense.
+    fn from(dense: DMatrix<f64>) -> Self {
+        Self::new(Arc::new(dense), &[], &[], &[])
+    }
+}
+
+impl Design {
+    /// The `dense` block, then a factor per `eta` column coded by its
+    /// `codings`, on the samples `rows` (the dense block's rows, in order).
+    pub fn new(
+        dense: Arc<DMatrix<f64>>,
+        codings: &[FactorCoding],
+        etas: &[Vec<f64>],
+        rows: &[usize],
+    ) -> Self {
+        let mut c = dense.ncols();
+        let levels = codings
+            .iter()
+            .zip(etas)
+            .map(|(f, e)| {
+                let off = c - 1;
+                c += f.ncols();
+                rows.iter()
+                    .map(|&i| match f.level(e[i]) {
+                        0 => 0,
+                        l => (off + l) as u32,
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            dense,
+            levels,
+            ncols: c,
+        }
+    }
+
+    pub fn nrows(&self) -> usize {
+        self.dense.nrows()
+    }
+
+    pub fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    /// The design as one dense matrix.
+    #[cfg(test)]
+    fn to_dense(&self) -> DMatrix<f64> {
+        let mut x = DMatrix::zeros(self.nrows(), self.ncols);
+        x.columns_mut(0, self.dense.ncols()).copy_from(&*self.dense);
+        for lv in &self.levels {
+            for (i, &c) in lv.iter().enumerate() {
+                if c > 0 {
+                    x[(i, c as usize)] = 1.0;
+                }
+            }
+        }
+        x
+    }
+
+    /// `X beta`.
+    pub fn linear_predictor(&self, beta: &DVector<f64>) -> DVector<f64> {
+        let pd = self.dense.ncols();
+        let mut eta = &*self.dense * beta.rows(0, pd);
+        for lv in &self.levels {
+            for (e, &c) in eta.iter_mut().zip(lv) {
+                if c > 0 {
+                    *e += beta[c as usize];
+                }
+            }
+        }
+        eta
+    }
+
+    /// `X' r`.
+    fn tr_mul(&self, r: &DVector<f64>) -> DVector<f64> {
+        let pd = self.dense.ncols();
+        let mut g = DVector::zeros(self.ncols);
+        g.rows_mut(0, pd).copy_from(&self.dense.tr_mul(r));
+        for lv in &self.levels {
+            for (&ri, &c) in r.iter().zip(lv) {
+                if c > 0 {
+                    g[c as usize] += ri;
+                }
+            }
+        }
+        g
+    }
+
+    /// `X' diag(w) X`, the dense block from `(sqrt(w) X)'(sqrt(w) X)` in f32
+    /// (`xw` a buffer the dense block's shape); the factor blocks from
+    /// per-level sums.
+    fn weighted_gram(&self, w: &DVector<f64>, xw: &mut DMatrix<f32>) -> DMatrix<f64> {
+        let pd = self.dense.ncols();
+        let mut h = DMatrix::zeros(self.ncols, self.ncols);
+        let sqrt_w = w.map(f64::sqrt);
+        for (mut out, x) in xw.column_iter_mut().zip(self.dense.column_iter()) {
+            for ((o, &xi), &s) in out.iter_mut().zip(x.iter()).zip(sqrt_w.iter()) {
+                *o = (xi * s) as f32;
+            }
+        }
+        h.view_mut((0, 0), (pd, pd))
+            .copy_from(&xw.tr_mul(xw).map(f64::from));
+        for (a, lv) in self.levels.iter().enumerate() {
+            // dense column × level: sum of w x over the level's rows
+            for (j, x) in self.dense.column_iter().enumerate() {
+                for ((&c, &wi), &xi) in lv.iter().zip(w.iter()).zip(x.iter()) {
+                    if c > 0 {
+                        h[(j, c as usize)] += wi * xi;
+                    }
+                }
+            }
+            // level × level: the levels of one factor are disjoint
+            for (&c, &wi) in lv.iter().zip(w.iter()) {
+                if c > 0 {
+                    h[(c as usize, c as usize)] += wi;
+                }
+            }
+            // level × a later factor's level (a larger column): sum of w over
+            // their joint rows
+            for lv2 in &self.levels[a + 1..] {
+                for ((&c, &c2), &wi) in lv.iter().zip(lv2).zip(w.iter()) {
+                    if c > 0 && c2 > 0 {
+                        h[(c as usize, c2 as usize)] += wi;
+                    }
+                }
+            }
+        }
+        // the factor blocks were filled above the diagonal: mirror them
+        for c in pd..self.ncols {
+            for r in 0..c {
+                h[(c, r)] = h[(r, c)];
+            }
+        }
+        h
+    }
+}
 
 /// Penalized Bernoulli log-likelihood and the linear predictor it used.
-fn log_lik(x: &DMatrix<f64>, y: &[f64], beta: &DVector<f64>, ridge: f64) -> (f64, DVector<f64>) {
-    let eta = x * beta;
+fn log_lik(x: &Design, y: &[f64], beta: &DVector<f64>, ridge: f64) -> (f64, DVector<f64>) {
+    let eta = x.linear_predictor(beta);
     let ll: f64 = eta
         .iter()
         .zip(y)
@@ -35,32 +211,47 @@ fn log_lik(x: &DMatrix<f64>, y: &[f64], beta: &DVector<f64>, ridge: f64) -> (f64
     (ll - 0.5 * ridge * pen, eta)
 }
 
-/// Fit `y ~ Bernoulli(sigmoid(x beta))`, `y` in {0, 1}. Column 0 of `x` is the
-/// intercept (not penalized). Returns `beta`.
-pub fn fit_logit(x: &DMatrix<f64>, y: &[f64], ridge: f64) -> DVector<f64> {
-    let (n, d) = x.shape();
+/// Fit `y ~ Bernoulli(sigmoid(x beta))`, `y` in {0, 1}, by Newton with step
+/// halving, as `params` say. Column 0 of `x` is the intercept (not
+/// penalized). Newton starts from `start` (its leading
+/// coefficients; the rest 0), such as the fit on the first columns of `x`, or
+/// else from the intercept-only fit. Returns `beta`.
+pub fn fit_logit(
+    x: &Design,
+    y: &[f64],
+    params: &LogitParams,
+    start: Option<&DVector<f64>>,
+) -> DVector<f64> {
+    let ridge = params.ridge;
+    let (n, d) = (x.nrows(), x.ncols());
     debug_assert_eq!(n, y.len());
 
-    // start from the intercept-only fit
-    let ybar = (y.iter().sum::<f64>() / n as f64).clamp(1e-4, 1.0 - 1e-4);
     let mut beta = DVector::zeros(d);
-    beta[0] = (ybar / (1.0 - ybar)).ln();
+    match start {
+        Some(b) => {
+            assert!(
+                b.len() <= d,
+                "a start of {} coefficients for {d} columns",
+                b.len()
+            );
+            beta.rows_mut(0, b.len()).copy_from(b)
+        }
+        None => {
+            let ybar = (y.iter().sum::<f64>() / n as f64).clamp(1e-4, 1.0 - 1e-4);
+            beta[0] = (ybar / (1.0 - ybar)).ln();
+        }
+    }
     let (mut ll, mut eta) = log_lik(x, y, &beta, ridge);
 
     let mut pen = DVector::from_element(d, ridge);
     pen[0] = 0.0;
-    let mut xw = x.clone();
+    let mut xw = DMatrix::zeros(n, x.dense.ncols());
 
-    for _ in 0..MAX_ITER {
+    for _ in 0..params.max_iter {
         let p = eta.map(sigmoid);
         let resid = DVector::from_iterator(n, y.iter().zip(p.iter()).map(|(yi, pi)| yi - pi));
-        let sqrt_w = p.map(|pi| (pi * (1.0 - pi)).max(1e-10).sqrt());
-        // X' diag(w) X as (sqrt(w) X)'(sqrt(w) X)
-        xw.copy_from(x);
-        for mut col in xw.column_iter_mut() {
-            col.component_mul_assign(&sqrt_w);
-        }
-        let mut hess = xw.tr_mul(&xw);
+        let wt = p.map(|pi| (pi * (1.0 - pi)).max(1e-10));
+        let mut hess = x.weighted_gram(&wt, &mut xw);
         let mut grad = x.tr_mul(&resid);
         for a in 0..d {
             grad[a] -= pen[a] * beta[a];
@@ -81,7 +272,7 @@ pub fn fit_logit(x: &DMatrix<f64>, y: &[f64], ridge: f64) -> DVector<f64> {
             let cand = &beta + &step * t;
             let (ll_new, eta_new) = log_lik(x, y, &cand, ridge);
             if ll_new.is_finite() && ll_new >= ll - 1e-12 {
-                improved = (ll_new - ll).abs() > TOL * (1.0 + ll_new.abs());
+                improved = (ll_new - ll).abs() > params.tol * (1.0 + ll_new.abs());
                 beta = cand;
                 ll = ll_new;
                 eta = eta_new;
@@ -105,7 +296,7 @@ pub struct FactorCoding {
 }
 
 #[inline]
-fn round6(x: f64) -> f64 {
+pub(crate) fn round6(x: f64) -> f64 {
     (x * 1e6).round() / 1e6
 }
 
@@ -148,7 +339,7 @@ impl FactorCoding {
 }
 
 /// Training and held-out rows of each cross-fitting fold, computed once.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Folds {
     pub train: Vec<Vec<usize>>,
     pub test: Vec<Vec<usize>>,
@@ -179,17 +370,16 @@ impl Folds {
     }
 }
 
-/// Propensity design for one variant: intercept, standardized numeric
-/// covariates `w`, then each `eta` column one-hot coded (reference dropped).
-/// Codings and standardization are learned from the training rows.
-pub struct DesignBuilder {
+/// The dense block of a propensity design: intercept and the numeric
+/// covariates `w`, standardized on the training rows; a constant covariate is
+/// left out.
+pub struct DenseCoding {
     w_mean: Vec<f64>,
     w_sd: Vec<f64>,
-    factors: Vec<FactorCoding>,
 }
 
-impl DesignBuilder {
-    pub fn learn(w: &DMatrix<f64>, etas: &[Vec<f64>], train: &[usize], max_levels: usize) -> Self {
+impl DenseCoding {
+    pub fn learn(w: &DMatrix<f64>, train: &[usize]) -> Self {
         let ntr = train.len().max(1) as f64;
         let (w_mean, w_sd) = w
             .column_iter()
@@ -199,85 +389,123 @@ impl DesignBuilder {
                 (m, if s > 1e-12 { s } else { 0.0 })
             })
             .unzip();
-        let factors = etas
-            .iter()
-            .map(|e| FactorCoding::learn(train.iter().map(|&i| e[i]), max_levels))
-            .collect();
-        Self {
-            w_mean,
-            w_sd,
-            factors,
-        }
+        Self { w_mean, w_sd }
     }
 
-    pub fn ncols(&self) -> usize {
-        1 + self.w_sd.iter().filter(|&&s| s > 0.0).count()
-            + self.factors.iter().map(FactorCoding::ncols).sum::<usize>()
-    }
-
-    /// Design rows for samples `rows`, in order.
-    pub fn build(&self, w: &DMatrix<f64>, etas: &[Vec<f64>], rows: &[usize]) -> DMatrix<f64> {
-        let mut x = DMatrix::zeros(rows.len(), self.ncols());
-        for (r, &i) in rows.iter().enumerate() {
-            x[(r, 0)] = 1.0;
-            let mut c = 1;
-            for (k, (&m, &s)) in self.w_mean.iter().zip(&self.w_sd).enumerate() {
-                if s > 0.0 {
-                    x[(r, c)] = (w[(i, k)] - m) / s;
-                    c += 1;
+    /// The block's rows for samples `rows`, in order.
+    pub fn build(&self, w: &DMatrix<f64>, rows: &[usize]) -> DMatrix<f64> {
+        let pd = 1 + self.w_sd.iter().filter(|&&s| s > 0.0).count();
+        let mut dense = DMatrix::zeros(rows.len(), pd);
+        dense.column_mut(0).fill(1.0);
+        let mut c = 1;
+        for (k, (&m, &s)) in self.w_mean.iter().zip(&self.w_sd).enumerate() {
+            if s > 0.0 {
+                for (r, &i) in rows.iter().enumerate() {
+                    dense[(r, c)] = (w[(i, k)] - m) / s;
                 }
-            }
-            for (f, e) in self.factors.iter().zip(etas) {
-                let lv = f.level(e[i]);
-                if lv > 0 {
-                    x[(r, c + lv - 1)] = 1.0;
-                }
-                c += f.ncols();
+                c += 1;
             }
         }
-        x
+        dense
     }
 }
 
+/// The propensity designs of every fold, on its training and its test rows,
+/// for one set of covariates: built once, shared by every exposure fitted on
+/// those covariates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoldDesigns {
+    folds: Arc<Folds>,
+    designs: Vec<(Design, Design)>,
+}
+
+impl FoldDesigns {
+    /// Each fold's `[1, W]` design, standardized on its training rows.
+    pub fn new(w: &DMatrix<f64>, folds: Arc<Folds>) -> Self {
+        let designs = folds
+            .train
+            .par_iter()
+            .zip(&folds.test)
+            .map(|(train, test)| {
+                let coding = DenseCoding::learn(w, train);
+                let design =
+                    |rows: &[usize]| Design::new(Arc::new(coding.build(w, rows)), &[], &[], rows);
+                (design(train), design(test))
+            })
+            .collect();
+        Self { folds, designs }
+    }
+
+    /// These designs with each `eta` column added as a factor, coded on each
+    /// fold's training rows. The dense blocks are shared, not copied.
+    pub fn with_etas(&self, etas: &[Vec<f64>], max_levels: usize) -> Self {
+        let designs = self
+            .designs
+            .iter()
+            .zip(&self.folds.train)
+            .zip(&self.folds.test)
+            .map(|(((xtr, xte), train), test)| {
+                let codings: Vec<FactorCoding> = etas
+                    .iter()
+                    .map(|e| FactorCoding::learn(train.iter().map(|&i| e[i]), max_levels))
+                    .collect();
+                (
+                    Design::new(xtr.dense.clone(), &codings, etas, train),
+                    Design::new(xte.dense.clone(), &codings, etas, test),
+                )
+            })
+            .collect();
+        Self {
+            folds: self.folds.clone(),
+            designs,
+        }
+    }
+
+    pub fn folds(&self) -> &Folds {
+        &self.folds
+    }
+}
+
+/// One exposure's cross-fitted propensities, and each fold's coefficients.
+pub struct CrossFit {
+    pub e: Vec<f64>,
+    pub coef: Vec<DVector<f64>>,
+}
+
 /// Cross-fitted propensities `Pr(A_i = 1 | covariates)` of several binary
-/// exposures sharing one set of covariates (the cuts of one variant). Each
-/// fold's design is built once and reused by every exposure; folds run in
-/// parallel. `None` exposures are skipped (and return `None`).
+/// exposures sharing one set of covariates (the cuts of one variant), on the
+/// fold `designs`; an exposure's folds run in parallel, each fit started from
+/// its `starts` (per fold; see [`fit_logit`]). `None` exposures are skipped
+/// (and return `None`).
 pub fn crossfit_propensities<const K: usize>(
     exposures: [Option<&[bool]>; K],
-    w: &DMatrix<f64>,
-    etas: &[Vec<f64>],
-    folds: &Folds,
-    max_levels: usize,
-    ridge: f64,
-) -> [Option<Vec<f64>>; K] {
-    let n = w.nrows();
-    let per_fold: Vec<[Option<Vec<f64>>; K]> = (0..folds.len())
-        .into_par_iter()
-        .map(|f| {
-            let (train, test) = (&folds.train[f], &folds.test[f]);
-            let builder = DesignBuilder::learn(w, etas, train, max_levels);
-            let xtr = builder.build(w, etas, train);
-            let xte = builder.build(w, etas, test);
-            exposures.map(|a| {
-                a.map(|a| {
-                    let ytr: Vec<f64> = train.iter().map(|&i| a[i] as u8 as f64).collect();
-                    let beta = fit_logit(&xtr, &ytr, ridge);
-                    (&xte * beta).iter().map(|&t| sigmoid(t)).collect()
-                })
-            })
-        })
-        .collect();
+    starts: [Option<&[DVector<f64>]>; K],
+    designs: &FoldDesigns,
+    params: &LogitParams,
+) -> [Option<CrossFit>; K] {
+    let folds = designs.folds();
+    let n: usize = folds.test.iter().map(Vec::len).sum();
     std::array::from_fn(|c| {
-        exposures[c].map(|_| {
+        exposures[c].map(|a| {
+            let fits: Vec<(Vec<f64>, DVector<f64>)> = (0..folds.len())
+                .into_par_iter()
+                .map(|f| {
+                    let (xtr, xte) = &designs.designs[f];
+                    let ytr: Vec<f64> = folds.train[f].iter().map(|&i| f64::from(a[i])).collect();
+                    let beta = fit_logit(xtr, &ytr, params, starts[c].map(|s| &s[f]));
+                    let pred = xte.linear_predictor(&beta).map(sigmoid).data.into();
+                    (pred, beta)
+                })
+                .collect();
             let mut e = vec![0.0; n];
-            for (f, preds) in per_fold.iter().enumerate() {
-                let pred = preds[c].as_ref().expect("fitted exposure");
-                for (&i, &v) in folds.test[f].iter().zip(pred) {
+            let mut coef = Vec::with_capacity(folds.len());
+            for (test, (pred, beta)) in folds.test.iter().zip(fits) {
+                for (&i, v) in test.iter().zip(pred) {
                     e[i] = v;
                 }
+                coef.push(beta);
             }
-            e
+            CrossFit { e, coef }
         })
     })
 }
@@ -285,6 +513,16 @@ pub fn crossfit_propensities<const K: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One design on `rows`, its codings learned from the same rows.
+    fn design(w: &DMatrix<f64>, etas: &[Vec<f64>], rows: &[usize]) -> Design {
+        let dense = Arc::new(DenseCoding::learn(w, rows).build(w, rows));
+        let codings: Vec<FactorCoding> = etas
+            .iter()
+            .map(|e| FactorCoding::learn(rows.iter().map(|&i| e[i]), 8))
+            .collect();
+        Design::new(dense, &codings, etas, rows)
+    }
 
     #[test]
     fn saturated_factor_matches_group_frequencies() {
@@ -294,15 +532,88 @@ mod tests {
         let w = DMatrix::<f64>::zeros(12, 0);
         let etas = vec![groups.to_vec()];
         let all: Vec<usize> = (0..12).collect();
-        let b = DesignBuilder::learn(&w, &etas, &all, 8);
-        assert_eq!(b.ncols(), 3);
-        let x = b.build(&w, &etas, &all);
-        let beta = fit_logit(&x, &a, 0.0);
+        let x = design(&w, &etas, &all);
+        assert_eq!(x.ncols(), 3);
+        let beta = fit_logit(
+            &x,
+            &a,
+            &LogitParams {
+                ridge: 0.0,
+                ..LogitParams::default()
+            },
+            None,
+        );
         let expect = [0.25, 0.5, 0.75];
-        for (i, t) in (&x * beta).iter().enumerate() {
+        for (i, t) in x.linear_predictor(&beta).iter().enumerate() {
             let e = expect[groups[i] as usize];
             assert!((sigmoid(*t) - e).abs() < 1e-5, "row {i}");
         }
+    }
+
+    #[test]
+    fn factor_columns_by_level_fit_as_dense_one_hot_columns() {
+        // intercept, two covariates and two factors (as two selected effects'
+        // predictions enter), with propensities from about 0.03 to 0.9
+        use rand::SeedableRng;
+        use rand_distr::{Distribution, StandardNormal, Uniform};
+        let n = 1500;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        let w = DMatrix::from_fn(n, 2, |_, _| StandardNormal.sample(&mut rng));
+        let etas = vec![
+            (0..n).map(|i| (i % 4) as f64 * 0.25).collect::<Vec<f64>>(),
+            (0..n)
+                .map(|i| ((i / 4) % 3) as f64 * -0.1)
+                .collect::<Vec<f64>>(),
+        ];
+        let u = Uniform::new(0.0, 1.0).unwrap();
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                let t =
+                    [-3.5, -1.0, 0.5, 2.2][i % 4] + [0.0, 0.8, -0.6][(i / 4) % 3] + 0.4 * w[(i, 0)]
+                        - 0.3 * w[(i, 1)];
+                f64::from(u.sample(&mut rng) < sigmoid(t))
+            })
+            .collect();
+        let all: Vec<usize> = (0..n).collect();
+        let x = design(&w, &etas, &all);
+        assert_eq!(x.ncols(), 3 + 3 + 2);
+        let dense = Design::from(x.to_dense());
+        let structured = fit_logit(&x, &y, &LogitParams::default(), None);
+        let reference = fit_logit(&dense, &y, &LogitParams::default(), None);
+        // equal up to the f32 Hessian's rounding
+        let e = |b: &DVector<f64>| dense.linear_predictor(b).map(sigmoid);
+        let diff = (e(&structured) - e(&reference)).amax();
+        assert!(diff < 1e-6, "max |e| difference {diff:e}");
+        let eta_diff = (x.linear_predictor(&structured) - x.to_dense() * &structured).amax();
+        assert!(eta_diff < 1e-12, "{eta_diff:e}");
+    }
+
+    #[test]
+    fn a_warm_start_from_a_narrower_design_reaches_the_cold_optimum() {
+        // round 1's [1, W] coefficients start a later round's fit, whose
+        // factor columns start at 0
+        use rand::SeedableRng;
+        use rand_distr::{Distribution, StandardNormal, Uniform};
+        let n = 1200;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+        let w = DMatrix::from_fn(n, 3, |_, _| StandardNormal.sample(&mut rng));
+        let etas = vec![(0..n).map(|i| (i % 5) as f64 * 0.2).collect::<Vec<f64>>()];
+        let u = Uniform::new(0.0, 1.0).unwrap();
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = [-3.0, -1.5, 0.0, 1.0, 2.5][i % 5] + 0.5 * w[(i, 0)] - 0.4 * w[(i, 2)];
+                f64::from(u.sample(&mut rng) < sigmoid(t))
+            })
+            .collect();
+        let all: Vec<usize> = (0..n).collect();
+        let narrow = design(&w, &[], &all);
+        let wide = design(&w, &etas, &all);
+        let start = fit_logit(&narrow, &y, &LogitParams::default(), None);
+        let warm = fit_logit(&wide, &y, &LogitParams::default(), Some(&start));
+        let cold = fit_logit(&wide, &y, &LogitParams::default(), None);
+        let e = |b: &DVector<f64>| wide.linear_predictor(b).map(sigmoid);
+        let diff = (e(&warm) - e(&cold)).amax();
+        assert!(diff < 1e-6, "max |e| difference {diff:e}");
     }
 
     #[test]

@@ -5,6 +5,7 @@ use fqtl_rs::io::parquet::{write_table, Column};
 use fqtl_rs::io::plink::BedReader;
 use fqtl_rs::io::results::{write_parameters, write_variant_results};
 use fqtl_rs::linalg::dmatrix::subset_columns;
+use fqtl_rs::natto::logistic::LogitParams;
 use fqtl_rs::natto::rounds::{bonferroni_cutoff, NUM_CUTS};
 use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
 use fqtl_rs::summary_stats::pipeline::{
@@ -119,6 +120,22 @@ pub struct FitNattoArgs {
 
     #[arg(
         long,
+        default_value_t = LogitParams::default().max_iter,
+        help_heading = "NATTO",
+        help = "Newton iterations a propensity fit takes at most"
+    )]
+    pub propensity_num_iterations: usize,
+
+    #[arg(
+        long,
+        default_value_t = LogitParams::default().tol,
+        help_heading = "NATTO",
+        help = "Propensity fits stop once a Newton step changes the penalized log-likelihood by at most this times 1 + |log-likelihood|"
+    )]
+    pub propensity_tol: f64,
+
+    #[arg(
+        long,
         default_value_t = 0,
         help_heading = "NATTO",
         help = "Backfitting sweeps after the forward rounds (0 = off); stops early when credible sets settle"
@@ -194,6 +211,8 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
         prior_sd_ratio: args.prior_sd_ratio,
         min_arm: args.min_arm,
         max_eta_levels: args.max_eta_levels,
+        propensity_max_iter: args.propensity_num_iterations,
+        propensity_tol: args.propensity_tol,
         seed: args.rng.seed,
         backfit_sweeps: args.backfit_sweeps,
         ..NattoParams::default()
