@@ -73,8 +73,11 @@ pub struct RoundStats {
     /// ABF-weighted effect of the cuts and its IJ se.
     pub theta: Vec<f64>,
     pub se: Vec<f64>,
-    /// Joint Wald z of the cuts, with the sign of `theta` (not `theta / se`).
+    /// `theta / se` (0 where the variance is degenerate); anti-conservative
+    /// under the null, as the weights favour the cut with the larger |z|.
     pub z: Vec<f64>,
+    /// Joint Wald z of the cuts, with the sign of `theta`: the selection z.
+    pub z_wald: Vec<f64>,
     /// `[cut][variant]`; NaN where the cut was dropped.
     pub theta_cut: [Vec<f64>; NUM_CUTS],
     pub se_cut: [Vec<f64>; NUM_CUTS],
@@ -189,7 +192,7 @@ impl Ctx<'_> {
 
     /// Single-effect selection from a round's z-scores.
     fn select(&self, stats: &RoundStats, prior: &[f64]) -> Effect {
-        let alpha = softmax_alpha(&stats.z, prior);
+        let alpha = softmax_alpha(&stats.z_wald, prior);
         let cs = credible_set(&alpha, self.params.coverage);
         let pred = Prediction::new(self.g, &alpha, &stats.theta);
         Effect { alpha, cs, pred }
@@ -401,7 +404,7 @@ fn prior_excluding<'a>(p: usize, effects: impl Iterator<Item = &'a Effect>) -> V
 /// Largest |z| among selectable variants (0 if none, below any cutoff).
 fn max_selectable_z(stats: &RoundStats) -> f64 {
     stats
-        .z
+        .z_wald
         .iter()
         .zip(&stats.selectable)
         .filter(|(_, &s)| s)
@@ -472,7 +475,11 @@ fn round_stats(fits: &[VariantFit], prior: &[f64]) -> RoundStats {
     RoundStats {
         theta: fits.iter().map(|f| f.agg.theta).collect(),
         se: fits.iter().map(|f| f.agg.var.sqrt()).collect(),
-        z: fits.iter().map(|f| f.agg.z).collect(),
+        z: fits
+            .iter()
+            .map(|f| z_score(f.agg.theta, f.agg.var))
+            .collect(),
+        z_wald: fits.iter().map(|f| f.agg.z_wald).collect(),
         theta_cut: std::array::from_fn(|c| per_cut(c, &|ct| ct.theta)),
         se_cut: std::array::from_fn(|c| per_cut(c, &|ct| ct.ij_var().sqrt())),
         z_cut: std::array::from_fn(|c| per_cut(c, &|ct| z_score(ct.theta, ct.ij_var()))),

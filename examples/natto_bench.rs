@@ -122,7 +122,7 @@ fn main() {
             };
             let run = |w: &DMatrix<f64>, prm: &NattoParams| -> Fit {
                 let res = fit_natto(&sim.y, &g, w, prm).unwrap();
-                let z1 = res.first().z.clone();
+                let z1 = res.first().z_wald.clone();
                 (res.pip, z1)
             };
             let susie = |pip: Vec<f64>| (pip, vec![f64::NAN; p]);
