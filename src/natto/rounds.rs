@@ -3,8 +3,9 @@
 //! Algorithm 1 of the chickpea paper for 0/1/2 dosages. Each variant is two
 //! binary exposures (cuts `G >= 1` and `G >= 2`); each cut's effect is a Hájek
 //! contrast (AIPW with constant arm regressions) of potential-outcome means with
-//! its own cross-fitted logistic propensity; the two cuts are merged by ABF
-//! weights into one z; a single-effect softmax selects one variant per round;
+//! its own cross-fitted logistic propensity; the two cuts are merged into one
+//! effect by ABF weights and tested jointly by a Wald z; a single-effect
+//! softmax selects one variant per round;
 //! and the selection re-enters only the *propensity* models of the other
 //! variants, as the confounder `eta_j = sum_{k != j} alpha_k theta_k G_k`. The
 //! outcome is never residualized.
@@ -69,8 +70,10 @@ impl Default for NattoParams {
 /// Estimates of one round, per variant.
 #[derive(Debug, Clone)]
 pub struct RoundStats {
+    /// ABF-weighted effect of the cuts and its IJ se.
     pub theta: Vec<f64>,
     pub se: Vec<f64>,
+    /// Joint Wald z of the cuts, with the sign of `theta` (not `theta / se`).
     pub z: Vec<f64>,
     /// `[cut][variant]`; NaN where the cut was dropped.
     pub theta_cut: [Vec<f64>; NUM_CUTS],
