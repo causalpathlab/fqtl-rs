@@ -8,9 +8,8 @@
 use anyhow::Result;
 use fqtl_rs::engine::candle_core::{DType, Device, Tensor};
 use fqtl_rs::linalg::traits::MatOps;
-use fqtl_rs::summary_stats::pipeline::BlockFitResult;
 use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviSusieParams};
-use fqtl_rs::susie::{fit_block_sgvb, ModelType, SgvbFitParams};
+use fqtl_rs::susie::{fit_block_sgvb, BlockFitResult, ModelType, SgvbFitParams};
 use nalgebra::DMatrix;
 use rand::prelude::*;
 use rand_distr::Normal;

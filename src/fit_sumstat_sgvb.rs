@@ -10,11 +10,11 @@ use fqtl_rs::summary_stats::pipeline::{
     estimate_adaptive_prior_vars, parse_prior_vars, read_sumstat_input, write_sumstat_output,
     CommonSumstatArgs,
 };
-use fqtl_rs::summary_stats::pipeline::{BlockFitResult, RssParams};
 use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::susie::rss::{refine_high_pip_variants, RefinementInput, RefinementParams};
 use fqtl_rs::susie::{
-    fit_block_rss, BlockFitResultDetailed, ComputeDevice, ModelType, PriorType, SgvbFitParams,
+    fit_block_rss, BlockFitResult, BlockFitResultDetailed, ComputeDevice, ModelType, PriorType,
+    RssParams, SgvbFitParams,
 };
 
 #[derive(Args, Debug, Clone)]

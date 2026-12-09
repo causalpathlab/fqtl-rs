@@ -381,7 +381,7 @@ mod tests {
     use crate::linalg::traits::SampleOps;
 
     #[test]
-    fn test_create_uniform_blocks() {
+    fn test_compute_uniform_ld_blocks() {
         let positions: Vec<u64> = (0..100).map(|i| i * 1000).collect();
         let chromosomes: Vec<Box<str>> = vec![Box::from("chr1"); 100];
         let blocks = compute_uniform_ld_blocks(100, 25, &positions, &chromosomes);

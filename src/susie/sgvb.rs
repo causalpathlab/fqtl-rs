@@ -463,8 +463,6 @@ pub(crate) fn local_reparam_with_design<V: VariationalDistribution, P: Analytica
     Ok(LocalReparamSample { eta, kl })
 }
 
-// Re-export shared types that were moved to summary_stats::pipeline
-
 /// Fit a fine-mapping model for a single LD block.
 pub fn fit_block_sgvb(
     x_block: &DMatrix<f32>,

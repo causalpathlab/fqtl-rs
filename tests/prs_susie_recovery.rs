@@ -14,13 +14,14 @@ use anyhow::Result;
 use fqtl_rs::engine::candle_core::Device;
 use fqtl_rs::linalg::traits::{ConvertMatOps, MatOps, SampleOps};
 use fqtl_rs::simulation::sample_cell_type_genetic_effects;
-use fqtl_rs::summary_stats::pipeline::{BlockFitResult, RssParams};
 use fqtl_rs::summary_stats::polygenic_score::{
     compute_all_polygenic_scores_ridge, compute_block_polygenic_scores_ridge,
 };
 use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviSusieParams};
-use fqtl_rs::susie::{fit_block_rss, fit_block_sgvb, ModelType, SgvbFitParams};
+use fqtl_rs::susie::{
+    fit_block_rss, fit_block_sgvb, BlockFitResult, ModelType, RssParams, SgvbFitParams,
+};
 use nalgebra::DMatrix;
 use rand::prelude::*;
 use rand_distr::Normal;

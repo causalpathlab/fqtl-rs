@@ -6,7 +6,6 @@ use log::info;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 
-use fqtl_rs::summary_stats::pipeline::BlockFitResult;
 use fqtl_rs::summary_stats::pipeline::{
     estimate_adaptive_prior_vars, parse_prior_vars, read_sumstat_input, report_top_hits,
     write_sumstat_output, CommonSumstatArgs,
@@ -14,7 +13,9 @@ use fqtl_rs::summary_stats::pipeline::{
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
 use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::susie::prs::fit_block_cavi;
-use fqtl_rs::susie::{fit_block_sgvb, ComputeDevice, ModelType, PriorType, SgvbFitParams};
+use fqtl_rs::susie::{
+    fit_block_sgvb, BlockFitResult, ComputeDevice, ModelType, PriorType, SgvbFitParams,
+};
 
 /// SuSiE inference method for the fine-mapping step.
 #[derive(ValueEnum, Clone, Debug, PartialEq)]
@@ -252,7 +253,7 @@ pub fn fit_prs_susie(args: &FitPrsSusieArgs) -> Result<()> {
     Ok(())
 }
 
-/// Build SGVB SgvbFitParams from CLI args.
+/// Build `SgvbFitParams` from CLI args.
 fn build_sgvb_config(
     args: &FitPrsSusieArgs,
     prior_vars: &[f32],

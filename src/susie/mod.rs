@@ -11,6 +11,8 @@ pub mod prs;
 pub mod rss;
 pub mod sgvb;
 
+// The per-block result and RSS settings these fitters take and return.
+pub use crate::summary_stats::pipeline::{BlockFitResult, RssParams};
 pub use mcmc::{McmcFitParams, McmcPriorType, McmcSampler};
 pub use rss::fit_block_rss;
 pub use sgvb::{
