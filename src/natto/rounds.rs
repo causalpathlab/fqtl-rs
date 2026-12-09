@@ -148,7 +148,8 @@ struct Effect {
 
 struct VariantFit {
     agg: Aggregate,
-    cuts: [Option<Contrast>; NUM_CUTS],
+    /// `(theta, IJ variance)` per cut; the influence functions are not kept.
+    cuts: [Option<(f64, f64)>; NUM_CUTS],
 }
 
 /// Exposure of cut `c` (0-based): `G >= c + 1`.
@@ -157,74 +158,194 @@ pub fn exposed(g: f64, cut: usize) -> bool {
     g >= cut as f64 + 0.5
 }
 
-/// Inputs shared by every variant's fit in a round.
-struct Ctx<'a> {
-    y: &'a [f64],
+/// The outcome-free part of a fit on one set of samples: dosages, confounders,
+/// folds, usable cuts and propensities. Shared by every trait fitted together.
+struct Shared<'a> {
     g: &'a DMatrix<f64>,
     w: &'a DMatrix<f64>,
-    folds: &'a Folds,
-    cut_ok: &'a [[bool; NUM_CUTS]],
-    /// ABF prior variance.
-    w0: f64,
+    folds: Folds,
+    cut_ok: Vec<[bool; NUM_CUTS]>,
+    cutoff: f64,
     params: &'a NattoParams,
 }
 
-impl Ctx<'_> {
-    fn col(&self, j: usize) -> &[f64] {
-        let n = self.g.nrows();
-        &self.g.as_slice()[j * n..(j + 1) * n]
+impl<'a> Shared<'a> {
+    fn new(g: &'a DMatrix<f64>, w: &'a DMatrix<f64>, params: &'a NattoParams) -> Self {
+        let (n, p) = g.shape();
+        let cutoff = params.cutoff.unwrap_or_else(|| {
+            Normal::new(0.0, 1.0)
+                .expect("standard normal")
+                .inverse_cdf(1.0 - 0.05 / (2.0 * p as f64))
+        });
+        let mut label: Vec<usize> = (0..n).map(|i| i % params.num_folds).collect();
+        label.shuffle(&mut StdRng::seed_from_u64(params.seed));
+        let folds = Folds::new(&label, params.num_folds);
+        let cut_ok = (0..p)
+            .map(|j| usable_cuts(dosages(g, j), &folds, params.min_arm))
+            .collect();
+        Self {
+            g,
+            w,
+            folds,
+            cut_ok,
+            cutoff,
+            params,
+        }
     }
 
+    fn col(&self, j: usize) -> &[f64] {
+        dosages(self.g, j)
+    }
+
+    /// Exposure of each usable cut of variant `j`.
+    fn arms(&self, j: usize) -> [Option<Vec<bool>>; NUM_CUTS] {
+        let g_j = self.col(j);
+        std::array::from_fn(|c| {
+            self.cut_ok[j][c].then(|| g_j.iter().map(|&g| exposed(g, c)).collect())
+        })
+    }
+
+    /// Cross-fitted propensity of each cut given `W` and the `etas`, clipped.
+    fn propensities(
+        &self,
+        arms: &[Option<Vec<bool>>; NUM_CUTS],
+        etas: &[Vec<f64>],
+    ) -> [Option<Vec<f64>>; NUM_CUTS] {
+        let clip = self.params.clip;
+        crossfit_propensities(
+            arms.each_ref().map(|a| a.as_deref()),
+            self.w,
+            etas,
+            &self.folds,
+            self.params.max_eta_levels,
+            self.params.ridge,
+        )
+        .map(|e| e.map(|e| e.iter().map(|v| v.clamp(clip, 1.0 - clip)).collect()))
+    }
+}
+
+/// Variant `j`'s dosages (column-major: one contiguous slice).
+fn dosages(g: &DMatrix<f64>, j: usize) -> &[f64] {
+    let n = g.nrows();
+    &g.as_slice()[j * n..(j + 1) * n]
+}
+
+/// One trait's outcome on its observed samples.
+struct Outcome {
+    /// Observed values, in sample order.
+    y: Vec<f64>,
+    /// Indices of the observed samples; `None` when every sample is observed.
+    obs: Option<Vec<usize>>,
+    /// ABF prior variance.
+    w0: f64,
+}
+
+impl Outcome {
+    /// `y` has one value per sample, NaN where missing.
+    fn new(y: &[f64], params: &NattoParams) -> Result<Self> {
+        ensure!(
+            y.iter().all(|v| v.is_finite() || v.is_nan()),
+            "outcome has infinite values"
+        );
+        let obs: Vec<usize> = (0..y.len()).filter(|&i| !y[i].is_nan()).collect();
+        let min = 2 * params.num_folds;
+        ensure!(
+            obs.len() >= min,
+            "only {} observed values, need at least {min}",
+            obs.len()
+        );
+        let y_obs: Vec<f64> = obs.iter().map(|&i| y[i]).collect();
+        let (_, ysd) = mean_sd(&y_obs);
+        ensure!(ysd > 0.0, "outcome is constant");
+        Ok(Self {
+            y: y_obs,
+            obs: (obs.len() < y.len()).then_some(obs),
+            w0: (params.prior_sd_ratio * ysd).powi(2),
+        })
+    }
+
+    /// Both cut contrasts of one variant on the observed samples, and their
+    /// aggregate.
+    fn fit(
+        &self,
+        arms: &[Option<Vec<bool>>; NUM_CUTS],
+        props: &[Option<Vec<f64>>; NUM_CUTS],
+    ) -> VariantFit {
+        let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
+            let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
+            // No arm regressions: the Hájek contrast. A cross-fitted linear ridge
+            // mu_a(W) was benchmarked and rejected (with a nonlinear W -> Y and an
+            // imperfect propensity it inflated null z and doubled false
+            // selections); the slot is kept for a non-parametric learner.
+            Some(match &self.obs {
+                None => estimate_aipw(&self.y, a, e, None),
+                Some(obs) => {
+                    let a: Vec<bool> = obs.iter().map(|&i| a[i]).collect();
+                    let e: Vec<f64> = obs.iter().map(|&i| e[i]).collect();
+                    estimate_aipw(&self.y, &a, &e, None)
+                }
+            })
+        });
+        let agg = aggregate(&cuts.each_ref().map(Option::as_ref), self.w0);
+        VariantFit {
+            agg,
+            cuts: cuts.map(|c| c.map(|c| (c.theta, c.ij_var()))),
+        }
+    }
+}
+
+/// One trait's rounds.
+struct Ctx<'a> {
+    shared: &'a Shared<'a>,
+    out: &'a Outcome,
+}
+
+impl Ctx<'_> {
     /// Estimate every variant with the given effects' predictions (own term
     /// left out) as extra propensity confounders.
     fn round(&self, preds: &[&Prediction], prior: &[f64]) -> RoundStats {
-        let p = self.g.ncols();
-        let fits: Vec<VariantFit> = (0..p)
+        let sh = self.shared;
+        let fits: Vec<VariantFit> = (0..sh.g.ncols())
             .into_par_iter()
             .map(|j| {
-                let g_j = self.col(j);
+                let g_j = sh.col(j);
                 let etas: Vec<Vec<f64>> = preds.iter().map(|pr| pr.without(j, g_j)).collect();
-                self.fit_variant(j, &etas)
+                let arms = sh.arms(j);
+                self.out.fit(&arms, &sh.propensities(&arms, &etas))
             })
             .collect();
         round_stats(&fits, prior)
     }
 
-    /// Single-effect selection from a round's z-scores.
+    /// Single-effect selection from a round's Wald z-scores.
     fn select(&self, stats: &RoundStats, prior: &[f64]) -> Effect {
         let alpha = softmax_alpha(&stats.z_wald, prior);
-        let cs = credible_set(&alpha, self.params.coverage);
-        let pred = Prediction::new(self.g, &alpha, &stats.theta);
+        let cs = credible_set(&alpha, self.shared.params.coverage);
+        let pred = Prediction::new(self.shared.g, &alpha, &stats.theta);
         Effect { alpha, cs, pred }
     }
+}
 
-    fn fit_variant(&self, j: usize, etas: &[Vec<f64>]) -> VariantFit {
-        let g_j = self.col(j);
-        let cut_ok = self.cut_ok[j];
-        let arms: [Option<Vec<bool>>; NUM_CUTS] = std::array::from_fn(|c| {
-            cut_ok[c].then(|| g_j.iter().map(|&g| exposed(g, c)).collect())
-        });
-        let props = crossfit_propensities(
-            arms.each_ref().map(|a| a.as_deref()),
-            self.w,
-            etas,
-            self.folds,
-            self.params.max_eta_levels,
-            self.params.ridge,
-        );
-        let clip = self.params.clip;
-        let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
-            let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
-            let e: Vec<f64> = e.iter().map(|v| v.clamp(clip, 1.0 - clip)).collect();
-            // No arm regressions: the Hájek contrast. A cross-fitted linear ridge
-            // mu_a(W) was benchmarked and rejected (with a nonlinear W -> Y and an
-            // imperfect propensity it inflated null z and doubled false
-            // selections); the slot is kept for a non-parametric learner.
-            Some(estimate_aipw(self.y, a, &e, None))
-        });
-        let agg = aggregate(&cuts.each_ref().map(Option::as_ref), self.w0);
-        VariantFit { agg, cuts }
+/// Round 1 of every trait: no selections yet, so each variant's propensities
+/// depend on `W` only and are fitted once for all traits.
+fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> Vec<RoundStats> {
+    let p = shared.g.ncols();
+    let per_variant: Vec<Vec<VariantFit>> = (0..p)
+        .into_par_iter()
+        .map(|j| {
+            let arms = shared.arms(j);
+            let props = shared.propensities(&arms, &[]);
+            outs.iter().map(|o| o.fit(&arms, &props)).collect()
+        })
+        .collect();
+    let mut by_trait: Vec<Vec<VariantFit>> = outs.iter().map(|_| Vec::with_capacity(p)).collect();
+    for fits in per_variant {
+        for (t, f) in fits.into_iter().enumerate() {
+            by_trait[t].push(f);
+        }
     }
+    let prior = prior_excluding(p, std::iter::empty());
+    by_trait.iter().map(|f| round_stats(f, &prior)).collect()
 }
 
 /// Which cuts have at least `min_arm` samples in both arms of every training fold.
@@ -252,8 +373,9 @@ fn softmax_alpha(z: &[f64], prior: &[f64]) -> Vec<f64> {
     normalize_log_weights(&lw).unwrap_or_else(|| vec![0.0; z.len()])
 }
 
-/// Run NATTO on one outcome `y` (n), dosages `g` (n × p, values 0/1/2) and
-/// measured confounders `w` (n × q; q may be 0).
+/// Run NATTO on one outcome `y` (n; NaN = missing), dosages `g` (n × p, values
+/// 0/1/2) and measured confounders `w` (n × q; q may be 0). The one-trait case
+/// of [`fit_natto_traits`].
 ///
 /// Forward rounds select one effect each, as in Algorithm 1. With
 /// `backfit_sweeps > 0`, each selected effect is then revisited in turn: its
@@ -268,45 +390,74 @@ pub fn fit_natto(
     w: &DMatrix<f64>,
     params: &NattoParams,
 ) -> Result<NattoResult> {
+    let y = DMatrix::from_column_slice(y.len(), 1, y);
+    fit_natto_traits(&y, g, w, params)?
+        .pop()
+        .expect("one result per trait")
+}
+
+/// Run NATTO on every column of `y` (n × m; NaN = missing) with the same
+/// dosages and confounders, as [`fit_natto`] would one column at a time.
+///
+/// Everything that does not depend on the outcome is computed once: folds,
+/// usable cuts and the round-1 propensities (which depend on `W` only). A
+/// trait's missing samples are left out of its contrasts but not of the
+/// propensity fits, which assumes the outcome is missing at random given
+/// `(W, G)`. A trait that cannot be fitted (constant, too few observed values)
+/// gets its own error; the others are unaffected.
+pub fn fit_natto_traits(
+    y: &DMatrix<f64>,
+    g: &DMatrix<f64>,
+    w: &DMatrix<f64>,
+    params: &NattoParams,
+) -> Result<Vec<Result<NattoResult>>> {
     let (n, p) = g.shape();
-    validate(y, g, w, params)?;
-
-    let cutoff = params.cutoff.unwrap_or_else(|| {
-        Normal::new(0.0, 1.0)
-            .expect("standard normal")
-            .inverse_cdf(1.0 - 0.05 / (2.0 * p as f64))
-    });
-    let (_, ysd) = mean_sd(y);
-    ensure!(ysd > 0.0, "outcome is constant");
-    let w0 = (params.prior_sd_ratio * ysd).powi(2);
-
-    let mut label: Vec<usize> = (0..n).map(|i| i % params.num_folds).collect();
-    label.shuffle(&mut StdRng::seed_from_u64(params.seed));
-    let folds = Folds::new(&label, params.num_folds);
-
-    // column-major: variant j's dosages are one contiguous slice
-    let col = |j: usize| &g.as_slice()[j * n..(j + 1) * n];
-    let cut_ok: Vec<[bool; NUM_CUTS]> = (0..p)
-        .map(|j| usable_cuts(col(j), &folds, params.min_arm))
-        .collect();
+    ensure!(
+        y.nrows() == n,
+        "y has {} samples, genotypes {}",
+        y.nrows(),
+        n
+    );
+    validate(g, w, params)?;
+    let shared = Shared::new(g, w, params);
     info!(
-        "natto: n={}, p={}, cutoff |z|={:.3}, cut1 usable {}, cut2 usable {}",
+        "natto: n={}, p={}, traits={}, cutoff |z|={:.3}, cut1 usable {}, cut2 usable {}",
         n,
         p,
-        cutoff,
-        cut_ok.iter().filter(|c| c[0]).count(),
-        cut_ok.iter().filter(|c| c[1]).count()
+        y.ncols(),
+        shared.cutoff,
+        shared.cut_ok.iter().filter(|c| c[0]).count(),
+        shared.cut_ok.iter().filter(|c| c[1]).count()
     );
 
-    let ctx = Ctx {
-        y,
-        g,
-        w,
-        folds: &folds,
-        cut_ok: &cut_ok,
-        w0,
-        params,
-    };
+    let outs: Vec<Result<Outcome>> = y
+        .column_iter()
+        .map(|col| Outcome::new(&col.iter().copied().collect::<Vec<f64>>(), params))
+        .collect();
+    let ok: Vec<&Outcome> = outs.iter().filter_map(|o| o.as_ref().ok()).collect();
+    let mut firsts = first_rounds(&shared, &ok).into_iter();
+    let jobs: Vec<Result<(Outcome, RoundStats)>> = outs
+        .into_iter()
+        .map(|o| o.map(|o| (o, firsts.next().expect("one round per fitted trait"))))
+        .collect();
+    Ok(jobs
+        .into_par_iter()
+        .map(|job| {
+            let (out, first) = job?;
+            let ctx = Ctx {
+                shared: &shared,
+                out: &out,
+            };
+            Ok(run(&ctx, first))
+        })
+        .collect())
+}
+
+/// The rounds of one trait, starting from its round-1 statistics.
+fn run(ctx: &Ctx, first: RoundStats) -> NattoResult {
+    let p = ctx.shared.g.ncols();
+    let params = ctx.shared.params;
+    let mut first = Some(first);
     let mut history = Vec::new();
     let mut effects: Vec<Effect> = Vec::new();
 
@@ -314,11 +465,14 @@ pub fn fit_natto(
     for round in 1..=params.num_components + 1 {
         let prior = prior_excluding(p, effects.iter());
         let preds: Vec<&Prediction> = effects.iter().map(|e| &e.pred).collect();
-        let stats = ctx.round(&preds, &prior);
+        let stats = match first.take() {
+            Some(stats) => stats,
+            None => ctx.round(&preds, &prior),
+        };
         let max_z = max_selectable_z(&stats);
         info!("round {}: max selectable |z| = {:.3}", round, max_z);
         history.push(stats);
-        if round == params.num_components + 1 || max_z < cutoff {
+        if round == params.num_components + 1 || max_z < ctx.shared.cutoff {
             break;
         }
         let stats = history.last().expect("pushed");
@@ -344,7 +498,7 @@ pub fn fit_natto(
                 let preds: Vec<&Prediction> = others.map(|e| &e.pred).collect();
                 let stats = ctx.round(&preds, &prior);
                 let max_z = max_selectable_z(&stats);
-                if max_z < cutoff {
+                if max_z < ctx.shared.cutoff {
                     info!("backfit {sweep}: effect {r} dropped (max |z| {max_z:.3})");
                     effects.remove(r);
                     history.push(stats);
@@ -374,14 +528,14 @@ pub fn fit_natto(
     }
 
     let alpha: Vec<Vec<f64>> = effects.iter().map(|e| e.alpha.clone()).collect();
-    Ok(NattoResult {
+    NattoResult {
         history,
         pip: pip(&alpha, p),
         alpha,
         credible_sets: effects.into_iter().map(|e| e.cs).collect(),
-        cutoff,
+        cutoff: ctx.shared.cutoff,
         backfit_sweeps_run: sweeps_run,
-    })
+    }
 }
 
 fn sorted(v: &[usize]) -> Vec<usize> {
@@ -412,9 +566,8 @@ fn max_selectable_z(stats: &RoundStats) -> f64 {
         .fold(0.0, f64::max)
 }
 
-fn validate(y: &[f64], g: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<()> {
+fn validate(g: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<()> {
     let (n, p) = g.shape();
-    ensure!(y.len() == n, "y has {} samples, genotypes {}", y.len(), n);
     ensure!(
         w.nrows() == n,
         "covariates have {} rows, expected {}",
@@ -428,10 +581,6 @@ fn validate(y: &[f64], g: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams)
         "need at least {} samples, got {}",
         2 * params.num_folds,
         n
-    );
-    ensure!(
-        y.iter().all(|v| v.is_finite()),
-        "outcome has non-finite values"
     );
     ensure!(
         w.iter().all(|v| v.is_finite()),
@@ -467,7 +616,7 @@ fn validate(y: &[f64], g: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams)
 }
 
 fn round_stats(fits: &[VariantFit], prior: &[f64]) -> RoundStats {
-    let per_cut = |c: usize, f: &dyn Fn(&Contrast) -> f64| -> Vec<f64> {
+    let per_cut = |c: usize, f: &dyn Fn(&(f64, f64)) -> f64| -> Vec<f64> {
         fits.iter()
             .map(|v| v.cuts[c].as_ref().map_or(f64::NAN, f))
             .collect()
@@ -480,9 +629,9 @@ fn round_stats(fits: &[VariantFit], prior: &[f64]) -> RoundStats {
             .map(|f| z_score(f.agg.theta, f.agg.var))
             .collect(),
         z_wald: fits.iter().map(|f| f.agg.z_wald).collect(),
-        theta_cut: std::array::from_fn(|c| per_cut(c, &|ct| ct.theta)),
-        se_cut: std::array::from_fn(|c| per_cut(c, &|ct| ct.ij_var().sqrt())),
-        z_cut: std::array::from_fn(|c| per_cut(c, &|ct| z_score(ct.theta, ct.ij_var()))),
+        theta_cut: std::array::from_fn(|c| per_cut(c, &|&(t, _)| t)),
+        se_cut: std::array::from_fn(|c| per_cut(c, &|&(_, v)| v.sqrt())),
+        z_cut: std::array::from_fn(|c| per_cut(c, &|&(t, v)| z_score(t, v))),
         w_cut: std::array::from_fn(|c| fits.iter().map(|f| f.agg.weights[c]).collect()),
         selectable: prior.iter().map(|&x| x > 0.0).collect(),
     }
@@ -507,6 +656,119 @@ mod tests {
         let a = softmax_alpha(&[10.0, 1.0, 0.5], &[0.0, 0.5, 0.5]);
         assert_eq!(a[0], 0.0);
         assert!((a.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+    }
+
+    /// Dosages (n × p, values 0/1/2) and three traits: `y0` driven by variant
+    /// 3, `y1` by variant 12, `y2` = `y0` with every 4th sample missing.
+    fn three_traits(n: usize, p: usize) -> (DMatrix<f64>, DMatrix<f64>, DMatrix<f64>) {
+        use rand_distr::{Distribution, StandardNormal};
+        let mut rng = StdRng::seed_from_u64(7);
+        let w = DMatrix::from_fn(n, 2, |_, _| StandardNormal.sample(&mut rng));
+        let g = DMatrix::from_fn(n, p, |i, _| {
+            let maf = 0.25 + 0.1 * (w[(i, 0)] > 0.0) as u8 as f64;
+            (rand::RngExt::random::<f64>(&mut rng) < maf) as u8 as f64
+                + (rand::RngExt::random::<f64>(&mut rng) < maf) as u8 as f64
+        });
+        let mut y = DMatrix::zeros(n, 3);
+        for i in 0..n {
+            let e0: f64 = StandardNormal.sample(&mut rng);
+            let e1: f64 = StandardNormal.sample(&mut rng);
+            y[(i, 0)] = 0.5 * g[(i, 3)] + 0.5 * w[(i, 0)] + e0;
+            y[(i, 1)] = -0.5 * g[(i, 12)] + 0.5 * w[(i, 1)] + e1;
+            y[(i, 2)] = if i % 4 == 0 { f64::NAN } else { y[(i, 0)] };
+        }
+        (y, g, w)
+    }
+
+    fn params() -> NattoParams {
+        NattoParams {
+            num_components: 3,
+            backfit_sweeps: 1,
+            ..Default::default()
+        }
+    }
+
+    fn assert_same(a: &NattoResult, b: &NattoResult) {
+        assert_eq!(a.credible_sets, b.credible_sets);
+        assert_eq!(a.pip, b.pip);
+        assert_eq!(a.history.len(), b.history.len());
+        for (x, y) in a.history.iter().zip(&b.history) {
+            assert_eq!(x.z_wald, y.z_wald);
+            assert_eq!(x.theta, y.theta);
+            assert_eq!(x.se, y.se);
+        }
+    }
+
+    #[test]
+    fn traits_fitted_together_equal_each_alone() {
+        let (y, g, w) = three_traits(600, 20);
+        let together = fit_natto_traits(&y, &g, &w, &params()).unwrap();
+        for (t, res) in together.iter().enumerate() {
+            let alone = fit_natto_traits(&y.columns(t, 1).into_owned(), &g, &w, &params())
+                .unwrap()
+                .remove(0);
+            assert_same(res.as_ref().unwrap(), alone.as_ref().unwrap());
+        }
+        // the one-trait entry point is the same computation
+        let single = fit_natto(
+            &y.column(0).iter().copied().collect::<Vec<f64>>(),
+            &g,
+            &w,
+            &params(),
+        )
+        .unwrap();
+        assert_same(together[0].as_ref().unwrap(), &single);
+    }
+
+    #[test]
+    fn missing_outcome_uses_observed_rows_with_shared_propensities() {
+        let (y, g, w) = three_traits(600, 20);
+        let res = fit_natto_traits(&y, &g, &w, &params()).unwrap();
+        let first = res[2].as_ref().unwrap().first();
+        let prm = params();
+        let shared = Shared::new(&g, &w, &prm);
+        let obs: Vec<usize> = (0..600).filter(|i| i % 4 != 0).collect();
+        let y_obs: Vec<f64> = obs.iter().map(|&i| y[(i, 2)]).collect();
+        for j in 0..20 {
+            let arms = shared.arms(j);
+            let props = shared.propensities(&arms, &[]);
+            for c in 0..NUM_CUTS {
+                let (Some(a), Some(e)) = (&arms[c], &props[c]) else {
+                    assert!(first.theta_cut[c][j].is_nan());
+                    continue;
+                };
+                let a_obs: Vec<bool> = obs.iter().map(|&i| a[i]).collect();
+                let e_obs: Vec<f64> = obs.iter().map(|&i| e[i]).collect();
+                let want = estimate_aipw(&y_obs, &a_obs, &e_obs, None);
+                assert_eq!(first.theta_cut[c][j], want.theta, "variant {j} cut {c}");
+                assert_eq!(first.se_cut[c][j], want.ij_var().sqrt());
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_traits_are_skipped_without_stopping_the_others() {
+        let (mut y, g, w) = three_traits(600, 20);
+        y.column_mut(1).fill(2.5); // constant
+        for i in 0..600 {
+            if i >= 5 {
+                y[(i, 2)] = f64::NAN; // 5 observed
+            }
+        }
+        let res = fit_natto_traits(&y, &g, &w, &params()).unwrap();
+        assert!(res[0].is_ok());
+        let e1 = res[1].as_ref().unwrap_err().to_string();
+        assert!(e1.contains("constant"), "{e1}");
+        let e2 = res[2].as_ref().unwrap_err().to_string();
+        assert!(e2.contains("observed"), "{e2}");
+        let alone = fit_natto(
+            &y.column(0).iter().copied().collect::<Vec<f64>>(),
+            &g,
+            &w,
+            &params(),
+        )
+        .unwrap();
+        assert_same(res[0].as_ref().unwrap(), &alone);
     }
 
     #[test]
