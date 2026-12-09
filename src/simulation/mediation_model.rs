@@ -469,12 +469,19 @@ pub fn subset_dvector(v: &DVector<f32>, indices: &[usize]) -> DVector<f32> {
 
 // ── Utilities ───────────────────────────────────────────────────────────────
 
-/// Standardize a DVector to mean 0, population variance 1 (see
-/// [`crate::stats::standardize`]; a near-constant input is only centered).
+/// Standardize a DVector to mean 0, variance 1.
+/// Returns zeros if variance is near-zero (below 1e-10, an f32-scale cutoff;
+/// unlike [`crate::stats::standardize`], which only centers exact constants).
 pub fn standardize_dvector(v: &DVector<f32>) -> DVector<f32> {
-    let mut x = v.as_slice().to_vec();
-    crate::stats::standardize(&mut x);
-    DVector::from_vec(x)
+    let n = v.len() as f32;
+    let mean = v.sum() / n;
+    let centered: DVector<f32> = v.map(|x| x - mean);
+    let var = centered.dot(&centered) / n;
+    if var < 1e-10 {
+        DVector::zeros(v.len())
+    } else {
+        centered / var.sqrt()
+    }
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────

@@ -4,7 +4,11 @@ use num_traits::Float;
 /// decreasing weight. Variables with zero weight (excluded earlier) never enter.
 pub fn credible_set<T: Float>(alpha: &[T], coverage: T) -> Vec<usize> {
     let mut order: Vec<usize> = (0..alpha.len()).filter(|&j| alpha[j] > T::zero()).collect();
-    order.sort_by(|&a, &b| alpha[b].partial_cmp(&alpha[a]).expect("finite weights"));
+    order.sort_by(|&a, &b| {
+        alpha[b]
+            .partial_cmp(&alpha[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut cum = T::zero();
     let mut cs = Vec::new();
     for j in order {

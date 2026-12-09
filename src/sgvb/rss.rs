@@ -43,9 +43,10 @@ pub fn fit_block_rss(
     );
 
     // Local LDSC intercept estimation and z-score rescaling
-    let mut z_block = z_block.clone();
-    if rss.ldsc_intercept {
-        let (intercepts, slopes) = svd.ldsc_correct_zscores_inplace(&mut z_block);
+    let mut z_corrected;
+    let z_block = if rss.ldsc_intercept {
+        z_corrected = z_block.clone();
+        let (intercepts, slopes) = svd.ldsc_correct_zscores_inplace(&mut z_corrected);
         for tt in 0..k {
             if intercepts[tt] > 1.01 || slopes[tt].abs() > 0.01 {
                 info!(
@@ -54,10 +55,13 @@ pub fn fit_block_rss(
                 );
             }
         }
-    }
+        &z_corrected
+    } else {
+        z_block
+    };
 
     let y_tilde = svd
-        .project_zscores(&z_block)
+        .project_zscores(z_block)
         .to_tensor(device)?
         .contiguous()?;
     let rss_lik = RssLikelihood::from_projected(y_tilde);

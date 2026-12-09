@@ -10,7 +10,6 @@
 
 mod prior;
 mod regression;
-mod sampler;
 
 pub use prior::{BernoulliNormalPrior, ComponentPrior, SoftmaxNormalPrior};
 pub use regression::{mcmc_sparse_regression, RegressionConfig};
@@ -39,8 +38,6 @@ pub struct SparseResult {
     /// Posterior mean of effect size prior variance (NaN when not estimated).
     pub effect_var_mean: f32,
 }
-
-impl SparseResult {}
 
 /// PIP_j = (1/T) * sum_t [1 - prod_l(1 - alpha_l^(t)[j])]
 pub(crate) fn compute_pip(samples: &[SparseSample], p: usize) -> Vec<f32> {

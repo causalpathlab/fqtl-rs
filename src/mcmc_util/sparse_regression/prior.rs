@@ -58,7 +58,8 @@ impl ComponentPrior for SoftmaxNormalPrior {
     }
 
     fn to_alpha(&self, raw: &DVector<f32>) -> Vec<f32> {
-        crate::stats::normalize_log_weights(raw.as_slice()).expect("finite logits")
+        crate::stats::normalize_log_weights(raw.as_slice())
+            .unwrap_or_else(|| vec![f32::NAN; raw.len()])
     }
 
     fn effect_var(&self) -> f32 {
