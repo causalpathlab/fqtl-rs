@@ -20,25 +20,8 @@ pub trait ComponentPrior: Clone + Send + Sync {
     /// Draw raw inclusion parameters from the prior.
     fn draw_inclusion(&self, p: usize, rng: &mut impl Rng) -> Self::Inclusion;
 
-    /// Draw effect size from the prior.
-    fn draw_effect(&self, rng: &mut impl Rng) -> Self::Effect;
-
     /// Transform raw inclusion parameters to probabilities (length p).
     fn to_alpha(&self, raw: &Self::Inclusion) -> Vec<f32>;
-
-    /// Combine all components' alphas and effects into the combined theta.
-    fn combine(&self, alphas: &[Vec<f32>], effects: &[Self::Effect]) -> Self::Theta;
-
-    /// Remove one component's contribution from theta in-place.
-    fn remove_component_inplace(
-        &self,
-        theta: &mut Self::Theta,
-        alpha: &[f32],
-        effect: &Self::Effect,
-    );
-
-    /// Add one component's contribution to theta in-place.
-    fn add_component_inplace(&self, theta: &mut Self::Theta, alpha: &[f32], effect: &Self::Effect);
 
     /// Prior variance on effect size (used by regression sampler for conjugate updates).
     fn effect_var(&self) -> f32;
@@ -74,50 +57,8 @@ impl ComponentPrior for SoftmaxNormalPrior {
         })
     }
 
-    fn draw_effect(&self, rng: &mut impl Rng) -> DVector<f32> {
-        let std = self.effect_var.sqrt();
-        let v: f64 = StandardNormal.sample(rng);
-        DVector::from_element(1, v as f32 * std)
-    }
-
     fn to_alpha(&self, raw: &DVector<f32>) -> Vec<f32> {
         softmax(raw)
-    }
-
-    fn combine(&self, alphas: &[Vec<f32>], effects: &[Self::Effect]) -> DVector<f32> {
-        let p = alphas[0].len();
-        let mut theta = DVector::from_element(p, 0.0f32);
-        for (alpha, effect) in alphas.iter().zip(effects.iter()) {
-            let beta = effect[0];
-            for (j, &a) in alpha.iter().enumerate() {
-                theta[j] += a * beta;
-            }
-        }
-        theta
-    }
-
-    fn remove_component_inplace(
-        &self,
-        theta: &mut DVector<f32>,
-        alpha: &[f32],
-        effect: &DVector<f32>,
-    ) {
-        let beta = effect[0];
-        for (j, &a) in alpha.iter().enumerate() {
-            theta[j] -= a * beta;
-        }
-    }
-
-    fn add_component_inplace(
-        &self,
-        theta: &mut DVector<f32>,
-        alpha: &[f32],
-        effect: &DVector<f32>,
-    ) {
-        let beta = effect[0];
-        for (j, &a) in alpha.iter().enumerate() {
-            theta[j] += a * beta;
-        }
     }
 
     fn effect_var(&self) -> f32 {
@@ -187,50 +128,8 @@ impl ComponentPrior for BernoulliNormalPrior {
         })
     }
 
-    fn draw_effect(&self, rng: &mut impl Rng) -> DVector<f32> {
-        let std = self.effect_var.sqrt();
-        let v: f64 = StandardNormal.sample(rng);
-        DVector::from_element(1, v as f32 * std)
-    }
-
     fn to_alpha(&self, raw: &DVector<f32>) -> Vec<f32> {
         sigmoid(raw)
-    }
-
-    fn combine(&self, alphas: &[Vec<f32>], effects: &[Self::Effect]) -> DVector<f32> {
-        let p = alphas[0].len();
-        let mut theta = DVector::from_element(p, 0.0f32);
-        for (alpha, effect) in alphas.iter().zip(effects.iter()) {
-            let beta = effect[0];
-            for (j, &a) in alpha.iter().enumerate() {
-                theta[j] += a * beta;
-            }
-        }
-        theta
-    }
-
-    fn remove_component_inplace(
-        &self,
-        theta: &mut DVector<f32>,
-        alpha: &[f32],
-        effect: &DVector<f32>,
-    ) {
-        let beta = effect[0];
-        for (j, &a) in alpha.iter().enumerate() {
-            theta[j] -= a * beta;
-        }
-    }
-
-    fn add_component_inplace(
-        &self,
-        theta: &mut DVector<f32>,
-        alpha: &[f32],
-        effect: &DVector<f32>,
-    ) {
-        let beta = effect[0];
-        for (j, &a) in alpha.iter().enumerate() {
-            theta[j] += a * beta;
-        }
     }
 
     fn effect_var(&self) -> f32 {

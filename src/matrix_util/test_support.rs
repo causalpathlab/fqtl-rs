@@ -2,20 +2,6 @@
 
 use std::io::Write;
 
-/// Write `content` to a scratch file named `name` inside `dir`.
-pub fn scratch(dir: &tempfile::TempDir, name: &str, content: &str) -> String {
-    let path = dir.path().join(name);
-    std::fs::write(&path, content).expect("write scratch file");
-    path.to_string_lossy().into_owned()
-}
-
-/// Single-member gzip of `content`, what `gzip` itself writes.
-pub fn scratch_gz(dir: &tempfile::TempDir, name: &str, content: &str) -> String {
-    let path = dir.path().join(name);
-    write_gz_members(&path, content, 1, false);
-    path.to_string_lossy().into_owned()
-}
-
 /// Encode `text` as `members` concatenated gzip members, optionally giving each
 /// one a BGZF-style `FEXTRA` field. Multi-member gzip is what `bgzip` and the
 /// pipelines that post-process a file with it produce. With `members == 1` the

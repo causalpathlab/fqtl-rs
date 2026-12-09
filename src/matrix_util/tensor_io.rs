@@ -1,4 +1,4 @@
-use crate::matrix_util::common_io::{read_lines_of_types, write_lines, Delimiter};
+use crate::matrix_util::common_io::{read_lines_of_types, Delimiter};
 use crate::matrix_util::parquet::*;
 use crate::matrix_util::traits::*;
 
@@ -29,76 +29,6 @@ impl IoOps for Tensor {
         let data = data.into_iter().flatten().collect::<Vec<_>>();
 
         Ok(Tensor::from_vec(data, (nrows, ncols), &Device::Cpu)?)
-    }
-
-    fn write_file_delim(&self, file: &str, delim: &str) -> anyhow::Result<()> {
-        let dims = self.dims();
-
-        if dims.len() != 2 {
-            return Err(anyhow::anyhow!("Expected 2 dimensions, got {}", dims.len()));
-        }
-
-        let lines: Vec<Box<str>> = (0..dims[0])
-            .map(|i| {
-                let row = self.narrow(0, i, 1).expect("failed to narrow in");
-                let flatten_row = row.flatten_to(1).expect("flatten");
-                let row_vec = flatten_row.to_vec1::<f32>().expect("to_vec1");
-                row_vec
-                    .iter()
-                    .map(|&x| format!("{}", x))
-                    .collect::<Vec<_>>()
-                    .join(delim)
-                    .into_boxed_str()
-            })
-            .collect();
-
-        write_lines(&lines, file)?;
-
-        Ok(())
-    }
-
-    fn to_parquet_with_names(
-        &self,
-        file_path: &str,
-        row_names: (Option<&[Box<str>]>, Option<&str>),
-        column_names: Option<&[Box<str>]>,
-    ) -> anyhow::Result<()> {
-        let dims = self.dims();
-
-        if dims.len() != 2 {
-            return Err(anyhow::anyhow!("expected 2 dimensions, got {}", dims.len()));
-        }
-
-        let (nrows, ncols) = (dims[0], dims[1]);
-
-        let (row_names_slice, row_column_name) = row_names;
-
-        let writer = ParquetWriter::new(
-            file_path,
-            (nrows, ncols),
-            (row_names_slice, column_names),
-            None,
-            row_column_name,
-        )?;
-        let row_names = writer.row_names_vec();
-
-        if row_names.len() != nrows {
-            return Err(anyhow::anyhow!("row names don't match"));
-        }
-
-        let mut writer = writer.get_writer()?;
-        let mut row_group_writer = writer.next_row_group()?;
-        parquet_add_bytearray(&mut row_group_writer, row_names)?;
-
-        let tensor = self.to_dtype(candle_core::DType::F32)?;
-
-        for j in 0..ncols {
-            let data_j = tensor.narrow(1, j, 1)?.flatten_all()?.to_vec1::<f32>()?;
-            parquet_add_numeric_column(&mut row_group_writer, &data_j)?;
-        }
-        row_group_writer.close()?;
-        writer.close()?;
-        Ok(())
     }
 
     fn from_parquet_with_indices_names(

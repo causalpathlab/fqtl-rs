@@ -189,33 +189,6 @@ where
     type Mat = Self;
     type Scalar = T;
 
-    fn sum_to_one_rows(&self) -> Self::Mat {
-        let mut ret = self.clone();
-        ret.sum_to_one_rows_inplace();
-        ret
-    }
-
-    fn sum_to_one_rows_inplace(&mut self) {
-        let nrow = self.nrows();
-        let mut denom = vec![T::zero(); nrow];
-
-        for col in self.col_iter() {
-            col.row_indices()
-                .iter()
-                .zip(col.values().iter())
-                .for_each(|(&i, &x_ij)| {
-                    denom[i] += x_ij;
-                });
-        }
-
-        for mut col in self.col_iter_mut() {
-            let (row_indices, values) = col.rows_and_values_mut();
-            row_indices.iter().zip(values).for_each(|(&i, x_ij)| {
-                *x_ij /= denom[i];
-            });
-        }
-    }
-
     fn scale_columns_inplace(&mut self) {
         let ncol = self.ncols();
 
@@ -262,16 +235,6 @@ where
 {
     type Mat = Self;
     type Scalar = T;
-
-    fn sum_to_one_rows_inplace(&mut self) {
-        self.row_iter_mut().for_each(|mut r| r.unscale_mut(r.sum()));
-    }
-
-    fn sum_to_one_rows(&self) -> Self::Mat {
-        let mut ret = self.clone();
-        ret.sum_to_one_rows_inplace();
-        ret
-    }
 
     fn scale_columns_inplace(&mut self) {
         for mut xx_j in self.column_iter_mut() {

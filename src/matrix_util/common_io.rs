@@ -8,9 +8,8 @@ pub const QUIET_LOG_FILTER: &str = "warn";
 
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
-use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter};
 use std::path::Path;
 
 #[cfg(test)]
@@ -58,40 +57,6 @@ pub fn read_lines(input_file_path: &str) -> anyhow::Result<Vec<Box<str>>> {
         lines.push(x?.into_boxed_str());
     }
     Ok(lines)
-}
-
-///
-/// Write every line into the output_file
-///
-/// * `lines` - vector of lines
-/// * `output_file` - file name--either gzipped or not
-///
-pub fn write_lines(lines: &Vec<Box<str>>, output_file_path: &str) -> anyhow::Result<()> {
-    write_types(lines, output_file_path)
-}
-
-///
-/// Write every line into the output_file
-///
-/// * `lines` - vector of lines
-/// * `output_file` - file name--either gzipped or not
-///
-pub fn write_types<T>(lines: &Vec<T>, output_file_path: &str) -> anyhow::Result<()>
-where
-    T: std::fmt::Display,
-{
-    let mut buf = open_buf_writer(output_file_path)?;
-    for line in lines {
-        if let Err(e) = writeln!(buf, "{}", line) {
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
-                return Ok(());
-            } else {
-                return Err(anyhow::anyhow!("unexpected error: {}", e));
-            }
-        }
-    }
-    buf.flush()?;
-    Ok(())
 }
 
 pub struct ReadLinesOut<T: Send> {
@@ -293,115 +258,6 @@ pub fn read_lines_of_words_delim(
 // Name lists (a column of feature / gene names)           //
 ////////////////////////////////////////////////////////////
 
-/// Header labels recognized as the name-bearing column of a name list, matched
-/// case-insensitively.
-const NAME_LIST_HEADERS: [&str; 12] = [
-    "gene",
-    "genes",
-    "gene_name",
-    "gene_names",
-    "gene_id",
-    "gene_symbol",
-    "feature",
-    "features",
-    "feature_name",
-    "symbol",
-    "name",
-    "id",
-];
-
-/// Position of the name-bearing column in `header`, if one is labelled.
-fn name_list_column(header: &[Box<str>]) -> Option<usize> {
-    header.iter().position(|h| {
-        let h = h.trim().trim_matches('"').to_ascii_lowercase();
-        NAME_LIST_HEADERS.contains(&h.as_str())
-    })
-}
-
-/// Read a flat list of names (genes / features) from a file, keeping one column
-/// and dropping every other.
-///
-/// The format is inferred from the extension: `.parquet`, else delimited text —
-/// tab, comma, or whitespace, optionally gzipped (`.txt`, `.tsv`, `.csv`,
-/// `.tsv.gz`, …). A header whose label is gene-like (`gene`, `feature`,
-/// `symbol`, …) selects the column to read; without one the first column is
-/// used. Every other column is ignored, so a two-column `gene<TAB>celltype`
-/// marker table doubles as a plain gene list. Names are de-duplicated, keeping
-/// first-seen order.
-///
-/// Names are returned verbatim — matching them against a data vocabulary
-/// (symbol / Ensembl / case) is the caller's job.
-pub fn read_name_list(file_path: &str) -> anyhow::Result<Vec<Box<str>>> {
-    let is_parquet = Path::new(file_path)
-        .extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
-
-    let names: Vec<Box<str>> = if is_parquet {
-        let header = crate::matrix_util::parquet::peek_parquet_field_names(file_path)?;
-        let col = name_list_column(&header).unwrap_or(0);
-        crate::matrix_util::parquet::read_parquet_string_column(file_path, col)?
-    } else {
-        let raw = read_lines(file_path)?;
-        let data_lines: Vec<&str> = raw
-            .iter()
-            .map(|line| line.trim())
-            .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('%'))
-            .collect();
-
-        // Sniff ONE delimiter from the first row — tab, else comma, else whitespace.
-        // Splitting on all three at once would tear a value like `T cell` into two
-        // fields and shift every column after it.
-        let delim: &[char] = match data_lines.first() {
-            Some(first) if first.contains('\t') => &['\t'],
-            Some(first) if first.contains(',') => &[','],
-            _ => &[' ', '\t'],
-        };
-
-        // Blank fields (repeated or leading delimiters) are dropped before the column
-        // is indexed, so ragged indentation does not shift it either.
-        let rows: Vec<Vec<&str>> = data_lines
-            .iter()
-            .map(|line| {
-                line.split(delim)
-                    .map(|w| w.trim().trim_matches('"'))
-                    .filter(|w| !w.is_empty())
-                    .collect::<Vec<&str>>()
-            })
-            .filter(|row| !row.is_empty())
-            .collect();
-
-        // A gene-like label in the first row means it is a header: read the column it
-        // names and skip it. Otherwise the file is headerless and data starts at row 0
-        // — treating that first row as a header would silently drop a gene.
-        let header: Vec<Box<str>> = rows
-            .first()
-            .map(|row| row.iter().map(|w| (*w).into()).collect())
-            .unwrap_or_default();
-        let (col, skip) = match name_list_column(&header) {
-            Some(col) => (col, 1),
-            None => (0, 0),
-        };
-
-        rows.iter()
-            .skip(skip)
-            .filter_map(|row| row.get(col).map(|w| (*w).into()))
-            .collect()
-    };
-
-    let mut seen: std::collections::HashSet<Box<str>> = std::collections::HashSet::new();
-    let names: Vec<Box<str>> = names
-        .into_iter()
-        .filter(|n| !n.is_empty())
-        .filter(|n| seen.insert(n.clone()))
-        .collect();
-
-    if names.is_empty() {
-        return Err(anyhow::anyhow!("no names found in {file_path}"));
-    }
-    Ok(names)
-}
-
 ///
 /// Open a file for reading, and return a buffered reader
 /// * `input_file` - file name--either gzipped or not
@@ -432,73 +288,6 @@ pub fn open_buf_reader(input_file: &str) -> anyhow::Result<Box<dyn BufRead>> {
 ////////////////////////////////////
 // First-line inspection of a table //
 ////////////////////////////////////
-
-/// The first line of a delimited file, split on `delimiters`, unquoted and
-/// trimmed, empty fields dropped. Reads through gzip.
-///
-/// For error messages and for header detection. It makes no claim about
-/// whether that line is a header; it only shows what the file actually holds.
-pub fn first_line_fields(path: &str, delimiters: &[char]) -> anyhow::Result<Vec<Box<str>>> {
-    let mut first = String::new();
-    open_buf_reader(path)?.read_line(&mut first)?;
-    Ok(first
-        .trim_end_matches(['\n', '\r'])
-        .split(delimiters)
-        .map(|f| unquote_field(f).to_string().into_boxed_str())
-        .filter(|f| !f.is_empty())
-        .collect())
-}
-
-/// Is the first line a header? Decided by type, not by guessing intent: a line
-/// whose fields after column 0 fail to parse as numbers cannot be a data row.
-///
-/// Column 0 is skipped because a row-name column is non-numeric either way.
-/// Fields are unquoted with the tokenizer's own rule first, so a fully quoted
-/// numeric field (`"100.5"`) reads as numeric and a quoted headerless file does
-/// not lose its first data row to a phantom header. Reads through gzip.
-///
-/// `Some(0)` when the first line is a header; `None` when every field after
-/// column 0 is numeric, or the file cannot be read.
-pub fn detect_header_row_numeric(file_path: &str, delimiters: &[char]) -> Option<usize> {
-    let mut first = String::new();
-    open_buf_reader(file_path)
-        .ok()?
-        .read_line(&mut first)
-        .ok()?;
-    let fields: Vec<&str> = first
-        .trim_end_matches(['\n', '\r'])
-        .split(delimiters)
-        .map(unquote_field)
-        .collect();
-    let any_non_numeric_after_col0 = fields
-        .iter()
-        .skip(1)
-        .any(|t| !t.is_empty() && !is_numeric_or_missing(t));
-    // Both outcomes are logged WITH the fields, so a header swallowed as data
-    // (all-numeric sample IDs) or a data row taken as a header shows up in the
-    // log next to the evidence, not only as a wrong row count later.
-    let preview = fields
-        .iter()
-        .take(6)
-        .copied()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if any_non_numeric_after_col0 {
-        log::info!("{file_path}: first line treated as a header (non-numeric): [{preview}]");
-        Some(0)
-    } else {
-        log::info!(
-            "{file_path}: first line treated as data (all numeric after column 0): [{preview}]"
-        );
-        None
-    }
-}
-
-/// A field a count row may legitimately hold: a number, or one of the missing
-/// value spellings R and friends write (`NA`, `N/A`; `NaN` already parses).
-fn is_numeric_or_missing(t: &str) -> bool {
-    t.parse::<f64>().is_ok() || matches!(t, "NA" | "N/A" | "na" | "n/a")
-}
 
 ///
 /// Open a file for writing, and return a buffered writer

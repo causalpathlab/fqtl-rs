@@ -1,17 +1,11 @@
 use crate::genomic_data::sam::Strand;
 
 use crate::matrix_util::common_io::read_lines_of_words_delim;
-use dashmap::DashMap as HashMap;
 use rayon::prelude::*;
 
 /// Ignore ENSEMBL version: `ENSGXXXXXXXXXXX.X_X` to `ENSGXXXXXXXXXXX`
 pub fn parse_ensembl_id(ensembl_name: &str) -> Option<&str> {
     ensembl_name.split('.').next()
-}
-
-/// Gff record mapping a gene to one record
-pub struct GffRecordMap {
-    records: HashMap<GeneId, GffRecord>,
 }
 
 /// read gff records including multiple annotations per gene
@@ -23,58 +17,6 @@ pub fn read_gff_record_vec(file_path: &str) -> anyhow::Result<Vec<GffRecord>> {
         .par_bridge()
         .filter_map(parse_gff)
         .collect::<Vec<_>>())
-}
-
-impl Default for GffRecordMap {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GffRecordMap {
-    /// Build from an existing gene map (avoids double-parsing when you
-    /// also need exon intervals from the same GFF)
-    pub fn from_map(records: HashMap<GeneId, GffRecord>) -> Self {
-        Self { records }
-    }
-
-    /// Create a new empty `GffRecordMap`
-    pub fn new() -> Self {
-        Self {
-            records: Default::default(),
-        }
-    }
-
-    /// Get all `GffRecord`s in the map, sorted by `(seqname, start, gene_id)`.
-    ///
-    /// Callers `par_iter()` this vector and fetch from a BAM at each record's
-    /// locus. Rayon splits a slice into contiguous chunks, so coordinate order
-    /// gives each worker one forward sweep through a distinct genomic block
-    /// instead of the scattered seeking the underlying map's hash order
-    /// produces — which is what readahead needs to help, and matters most on
-    /// rotational storage. The `gene_id` tie-break also makes the order
-    /// deterministic, which hash order never was.
-    pub fn records(&self) -> Vec<GffRecord> {
-        let mut records = self
-            .records
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect::<Vec<_>>();
-
-        records.sort_unstable_by(|a, b| {
-            a.seqname
-                .cmp(&b.seqname)
-                .then(a.start.cmp(&b.start))
-                .then(a.gene_id.cmp(&b.gene_id))
-        });
-
-        records
-    }
-
-    /// Check if the map is empty
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
-    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Clone)]
@@ -327,22 +269,6 @@ pub fn parse_gff(words: Vec<Box<str>>) -> Option<GffRecord> {
 mod tests {
     use super::*;
 
-    fn gene(id: &str, seqname: &str, start: i64, stop: i64) -> (GeneId, GffRecord) {
-        let gene_id = GeneId::Ensembl(id.into());
-        let rec = GffRecord {
-            seqname: seqname.into(),
-            feature_type: FeatureType::Gene,
-            start,
-            stop,
-            strand: Strand::Forward,
-            gene_id: gene_id.clone(),
-            gene_name: GeneSymbol::Missing,
-            gene_type: GeneType::CodingGene,
-            transcript_id: TranscriptId::Missing,
-        };
-        (gene_id, rec)
-    }
-
     /// A real GENCODE v46 CDS attribute column, verbatim. `transcript_id` used
     /// to fall through the catch-all arm and be lost; every per-transcript
     /// model depends on it surviving, and on the version suffix being stripped
@@ -385,34 +311,5 @@ mod tests {
 
         let rec = parse_gff(words).expect("a well-formed gene line parses");
         assert_eq!(rec.transcript_id, TranscriptId::Missing);
-    }
-
-    #[test]
-    fn records_come_back_in_coordinate_order() {
-        // Two chromosomes, inserted out of coordinate order, with ENSG001 and
-        // ENSG002 sharing a start so the gene_id tie-break is exercised too.
-        // Callers rely on the sweep being contiguous per rayon chunk, and
-        // nothing else in the pipeline would notice a regression to hash order.
-        let records: HashMap<GeneId, GffRecord> = Default::default();
-        for (id, seqname, start, stop) in [
-            ("ENSG005", "chr2", 900, 1000),
-            ("ENSG003", "chr1", 5000, 6000),
-            ("ENSG001", "chr1", 100, 200),
-            ("ENSG004", "chr2", 50, 80),
-            ("ENSG002", "chr1", 100, 300),
-        ] {
-            let (gene_id, rec) = gene(id, seqname, start, stop);
-            records.insert(gene_id, rec);
-        }
-
-        let got: Vec<String> = GffRecordMap::from_map(records)
-            .records()
-            .iter()
-            .map(|r| r.gene_id.to_string())
-            .collect();
-
-        // Gene ids, not coordinates: ENSG001 and ENSG002 are both (chr1, 100),
-        // so only the id reveals whether the tie-break actually ran.
-        assert_eq!(got, ["ENSG001", "ENSG002", "ENSG003", "ENSG004", "ENSG005"]);
     }
 }

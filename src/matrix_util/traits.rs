@@ -32,11 +32,6 @@ pub trait MatOps {
     type Mat;
     type Scalar;
 
-    /// make each row sum to 1
-    fn sum_to_one_rows_inplace(&mut self);
-    /// make each row sum to 1
-    fn sum_to_one_rows(&self) -> Self::Mat;
-
     /// standardization for each column
     fn scale_columns_inplace(&mut self);
     /// standardization for each column
@@ -85,45 +80,6 @@ pub trait IoOps {
     /// Read a `csv` file while skipping until the header row
     fn from_csv(csv_file: &str, skip: Option<usize>) -> anyhow::Result<Self::Mat> {
         Self::read_file_delim(csv_file, ",", skip)
-    }
-
-    /// write the matrix down to a file with delimiter
-    /// * `file_path`: output file path
-    /// * `delim`: separation character or string
-    fn write_file_delim(&self, file: &str, delim: &str) -> anyhow::Result<()>;
-
-    /// write the matrix down to a tsv file
-    /// * `file_path`: output file path
-    fn to_tsv(&self, tsv_file: &str) -> anyhow::Result<()> {
-        self.write_file_delim(tsv_file, "\t")
-    }
-
-    /// write the matrix down to a csv file
-    /// * `file_path`: output file path
-    fn to_csv(&self, csv_file: &str) -> anyhow::Result<()> {
-        self.write_file_delim(csv_file, ",")
-    }
-
-    /// write the matrix down to parquet with full control over naming
-    /// * `file_path`: output file path
-    /// * `row_names`: Tuple of (optional row_names, optional row_column_name)
-    ///   - `(None, None)`: use numeric row names `[0, n)` with "row" column name
-    ///   - `(None, Some("cell_pair"))`: use numeric row names with "cell_pair" column name
-    ///   - `(Some(names), None)`: use provided names with "row" column name
-    ///   - `(Some(names), Some("gene"))`: use provided names with "gene" column name
-    /// * `column_names`: if `None`, just add `[0, n)` numbers.
-    fn to_parquet_with_names(
-        &self,
-        file_path: &str,
-        row_names: (Option<&[Box<str>]>, Option<&str>),
-        column_names: Option<&[Box<str>]>,
-    ) -> anyhow::Result<()>;
-
-    /// write the matrix down to parquet with default names
-    /// * `file_path`: output file path
-    ///   Uses numeric row/column names and default "row" column name
-    fn to_parquet(&self, file_path: &str) -> anyhow::Result<()> {
-        self.to_parquet_with_names(file_path, (None, None), None)
     }
 
     /// Read a real-valued numeric matrix with the default row

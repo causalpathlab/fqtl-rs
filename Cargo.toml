@@ -40,7 +40,6 @@ num-traits = "0.2.19"
 statrs = "0.18"
 env_logger = "0.11"
 log = "0.4"
-dashmap = { version = "6.1.0", features = ["rayon"] }
 rustc-hash = "2.1"
 colored = "3"
 rust-htslib = "1.0"

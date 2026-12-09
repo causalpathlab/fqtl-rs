@@ -14,7 +14,6 @@ mod sampler;
 
 pub use prior::{BernoulliNormalPrior, ComponentPrior, SoftmaxNormalPrior};
 pub use regression::{mcmc_sparse_regression, RegressionConfig};
-pub use sampler::mcmc_sparse;
 
 /// One posterior sample.
 pub struct SparseSample {
@@ -26,15 +25,6 @@ pub struct SparseSample {
     pub sigma2_eps: f32,
     /// Effect size prior variance (NaN when not estimated).
     pub effect_var: f32,
-}
-
-/// Credible set for one component.
-pub struct CredibleSet {
-    pub component: usize,
-    /// Variable indices, sorted by descending posterior-averaged alpha.
-    pub indices: Vec<usize>,
-    /// Achieved coverage (>= target).
-    pub coverage: f32,
 }
 
 /// Result of MCMC sparse regression.
@@ -50,50 +40,7 @@ pub struct SparseResult {
     pub effect_var_mean: f32,
 }
 
-impl SparseResult {
-    /// Compute credible sets at the given coverage level (e.g. 0.95).
-    pub fn credible_sets(&self, coverage_target: f32) -> Vec<CredibleSet> {
-        let Some(first) = self.samples.first() else {
-            return vec![];
-        };
-        let num_comp = first.alphas.len();
-        let p = first.alphas[0].len();
-        let inv_t = 1.0 / self.samples.len() as f32;
-
-        (0..num_comp)
-            .map(|l| {
-                let mut alpha_bar = vec![0.0f32; p];
-                for sample in &self.samples {
-                    for (ab, &a) in alpha_bar.iter_mut().zip(sample.alphas[l].iter()) {
-                        *ab += a;
-                    }
-                }
-                for ab in &mut alpha_bar {
-                    *ab *= inv_t;
-                }
-
-                let mut order: Vec<usize> = (0..p).collect();
-                order.sort_unstable_by(|&a, &b| alpha_bar[b].total_cmp(&alpha_bar[a]));
-
-                let mut cum = 0.0f32;
-                let mut indices = Vec::new();
-                for &j in &order {
-                    cum += alpha_bar[j];
-                    indices.push(j);
-                    if cum >= coverage_target {
-                        break;
-                    }
-                }
-
-                CredibleSet {
-                    component: l,
-                    indices,
-                    coverage: cum,
-                }
-            })
-            .collect()
-    }
-}
+impl SparseResult {}
 
 /// PIP_j = (1/T) * sum_t [1 - prod_l(1 - alpha_l^(t)[j])]
 pub(crate) fn compute_pip(samples: &[SparseSample], p: usize) -> Vec<f32> {
@@ -186,51 +133,6 @@ mod tests {
     ////////////////////////////
     // Blackbox sampler tests //
     ////////////////////////////
-
-    #[test]
-    fn test_blackbox_single_signal() {
-        let n = 200;
-        let p = 50;
-        let causal = 17;
-        let beta_true = 2.0f32;
-        let noise_var = 1.0f32;
-
-        let x = random_x(n, p, 42);
-        let noise = random_noise(n, noise_var, 43);
-        let y = x.column(causal) * beta_true + &noise;
-
-        // Blackbox log-likelihood: -0.5 * ||y - X*theta||^2 / sigma2
-        let lnpdf = |theta: &DVector<f32>| -> f32 {
-            let pred = &x * theta;
-            let diff = &y - &pred;
-            -0.5 * diff.dot(&diff) / noise_var
-        };
-
-        let prior = SoftmaxNormalPrior::new(1.0, 10.0);
-        let config = McmcConfig {
-            n_samples: 2_000,
-            warmup: 1_000,
-            thin: 2,
-            seed: 123,
-        };
-
-        let result = mcmc_sparse(&lnpdf, p, &prior, &config, 1);
-
-        let max_pip_idx = result
-            .pip
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0;
-
-        assert_eq!(max_pip_idx, causal, "max PIP should be at causal SNP");
-        assert!(
-            result.pip[causal] > 0.5,
-            "PIP at causal should be > 0.5, got {}",
-            result.pip[causal]
-        );
-    }
 
     //////////////////////////////
     // Regression sampler tests //
@@ -356,44 +258,6 @@ mod tests {
             true_var,
             result.sigma2_eps_mean
         );
-    }
-
-    #[test]
-    fn test_credible_sets() {
-        let n = 200;
-        let p = 50;
-        let causal = 10;
-        let beta_true = 3.0f32;
-        let noise_var = 1.0f32;
-
-        let x = random_x(n, p, 55);
-        let noise = random_noise(n, noise_var, 56);
-        let y = x.column(causal) * beta_true + &noise;
-
-        let prior = SoftmaxNormalPrior::new(1.0, 10.0);
-        let config = McmcConfig {
-            n_samples: 2_000,
-            warmup: 1_000,
-            thin: 2,
-            seed: 66,
-        };
-        let reg = RegressionConfig {
-            estimate_residual_var: false,
-            residual_var: noise_var,
-            estimate_effect_var: false,
-        };
-
-        let result = mcmc_sparse_regression(&x, &y, &prior, &config, 1, &reg);
-        let cs = result.credible_sets(0.95);
-
-        assert_eq!(cs.len(), 1);
-        assert!(
-            cs[0].indices.contains(&causal),
-            "95% CS should contain causal SNP {}, got {:?}",
-            causal,
-            cs[0].indices
-        );
-        assert!(cs[0].coverage >= 0.95);
     }
 
     #[test]
