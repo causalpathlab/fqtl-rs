@@ -321,9 +321,12 @@ pub fn fittable_groups(z: &DMatrix<f32>) -> Vec<ObservedGroup> {
     fit
 }
 
-/// Group the traits (columns) of a block's z-scores (variants × traits, NaN =
-/// missing) by the variants they observe, in order of each group's first trait.
-pub fn observed_groups(z: &DMatrix<f32>) -> Vec<ObservedGroup> {
+/// Group the columns of `z` (NaN = missing) by the rows they observe, in
+/// order of each group's first column: the traits of a block's z-scores
+/// (variants × traits), or of phenotypes (individuals × traits).
+pub fn observed_groups<T: num_traits::Float + nalgebra::Scalar>(
+    z: &DMatrix<T>,
+) -> Vec<ObservedGroup> {
     let mut groups: Vec<ObservedGroup> = Vec::new();
     let mut index: FxHashMap<Vec<usize>, usize> = FxHashMap::default();
     for (t, col) in z.column_iter().enumerate() {

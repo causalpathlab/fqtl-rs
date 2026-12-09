@@ -9,7 +9,7 @@ use rust_htslib::tpool::ThreadPool;
 
 use fqtl_rs::io::plink::BedReader;
 
-use fqtl_rs::genomics::annotations::{read_bed_annotations, read_gtf};
+use fqtl_rs::genomics::annotations::read_gene_annotations;
 use fqtl_rs::io::genotype::{GenomicRegion, GenotypeReader};
 use fqtl_rs::io::text::mkdir_parent;
 use fqtl_rs::linalg::dmatrix::subset_columns;
@@ -320,17 +320,13 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<()> {
     // ── Step 3: Gene annotations ─────────────────────────────────────────
     let genes = if let Some(ref gff_file) = args.gff_file {
         info!("Reading gene annotations from {}", gff_file);
-        if gff_file.ends_with(".bed") || gff_file.ends_with(".bed.gz") {
-            read_bed_annotations(gff_file, Some(&args.chromosome), args.cis_window)?
-        } else {
-            read_gtf(
-                gff_file,
-                Some(&args.chromosome),
-                args.left_bound,
-                args.right_bound,
-                args.cis_window,
-            )?
-        }
+        read_gene_annotations(
+            gff_file,
+            Some(&args.chromosome),
+            args.left_bound,
+            args.right_bound,
+            args.cis_window,
+        )?
     } else {
         info!("Simulating {} gene annotations", args.num_genes);
         let region_start = args.left_bound.unwrap_or(0);

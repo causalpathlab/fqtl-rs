@@ -4,24 +4,27 @@
 
 use anyhow::{bail, ensure, Result};
 use clap::{Args, ValueEnum};
-use log::info;
-use nalgebra::{DMatrix, DVector};
+use log::{info, warn};
+use nalgebra::DMatrix;
 use rust_htslib::tpool::ThreadPool;
-use std::sync::Mutex;
 
-use fqtl_rs::io::results::{write_parameters, write_variant_results, VariantRow};
+use fqtl_rs::io::results::{write_parameters, write_variant_results};
+use fqtl_rs::linalg::dmatrix::{subset_columns, subset_rows};
+use fqtl_rs::linalg::traits::MatOps;
 use fqtl_rs::stats::{is_degenerate, mean_sd, standardize};
 use fqtl_rs::summary_stats::pipeline::{
-    block_genotypes, filter_individuals, fit_blocks, read_genotypes, report_top_hits,
-    select_ld_blocks, GenotypeInputParams,
+    block_genotypes, filter_individuals, fit_blocks_with, read_genotypes, report_top_hits,
+    select_ld_blocks, variant_rows, BlockFitResult, BlockTraitFit, GenotypeInputParams,
 };
+use fqtl_rs::summary_stats::rss::observed_groups;
 use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
 use fqtl_rs::susie::{fit_block_cavi, fit_block_sgvb, SgvbFitParams};
+use std::borrow::Cow;
 
 use super::common::{
-    num_iterations, DeviceArgs, GenotypeArgs, LdBlockArgs, ModelArg, PhenotypeArgs, RunArgs,
-    SeedArgs, SgvbArgs, SusieModelArgs,
+    num_iterations, skipped_json, DeviceArgs, GeneArgs, GenotypeArgs, LdBlockArgs, ModelArg,
+    PhenotypeArgs, RunArgs, SeedArgs, SgvbArgs, SusieModelArgs,
 };
 
 /// Inference algorithm for `fit-susie`.
@@ -44,6 +47,9 @@ pub struct FitSusieArgs {
 
     #[command(flatten)]
     pub ld: LdBlockArgs,
+
+    #[command(flatten)]
+    pub genes: GeneArgs,
 
     #[command(flatten)]
     pub model: SusieModelArgs,
@@ -101,14 +107,37 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
     let n = geno.num_individuals();
     ensure!(n > 2, "fit-susie: only {n} individuals with complete data");
     info!(
-        "fit-susie: {} individuals, {} variants, {} covariates",
+        "fit-susie: {} individuals, {} variants, {} traits, {} covariates",
         n,
         geno.num_snps(),
+        pheno.names.len(),
         pheno.w.ncols()
     );
-    let y = residual_phenotype(&pheno.y, &pheno.w)?;
+    let names = &pheno.names;
+    let (y, mut skipped) = residual_phenotypes(&pheno.y, &pheno.w);
+    for (t, why) in &skipped {
+        warn!("trait {}: {why}; not fitted", names[*t]);
+    }
     let blocks = select_ld_blocks(&geno, &args.ld.to_params(args.rng.seed))?;
     info!("Using {} LD blocks", blocks.len());
+    let mut assigned =
+        args.genes
+            .assign(&blocks, &geno, names, args.genotypes.chromosome.as_deref())?;
+    // traits whose phenotype could not be used stay out of every block
+    let mut is_skipped = vec![false; names.len()];
+    for (t, _) in &skipped {
+        is_skipped[*t] = true;
+    }
+    for traits in &mut assigned.per_block {
+        traits.retain(|&t| !is_skipped[t]);
+    }
+    skipped.extend(
+        assigned
+            .skipped
+            .into_iter()
+            .filter(|(t, _)| !is_skipped[*t]),
+    );
+    let per_block = &assigned.per_block;
 
     // ── fit ─────────────────────────────────────────────────────────────
     let mut prior_vars = args.model.prior_vars()?;
@@ -122,16 +151,6 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
         args.algorithm, args.model.num_components, prior_vars, num_jobs
     );
 
-    // Marginal z-scores, filled in from each block's standardized genotypes.
-    let yty = compute_yty_diagonal(&y);
-    let z_marginal = Mutex::new(DMatrix::<f32>::zeros(geno.num_snps(), 1));
-    let add_marginal_z = |x_block: &DMatrix<f32>, block: &LdBlock| {
-        let recs = compute_block_sumstats(x_block, &y, &yty, block.snp_start);
-        let mut z = z_marginal.lock().expect("z_marginal lock");
-        for rec in recs {
-            z[(rec.snp_idx, 0)] = rec.z;
-        }
-    };
     let sgvb_config = args.sgvb.to_params(
         &args.model,
         prior_vars.clone(),
@@ -139,61 +158,78 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
         0,
         args.rng.seed,
     );
-
-    let results = fit_blocks(&blocks, 1, num_jobs, |block_idx, block| {
-        let x_block = block_genotypes(&geno, block);
-        add_marginal_z(&x_block, block);
-        if cavi {
-            fit_block_cavi(
-                &x_block,
-                &y,
-                args.model.num_components,
-                num_iterations,
-                args.tol,
-                &prior_vars,
-            )
+    // a skipped (under 10 variants) or failed block: zero results, but its
+    // marginal z-scores are still reported
+    let zeros = |block_idx: usize, block: &LdBlock, avg_elbo: f32| {
+        let traits = &per_block[block_idx];
+        let (m, k) = (block.num_snps(), traits.len());
+        let z = if k == 0 {
+            DMatrix::zeros(m, 0)
         } else {
-            let config = SgvbFitParams {
-                batch_size: args
-                    .sgvb
-                    .batch_size
-                    .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(block.num_snps())),
-                seed: args.rng.seed.wrapping_add(block_idx as u64),
-                ..sgvb_config.clone()
-            };
-            fit_block_sgvb(&x_block, &y, None, &config, &device)
+            subset_columns(&y, traits.iter().copied())
+                .and_then(|y_block| marginal_z(&block_genotypes(&geno, block), &y_block))
+                .unwrap_or_else(|_| DMatrix::from_element(m, k, f32::NAN))
+        };
+        BlockTraitFit {
+            traits: traits.clone(),
+            z,
+            fit: BlockFitResult::zeros(m, k, avg_elbo),
         }
-    })?;
+    };
+
+    let results = fit_blocks_with(
+        &blocks,
+        num_jobs,
+        zeros,
+        |r| r.fit.avg_elbo,
+        |block_idx, block| {
+            let traits = &per_block[block_idx];
+            if traits.is_empty() {
+                return Ok(zeros(block_idx, block, 0.0));
+            }
+            let x_block = block_genotypes(&geno, block);
+            let y_block = subset_columns(&y, traits.iter().copied())?;
+            let z = marginal_z(&x_block, &y_block)?;
+            let fit = if cavi {
+                fit_block_cavi(
+                    &x_block,
+                    &y_block,
+                    args.model.num_components,
+                    num_iterations,
+                    args.tol,
+                    &prior_vars,
+                )?
+            } else {
+                let config = SgvbFitParams {
+                    batch_size: args
+                        .sgvb
+                        .batch_size
+                        .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(block.num_snps())),
+                    seed: args.rng.seed.wrapping_add(block_idx as u64),
+                    ..sgvb_config.clone()
+                };
+                fit_block_sgvb(&x_block, &y_block, None, &config, &device)?
+            };
+            Ok(BlockTraitFit {
+                traits: traits.clone(),
+                z,
+                fit,
+            })
+        },
+    )?;
 
     // ── output ──────────────────────────────────────────────────────────
-    // fit_blocks skips blocks under 10 variants; their z-scores are filled in here.
-    for block in blocks.iter().filter(|b| b.num_snps() < 10) {
-        add_marginal_z(&block_genotypes(&geno, block), block);
-    }
-    let z_marginal = z_marginal.into_inner().expect("z_marginal lock");
-    report_top_hits(&results, &blocks, &z_marginal, &geno, 1);
-
-    let rows: Vec<VariantRow> = results
-        .iter()
-        .flat_map(|(block_idx, res)| {
-            let block = &blocks[*block_idx];
-            let z_marginal = &z_marginal;
-            (0..block.num_snps()).map(move |j| {
-                let snp_idx = block.snp_start + j;
-                VariantRow {
-                    snp_idx,
-                    labels: vec![],
-                    pip: res.pip[(j, 0)],
-                    effect_mean: res.effect_mean[(j, 0)],
-                    effect_std: res.effect_std[(j, 0)],
-                    z_marginal: z_marginal[(snp_idx, 0)],
-                }
-            })
-        })
-        .collect();
+    report_top_hits(&results, &blocks, names, &geno);
+    let rows = variant_rows(&results, &blocks, names);
     let out = &args.run.output;
     let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
-    write_variant_results(&format!("{out}.results.bed.gz"), &[], &rows, &geno, &tpool)?;
+    write_variant_results(
+        &format!("{out}.results.bed.gz"),
+        &["trait"],
+        &rows,
+        &geno,
+        &tpool,
+    )?;
     write_parameters(
         &format!("{out}.parameters.json"),
         &serde_json::json!({
@@ -208,6 +244,8 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
             "num_snps": geno.num_snps(),
             "num_covariates": pheno.w.ncols(),
             "num_blocks": blocks.len(),
+            "traits": names,
+            "skipped_traits": skipped_json(names, &skipped),
             "seed": args.rng.seed,
         }),
     )?;
@@ -215,28 +253,95 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
     Ok(())
 }
 
-/// Residual of `y` after least squares on an intercept and the covariates `w`,
-/// scaled to unit variance; shape (n, 1).
-fn residual_phenotype(y: &[f64], w: &DMatrix<f64>) -> Result<DMatrix<f32>> {
-    let n = y.len();
+/// Each column of `y` (NaN = missing) on its observed rows: the residual after
+/// least squares on an intercept and the covariates `w`, scaled to unit
+/// variance; NaN where missing. Columns missing the same rows share one fit.
+/// Columns that cannot be used come back as `(column, reason)`, all NaN.
+fn residual_phenotypes(y: &DMatrix<f64>, w: &DMatrix<f64>) -> (DMatrix<f32>, Vec<(usize, String)>) {
+    let mut out = DMatrix::<f32>::from_element(y.nrows(), y.ncols(), f32::NAN);
+    let mut skipped = Vec::new();
+    for group in observed_groups(y) {
+        let fitted = (|| {
+            let rows = || group.rows.iter().copied();
+            let y_obs = subset_rows(&subset_columns(y, group.cols.iter().copied())?, rows())?;
+            residual_phenotype(&y_obs, &subset_rows(w, rows())?)
+        })();
+        match fitted {
+            Ok(resids) => {
+                for (c, res) in group.cols.iter().zip(resids) {
+                    match res {
+                        Ok(r) => {
+                            for (&i, &v) in group.rows.iter().zip(r.iter()) {
+                                out[(i, *c)] = v;
+                            }
+                        }
+                        Err(e) => skipped.push((*c, e.to_string())),
+                    }
+                }
+            }
+            Err(e) => skipped.extend(group.cols.iter().map(|&c| (c, e.to_string()))),
+        }
+    }
+    skipped.sort_by_key(|(c, _)| *c);
+    (out, skipped)
+}
+
+/// Marginal z-scores (variants × traits) of the columns of `y` (NaN = missing)
+/// on the block's variants. Each group of traits missing the same rows is
+/// computed on those observed rows, with the genotypes re-standardized there.
+fn marginal_z(x_block: &DMatrix<f32>, y: &DMatrix<f32>) -> Result<DMatrix<f32>> {
+    let mut z = DMatrix::<f32>::zeros(x_block.ncols(), y.ncols());
+    for group in observed_groups(y) {
+        let x = if group.rows.len() == x_block.nrows() {
+            Cow::Borrowed(x_block)
+        } else {
+            let mut x = subset_rows(x_block, group.rows.iter().copied())?;
+            x.scale_columns_inplace();
+            Cow::Owned(x)
+        };
+        let y_obs = subset_rows(
+            &subset_columns(y, group.cols.iter().copied())?,
+            group.rows.iter().copied(),
+        )?;
+        let yty = compute_yty_diagonal(&y_obs);
+        for rec in compute_block_sumstats(&x, &y_obs, &yty, 0) {
+            z[(rec.snp_idx, group.cols[rec.trait_idx])] = rec.z;
+        }
+    }
+    Ok(z)
+}
+
+/// Residuals of the columns of `y` (n × k, all observed) after least squares on
+/// an intercept and the covariates `w`, each scaled to unit variance (n × 1).
+/// One decomposition of the design for all columns; a column with no variance
+/// left is an error of its own.
+fn residual_phenotype(y: &DMatrix<f64>, w: &DMatrix<f64>) -> Result<Vec<Result<DMatrix<f32>>>> {
+    let n = y.nrows();
+    ensure!(
+        n > w.ncols() + 2,
+        "only {n} observed values for {} covariates",
+        w.ncols()
+    );
     let design = DMatrix::from_fn(
         n,
         w.ncols() + 1,
         |i, j| if j == 0 { 1.0 } else { w[(i, j - 1)] },
     );
-    let yv = DVector::from_column_slice(y);
-    let coef = design
-        .clone()
-        .svd(true, true)
-        .solve(&yv, 1e-10)
-        .map_err(|e| anyhow::anyhow!("regressing out covariates: {e}"))?;
-    let resid = yv - design * coef;
-    let mut resid: Vec<f64> = resid.iter().copied().collect();
-    let (m, sd) = mean_sd(&resid);
-    ensure!(
-        !is_degenerate(m, sd),
-        "phenotype has no variance left after regressing out covariates"
-    );
-    standardize(&mut resid);
-    Ok(DMatrix::from_fn(n, 1, |i, _| resid[i] as f32))
+    let svd = design.clone().svd(true, true);
+    Ok(y.column_iter()
+        .map(|col| {
+            let yv = col.into_owned();
+            let coef = svd
+                .solve(&yv, 1e-10)
+                .map_err(|e| anyhow::anyhow!("regressing out covariates: {e}"))?;
+            let mut resid: Vec<f64> = (yv - &design * coef).iter().copied().collect();
+            let (m, sd) = mean_sd(&resid);
+            ensure!(
+                !is_degenerate(m, sd),
+                "phenotype has no variance left after regressing out covariates"
+            );
+            standardize(&mut resid);
+            Ok(DMatrix::from_fn(n, 1, |i, _| resid[i] as f32))
+        })
+        .collect())
 }

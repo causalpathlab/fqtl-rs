@@ -19,6 +19,9 @@ struct SumstatColumns {
     a1: Option<usize>,
     a2: Option<usize>,
     trait_idx: Option<usize>,
+    /// The trait column is `trait`, holding names, rather than column indices
+    /// (`trait_idx`, `phenotype_idx`).
+    trait_named: bool,
     n: Option<usize>,
     z: usize,
 }
@@ -33,6 +36,7 @@ const DEFAULT_COLS: SumstatColumns = SumstatColumns {
     a1: Some(4),
     a2: Some(5),
     trait_idx: Some(6),
+    trait_named: false,
     n: Some(7),
     z: 10,
 };
@@ -47,6 +51,7 @@ const LEGACY_COLS: SumstatColumns = SumstatColumns {
     a1: None,
     a2: None,
     trait_idx: Some(4),
+    trait_named: false,
     n: Some(5),
     z: 8,
 };
@@ -78,16 +83,30 @@ fn parse_header(header: &str) -> Option<SumstatColumns> {
         a1: find(&["a1", "ea", "effect_allele", "alt"]),
         a2: find(&["a2", "nea", "non_effect_allele", "other_allele", "ref"]),
         trait_idx: find(&["trait_idx", "trait", "phenotype_idx"]),
+        trait_named: find(&["trait_idx", "phenotype_idx"]).is_none() && find(&["trait"]).is_some(),
         n: find(&["n", "sample_size", "nobs"]),
         z,
     })
+}
+
+/// Z-scores read from a summary statistics file.
+pub struct SumstatZscores {
+    /// Shape (reference variants × traits); NaN where a variant has no usable
+    /// record for a trait.
+    pub zscores: DMatrix<f32>,
+    /// Trait names. A `trait_idx` (or `phenotype_idx`) column holds column
+    /// indices, named "0", "1", ...; a `trait` column holds names, in order of
+    /// first appearance. One trait "0" without a trait column.
+    pub trait_names: Vec<Box<str>>,
+    pub median_n: u64,
 }
 
 /// Read z-scores and median sample size from a BGZF-compressed summary statistics file.
 ///
 /// Returns a matrix of z-scores (M × T) aligned to the reference panel SNP ordering.
 /// SNPs in the sumstat file that are not in the reference panel are skipped;
-/// reference panel SNPs missing from the sumstat file get z-score = 0.
+/// reference panel SNPs missing from the sumstat file, or dropped by allele
+/// checks, get NaN (missing).
 ///
 /// When ref_chromosomes/ref_positions are provided, primary matching uses (chr, position).
 /// Falls back to snp_id matching otherwise; pass empty slices to match on snp_id alone.
@@ -100,7 +119,7 @@ pub fn read_sumstat_zscores_with_n(
     ref_positions: &[u64],
     ref_allele1: &[Box<str>],
     ref_allele2: &[Box<str>],
-) -> Result<(DMatrix<f32>, u64)> {
+) -> Result<SumstatZscores> {
     let reader = bgzf::Reader::from_path(path)?;
     let buf_reader = BufReader::new(reader);
 
@@ -124,8 +143,10 @@ pub fn read_sumstat_zscores_with_n(
         .map(|(i, id)| (id.as_ref(), i))
         .collect();
 
-    let mut max_trait_idx: usize = 0;
-    let mut records: Vec<(usize, usize, f32)> = Vec::new(); // (snp_idx, trait_idx, z)
+    // trait keys in order of first appearance
+    let mut trait_keys: Vec<Box<str>> = Vec::new();
+    let mut trait_of: HashMap<Box<str>, usize> = Default::default();
+    let mut records: Vec<(usize, usize, f32)> = Vec::new(); // (snp_idx, trait key, z)
     let mut sample_sizes: Vec<u64> = Vec::new();
     let mut cols: Option<SumstatColumns> = None;
     let mut n_ambiguous: usize = 0;
@@ -184,11 +205,15 @@ pub fn read_sumstat_zscores_with_n(
         let snp_id = c.snp_id.map(|i| fields[i]);
         let sum_a1 = c.a1.map(|i| fields[i]);
         let sum_a2 = c.a2.map(|i| fields[i]);
-        let trait_idx: usize = c
-            .trait_idx
-            .map(|i| fields[i].parse())
-            .transpose()?
-            .unwrap_or(0);
+        let key = c.trait_idx.map_or("0", |i| fields[i]);
+        let trait_idx = match trait_of.get(key) {
+            Some(&t) => t,
+            None => {
+                trait_keys.push(key.into());
+                trait_of.insert(key.into(), trait_keys.len() - 1);
+                trait_keys.len() - 1
+            }
+        };
         let n: u64 = c.n.map(|i| fields[i].parse()).transpose()?.unwrap_or(0);
         let z: f32 = fields[c.z].parse()?;
 
@@ -243,16 +268,27 @@ pub fn read_sumstat_zscores_with_n(
             // If sumstat has no allele columns but ref does, keep z as-is (no alignment possible)
         }
 
-        max_trait_idx = max_trait_idx.max(trait_idx);
         records.push((snp_idx, trait_idx, z_final));
         sample_sizes.push(n);
     }
 
-    let num_traits = if records.is_empty() {
-        1
+    // keys of an index column (or the "0" of no trait column) that are all
+    // integers are column indices; otherwise keys are names
+    let as_index = !cols.as_ref().is_some_and(|c| c.trait_named);
+    let indices: Option<Vec<usize>> = if as_index {
+        trait_keys.iter().map(|k| k.parse().ok()).collect()
     } else {
-        max_trait_idx + 1
+        None
     };
+    let (trait_names, column): (Vec<Box<str>>, Vec<usize>) = match indices {
+        Some(idx) if !idx.is_empty() => {
+            let num = idx.iter().max().map_or(1, |m| m + 1);
+            ((0..num).map(|t| t.to_string().into()).collect(), idx)
+        }
+        None if !trait_keys.is_empty() => (trait_keys.clone(), (0..trait_keys.len()).collect()),
+        _ => (vec!["0".into()], vec![]),
+    };
+    let num_traits = trait_names.len();
 
     sample_sizes.sort_unstable();
     let median_n = if sample_sizes.is_empty() {
@@ -290,12 +326,16 @@ pub fn read_sumstat_zscores_with_n(
         warn!("Dropped {} records with mismatched alleles", n_mismatch);
     }
 
-    let mut zscores = DMatrix::<f32>::zeros(m, num_traits);
-    for (snp_idx, trait_idx, z) in records {
-        zscores[(snp_idx, trait_idx)] = z;
+    let mut zscores = DMatrix::<f32>::from_element(m, num_traits, f32::NAN);
+    for (snp_idx, key, z) in records {
+        zscores[(snp_idx, column[key])] = z;
     }
 
-    Ok((zscores, median_n))
+    Ok(SumstatZscores {
+        zscores,
+        trait_names,
+        median_n,
+    })
 }
 
 #[cfg(test)]
@@ -320,6 +360,39 @@ mod tests {
     }
 
     #[test]
+    fn traits_may_be_named() {
+        let path = write_bgzf(&[
+            "#chr\tstart\tend\tsnp_id\ttrait\tn\tbeta\tse\tz\tpvalue",
+            "chr1\t99\t100\trs1\tENSG2\t100\t0.1\t0.05\t2.0\t0.05",
+            "chr1\t99\t100\trs1\tENSG1\t100\t0.2\t0.05\t4.0\t0.001",
+            "chr1\t199\t200\trs2\tENSG2\t100\t-0.1\t0.05\t-2.0\t0.05",
+        ]);
+        let ref_snp_ids: Vec<Box<str>> = vec![Box::from("rs1"), Box::from("rs2")];
+        let ss = read_sumstat_zscores_with_n(&path, &ref_snp_ids, &[], &[], &[], &[]).unwrap();
+        // in order of first appearance
+        assert_eq!(ss.trait_names, vec![Box::from("ENSG2"), Box::from("ENSG1")]);
+        assert_eq!(ss.zscores[(0, 0)], 2.0);
+        assert_eq!(ss.zscores[(0, 1)], 4.0);
+        assert_eq!(ss.zscores[(1, 0)], -2.0);
+        assert!(ss.zscores[(1, 1)].is_nan());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn integer_ids_under_a_trait_header_are_names() {
+        let path = write_bgzf(&[
+            "#chr\tstart\tend\tsnp_id\ttrait\tn\tbeta\tse\tz\tpvalue",
+            "chr1\t99\t100\trs1\t7157\t100\t0.1\t0.05\t2.0\t0.05",
+            "chr1\t99\t100\trs1\t672\t100\t0.2\t0.05\t4.0\t0.001",
+        ]);
+        let ref_snp_ids: Vec<Box<str>> = vec![Box::from("rs1")];
+        let ss = read_sumstat_zscores_with_n(&path, &ref_snp_ids, &[], &[], &[], &[]).unwrap();
+        assert_eq!(ss.trait_names, vec![Box::from("7157"), Box::from("672")]);
+        assert_eq!(ss.zscores.ncols(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn test_read_sumstat_zscores_legacy_format() {
         // Old format without allele columns
         let path = write_bgzf(&[
@@ -334,15 +407,17 @@ mod tests {
         let ref_snp_ids: Vec<Box<str>> =
             vec![Box::from("rs1"), Box::from("rs2"), Box::from("rs_missing")];
 
-        let (zscores, _) =
-            read_sumstat_zscores_with_n(&path, &ref_snp_ids, &[], &[], &[], &[]).unwrap();
+        let ss = read_sumstat_zscores_with_n(&path, &ref_snp_ids, &[], &[], &[], &[]).unwrap();
+        let zscores = ss.zscores;
 
         assert_eq!(zscores.nrows(), 3);
         assert_eq!(zscores.ncols(), 2);
+        assert_eq!(ss.trait_names, vec![Box::from("0"), Box::from("1")]);
         assert!((zscores[(0, 0)] - 2.0).abs() < 1e-6); // rs1, trait 0
         assert!((zscores[(0, 1)] - 4.0).abs() < 1e-6); // rs1, trait 1
         assert!((zscores[(1, 0)] - (-2.0)).abs() < 1e-6); // rs2, trait 0
-        assert!((zscores[(2, 0)]).abs() < 1e-6); // rs_missing -> 0
+        assert!(zscores[(2, 0)].is_nan()); // rs_missing
+        assert!(zscores[(2, 1)].is_nan());
 
         let _ = std::fs::remove_file(&path);
     }
@@ -364,9 +439,10 @@ mod tests {
         let ref_a1: Vec<Box<str>> = vec![Box::from("A"), Box::from("G")];
         let ref_a2: Vec<Box<str>> = vec![Box::from("C"), Box::from("T")];
 
-        let (zscores, _) =
+        let ss =
             read_sumstat_zscores_with_n(&path, &ref_snp_ids, &ref_chrs, &ref_pos, &ref_a1, &ref_a2)
                 .unwrap();
+        let zscores = ss.zscores;
 
         assert_eq!(zscores.nrows(), 2);
         // rs1 matched by chr+pos despite different snp_id, alleles same
@@ -393,9 +469,10 @@ mod tests {
         let ref_a1: Vec<Box<str>> = vec![Box::from("A"), Box::from("A")];
         let ref_a2: Vec<Box<str>> = vec![Box::from("C"), Box::from("G")];
 
-        let (zscores, _) =
+        let ss =
             read_sumstat_zscores_with_n(&path, &ref_snp_ids, &ref_chrs, &ref_pos, &ref_a1, &ref_a2)
                 .unwrap();
+        let zscores = ss.zscores;
 
         assert_eq!(zscores.nrows(), 2);
         // rs1: same alleles, z unchanged
@@ -424,14 +501,15 @@ mod tests {
         let ref_a1: Vec<Box<str>> = vec![Box::from("A"), Box::from("C"), Box::from("A")];
         let ref_a2: Vec<Box<str>> = vec![Box::from("T"), Box::from("G"), Box::from("G")];
 
-        let (zscores, _) =
+        let ss =
             read_sumstat_zscores_with_n(&path, &ref_snp_ids, &ref_chrs, &ref_pos, &ref_a1, &ref_a2)
                 .unwrap();
+        let zscores = ss.zscores;
 
         assert_eq!(zscores.nrows(), 3);
-        // rs1 and rs2 dropped (strand-ambiguous) → 0
-        assert!((zscores[(0, 0)]).abs() < 1e-6);
-        assert!((zscores[(1, 0)]).abs() < 1e-6);
+        // rs1 and rs2 dropped (strand-ambiguous) → missing
+        assert!(zscores[(0, 0)].is_nan());
+        assert!(zscores[(1, 0)].is_nan());
         // rs3 kept
         assert!((zscores[(2, 0)] - 5.0).abs() < 1e-6);
 
@@ -454,9 +532,10 @@ mod tests {
         let ref_a1: Vec<Box<str>> = vec![Box::from("A"), Box::from("A")];
         let ref_a2: Vec<Box<str>> = vec![Box::from("C"), Box::from("G")];
 
-        let (zscores, _) =
+        let ss =
             read_sumstat_zscores_with_n(&path, &ref_snp_ids, &ref_chrs, &ref_pos, &ref_a1, &ref_a2)
                 .unwrap();
+        let zscores = ss.zscores;
 
         assert_eq!(zscores.nrows(), 2);
         assert!((zscores[(0, 0)] - 2.0).abs() < 1e-6);
