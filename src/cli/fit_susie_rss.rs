@@ -5,6 +5,7 @@
 
 use anyhow::{bail, ensure, Result};
 use clap::{Args, ValueEnum};
+use fqtl_rs::engine::candle_core::Device;
 use log::info;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
@@ -227,6 +228,9 @@ impl FitSusieRssArgs {
         if self.prs && self.model.model != ModelArg::Susie {
             bail!("--prs fits --model susie only");
         }
+        if self.prs && self.sigma2_inf > 0.0 {
+            bail!("--sigma2-inf needs --algorithm sgvb without --prs");
+        }
         if not_sgvb_rss && self.refine {
             bail!("--refine needs --algorithm sgvb without --prs");
         }
@@ -267,7 +271,7 @@ impl FitSusieRssArgs {
             prior_vars,
             elbo_window: self.sgvb.elbo_window,
             seed: self.rng.seed,
-            sigma2_inf: if self.prs { 0.0 } else { self.sigma2_inf },
+            sigma2_inf: self.sigma2_inf,
             prior_alpha: self.sgvb.prior_alpha,
         }
     }
@@ -482,7 +486,9 @@ fn fit_mcmc(
     prior_vars: &[f32],
 ) -> Result<(BlockResults, serde_json::Value)> {
     // MCMC takes a single prior variance: the median of the grid.
-    let prior_var = prior_vars[prior_vars.len() / 2];
+    let mut sorted = prior_vars.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let prior_var = sorted[sorted.len() / 2];
     info!("MCMC prior_var: {:.4}", prior_var);
 
     let prior_type = match args.model.model {
@@ -557,7 +563,11 @@ fn fit_prs(
         run.num_jobs,
     );
 
-    let device = args.device.to_device()?;
+    // CAVI runs on the CPU; only SGVB uses --device.
+    let device = match algo {
+        RssAlgorithm::Cavi => Device::Cpu,
+        _ => args.device.to_device()?,
+    };
     let num_iterations = args.num_iterations.unwrap_or(match algo {
         RssAlgorithm::Cavi => 100,
         _ => 1000,

@@ -423,6 +423,9 @@ impl PhenotypeArgs {
     /// phenotype and, if given, finite covariates.
     pub fn read(&self, geno: &GenotypeMatrix) -> Result<Phenotype> {
         let pheno = read_id_table(&self.pheno)?;
+        if pheno.names.is_empty() {
+            bail!("{} has no phenotype column after the id column", self.pheno);
+        }
         let pcol = match &self.pheno_col {
             Some(c) => pheno
                 .names
@@ -450,6 +453,17 @@ impl PhenotypeArgs {
             })
             .collect();
         let n = keep.len();
+        if n == 0 {
+            bail!(
+                "no genotyped individual has a finite phenotype{} in {}",
+                if covar.is_some() {
+                    " and covariates"
+                } else {
+                    ""
+                },
+                self.pheno
+            );
+        }
         let y: Vec<f64> = keep
             .iter()
             .map(|&i| pheno.rows[&geno.individual_ids[i]][pcol])

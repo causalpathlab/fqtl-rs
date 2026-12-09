@@ -4,6 +4,7 @@
 
 use anyhow::{bail, ensure, Result};
 use clap::{Args, ValueEnum};
+use fqtl_rs::engine::candle_core::Device;
 use log::info;
 use nalgebra::{DMatrix, DVector};
 use rust_htslib::tpool::ThreadPool;
@@ -84,6 +85,10 @@ pub struct FitSusieArgs {
 pub fn run(args: &FitSusieArgs) -> Result<()> {
     args.run.init()?;
     info!("Starting fit-susie");
+    ensure!(
+        args.genotypes.chromosome.is_some(),
+        "fit-susie needs --chromosome (LD blocks are estimated within one chromosome)"
+    );
     let cavi = args.algorithm == SusieAlgorithm::Cavi;
     if cavi && args.model.model != ModelArg::Susie {
         bail!("--algorithm cavi fits --model susie only");
@@ -119,7 +124,12 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
     } else {
         args.run.num_jobs()
     };
-    let device = args.device.to_device()?;
+    // CAVI runs on the CPU; only SGVB uses --device.
+    let device = if cavi {
+        Device::Cpu
+    } else {
+        args.device.to_device()?
+    };
     info!(
         "Algorithm: {:?}, L={}, prior_vars={:?}, jobs: {}",
         args.algorithm, args.model.num_components, prior_vars, num_jobs
