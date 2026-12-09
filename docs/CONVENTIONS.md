@@ -56,14 +56,31 @@ existing code in line with them; new code follows them from the start.
 - Every command writes `{out}.parameters.json` with keys `command`, `version`
   and `args` (serialized, not `Debug`), plus a method summary where there is one.
 - Fine-mapping methods share one format:
-  - `{out}.results.bed.gz`: `#chr start end snp_id [trait] pip cs
+  - `{out}.results.bed.gz`: `#chr start end snp_id [trait] block pip cs
     posterior_mean posterior_se z_marginal`, then method-specific columns.
     - `pip` = 1 − Πₗ(1 − αₗⱼ).
-    - `cs` is the credible-set label (`L1`, `L2`, …, or `.`).
+    - `block` is the variant's LD block (its index in the run's block list).
+    - `cs` is the credible-set label (`L1`, `L2`, …, or `.`) within the
+      block, so (trait, block, cs) names a set; a variant in several sets
+      gets the one where its α is largest.
     - `posterior_mean` = Σₗ αₗⱼ bₗⱼ; `posterior_se` =
-      √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − posterior_mean²).
-  - `{out}.credible_sets.tsv.gz`: `[trait] cs snp_id alpha cum_alpha`, one
-    row per member in decreasing α.
+      √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − posterior_mean²). For SuSiE, bₗⱼ and sₗⱼ are
+      effect l's posterior mean and sd; for NATTO, θⱼ and its IJ se from the
+      round that selected effect l.
+    - NATTO adds `theta theta_se`: the final round's unshrunk adjusted
+      contrast and its IJ se.
+  - `{out}.credible_sets.tsv.gz`: `[trait] block cs snp_id alpha cum_alpha`,
+    one row per member in decreasing α; (trait, block, cs) names a set.
+    SuSiE sets are at 95% coverage and dropped when their members' smallest
+    absolute correlation is below 0.5 (susieR's purity filter); NATTO's are
+    its selected effects' sets at `--coverage`.
+    An effect whose weights on the variants sum to less than 0.5 (the rest on
+    SGVB's null slot or BiSuSiE's trait gate) gets no set; otherwise `alpha`
+    is its weight normalized over the variants, so a set covers the effect's
+    location given it is present.
+    With `fit-susie-rss --refine`, `pip` and the posterior columns of the
+    refitted variants come from the joint fit, while `cs` and the sets stay
+    those of the per-block fits.
 - Other tables are `{out}.<what>.parquet`. The variant column is always
   `snp_id`.
 - Simulations write `{out}.ground_truth.tsv.gz`, `{out}.pheno.tsv.gz` and

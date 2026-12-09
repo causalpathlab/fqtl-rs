@@ -11,8 +11,10 @@ use crate::engine::sgvb::{
 };
 use crate::linalg::masked::{Masked, MaskedMatOps};
 use crate::linalg::traits::ConvertMatOps;
+use crate::stats::CredibleSet;
 use crate::summary_stats::pipeline::BlockFitResult;
 use crate::summary_stats::rss::ObservedGroup;
+use crate::susie::susie_credible_sets;
 use anyhow::{ensure, Result};
 use log::{info, warn};
 use nalgebra::DMatrix;
@@ -99,23 +101,44 @@ pub struct PriorFitResult {
     pub column_elbos: Vec<f32>,
     /// Shape (p, k).
     pub pip: DMatrix<f32>,
-    pub effect_mean: DMatrix<f32>,
-    pub effect_std: DMatrix<f32>,
+    pub posterior_mean: DMatrix<f32>,
+    pub posterior_se: DMatrix<f32>,
+    /// Per column, its credible sets (none for spike-and-slab).
+    pub credible_sets: Vec<Vec<CredibleSet>>,
 }
 
 impl PriorFitResult {
-    /// Read a trained model's results.
-    pub(crate) fn new(genetic: &GeneticModel, elbo: LoopElbo, k: usize) -> Result<Self> {
-        let (pip, effect_mean, effect_std) = genetic.extract_results()?;
+    /// Read a trained model's results; credible sets are pure in `x` (the
+    /// genotypes of the fitted variants).
+    pub(crate) fn new(
+        genetic: &GeneticModel,
+        elbo: LoopElbo,
+        k: usize,
+        x: &DMatrix<f32>,
+    ) -> Result<Self> {
+        let (pip, posterior_mean, posterior_se) = genetic.extract_results()?;
         let from = <DMatrix<f32> as ConvertMatOps>::from_tensor;
+        let credible_sets = match genetic.alpha()? {
+            // (L, p, k) -> per column, alpha[l][j]
+            Some(a) => a
+                .to_dtype(DType::F32)?
+                .permute((2, 0, 1))?
+                .contiguous()?
+                .to_vec3::<f32>()?
+                .iter()
+                .map(|alpha| susie_credible_sets(alpha, x))
+                .collect(),
+            None => vec![Vec::new(); k],
+        };
         Ok(Self {
+            credible_sets,
             column_elbos: elbo
                 .columns
                 .unwrap_or_else(|| vec![elbo.total / k.max(1) as f32; k]),
             elbo: elbo.total,
             pip: from(&pip)?,
-            effect_mean: from(&effect_mean)?,
-            effect_std: from(&effect_std)?,
+            posterior_mean: from(&posterior_mean)?,
+            posterior_se: from(&posterior_se)?,
         })
     }
 
@@ -125,8 +148,9 @@ impl PriorFitResult {
             elbo,
             column_elbos: vec![elbo / k.max(1) as f32; k],
             pip: DMatrix::zeros(p, k),
-            effect_mean: DMatrix::zeros(p, k),
-            effect_std: DMatrix::zeros(p, k),
+            posterior_mean: DMatrix::zeros(p, k),
+            posterior_se: DMatrix::zeros(p, k),
+            credible_sets: vec![Vec::new(); k],
         }
     }
 }
@@ -161,8 +185,11 @@ impl PerPriorFitResult {
         for (f, g) in self.fits.iter_mut().zip(other.fits) {
             f.elbo += g.elbo;
             group.scatter(&g.pip, &mut f.pip);
-            group.scatter(&g.effect_mean, &mut f.effect_mean);
-            group.scatter(&g.effect_std, &mut f.effect_std);
+            group.scatter(&g.posterior_mean, &mut f.posterior_mean);
+            group.scatter(&g.posterior_se, &mut f.posterior_se);
+            for (&t, sets) in group.cols.iter().zip(&g.credible_sets) {
+                f.credible_sets[t] = group.scatter_sets(sets);
+            }
             for (&t, e) in group.cols.iter().zip(g.column_elbos) {
                 f.column_elbos[t] = e;
             }
@@ -178,6 +205,15 @@ impl PerPriorFitResult {
             .collect()
     }
 
+    /// The summed ELBO of each column under its chosen prior.
+    pub fn best_avg_elbo(&self) -> f32 {
+        self.best_priors()
+            .iter()
+            .enumerate()
+            .map(|(t, &i)| self.fits[i].column_elbos[t])
+            .sum()
+    }
+
     /// Each column's results under its chosen prior ([`Self::best_priors`]).
     pub fn best_result(&self) -> BlockFitResult {
         let best = self.best_priors();
@@ -190,13 +226,14 @@ impl PerPriorFitResult {
         };
         BlockFitResult {
             pip: pick(|f| &f.pip),
-            effect_mean: pick(|f| &f.effect_mean),
-            effect_std: pick(|f| &f.effect_std),
-            avg_elbo: best
+            posterior_mean: pick(|f| &f.posterior_mean),
+            posterior_se: pick(|f| &f.posterior_se),
+            credible_sets: best
                 .iter()
                 .enumerate()
-                .map(|(t, &i)| self.fits[i].column_elbos[t])
-                .sum(),
+                .map(|(t, &i)| self.fits[i].credible_sets[t].clone())
+                .collect(),
+            avg_elbo: self.best_avg_elbo(),
         }
     }
 }
@@ -341,12 +378,13 @@ fn fit_block_inner(
 
     let mut fits = Vec::new();
     for (make_prior, label) in make_priors_for_config(config) {
-        let mut fit = fit_with_prior(&tensors, &make_prior, config, device)?;
+        let mut fit = fit_with_prior(&tensors, x_block, &make_prior, config, device)?;
         info!("  {}, avg_elbo={:.2}", label, fit.elbo);
         for &t in &unusable {
-            for m in [&mut fit.pip, &mut fit.effect_mean, &mut fit.effect_std] {
+            for m in [&mut fit.pip, &mut fit.posterior_mean, &mut fit.posterior_se] {
                 m.column_mut(t).fill(0.0);
             }
+            fit.credible_sets[t].clear();
         }
         fits.push(fit);
     }
@@ -449,6 +487,15 @@ impl GeneticModel {
         })
     }
 
+    /// Single-effect weights, shape (L, p, k); `None` for spike-and-slab.
+    pub fn alpha(&self) -> Result<Option<Tensor>> {
+        Ok(match self {
+            Self::Susie(m) => Some(m.variational.alpha()?),
+            Self::BiSusie(m) => Some(m.variational.alpha_joint()?),
+            Self::SpikeSlab(_) => None,
+        })
+    }
+
     pub fn extract_results(&self) -> Result<(Tensor, Tensor, Tensor)> {
         match self {
             Self::Susie(m) => extract_flat_results(m.variational.pip()?, &m.variational),
@@ -527,6 +574,7 @@ pub(crate) fn run_sgvb_loop(
 /// Train with a given prior.
 fn fit_with_prior(
     tensors: &BlockTensors,
+    x_block: &DMatrix<f32>,
     make_prior: &dyn Fn(&VarBuilder) -> Result<PriorKind>,
     config: &SgvbFitParams,
     device: &Device,
@@ -656,7 +704,7 @@ fn fit_with_prior(
             })
         },
     )?;
-    PriorFitResult::new(&genetic, elbo, tensors.k)
+    PriorFitResult::new(&genetic, elbo, tensors.k, x_block)
 }
 
 /// Compute local reparameterization sample with a custom design matrix (for minibatch).

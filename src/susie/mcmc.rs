@@ -3,9 +3,11 @@
 use crate::engine::mcmc::sampler::McmcParams;
 use crate::engine::mcmc::sparse_regression::{
     fit_sparse_regression_mcmc, BernoulliNormalPrior, SoftmaxNormalPrior, SparseRegressionParams,
+    SparseSample,
 };
 use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
 use crate::summary_stats::rss::{fittable_groups, RssSvd};
+use crate::susie::susie_credible_sets;
 use anyhow::Result;
 use nalgebra::DMatrix;
 
@@ -40,6 +42,46 @@ impl McmcSampler {
     }
 }
 
+/// Each component's inclusion probabilities averaged over the draws. The
+/// components of a draw are first matched to those of the running sum
+/// (greedily, by overlap), so a draw whose components switched labels adds
+/// to the right ones.
+fn mean_alphas(samples: &[SparseSample]) -> Vec<Vec<f32>> {
+    let Some(first) = samples.first() else {
+        return Vec::new();
+    };
+    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+    let mut sum = first.alphas.clone();
+    for s in &samples[1..] {
+        let mut pairs: Vec<(f32, usize, usize)> = sum
+            .iter()
+            .enumerate()
+            .flat_map(|(l, m)| {
+                s.alphas
+                    .iter()
+                    .enumerate()
+                    .map(move |(c, a)| (dot(m, a), l, c))
+            })
+            .collect();
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let (mut used_l, mut used_c) = (vec![false; sum.len()], vec![false; s.alphas.len()]);
+        for (_, l, c) in pairs {
+            if !used_l[l] && !used_c[c] {
+                used_l[l] = true;
+                used_c[c] = true;
+                for (m, &v) in sum[l].iter_mut().zip(&s.alphas[c]) {
+                    *m += v;
+                }
+            }
+        }
+    }
+    let w = 1.0 / samples.len() as f32;
+    for m in sum.iter_mut().flatten() {
+        *m *= w;
+    }
+    sum
+}
+
 impl RssBlockFitter for McmcSampler {
     fn fit_block(
         &self,
@@ -59,6 +101,7 @@ impl RssBlockFitter for McmcSampler {
         let mut pip_mat = DMatrix::<f32>::zeros(p, t);
         let mut eff_mean_mat = DMatrix::<f32>::zeros(p, t);
         let mut eff_std_mat = DMatrix::<f32>::zeros(p, t);
+        let mut credible_sets = vec![Vec::new(); t];
 
         // Traits observing the same variants share one SVD; a trait's missing
         // variants are left out of its fit and get zero results.
@@ -121,6 +164,10 @@ impl RssBlockFitter for McmcSampler {
                     .column_mut(c)
                     .copy_from_slice(&result.posterior_mean_beta);
                 eff_std.column_mut(c).copy_from_slice(&std_beta);
+                if matches!(cfg.prior_type, McmcPriorType::Susie) {
+                    let sets = susie_credible_sets(&mean_alphas(&result.samples), &x_obs);
+                    credible_sets[tt] = group.scatter_sets(&sets);
+                }
             }
             group.scatter(&pip, &mut pip_mat);
             group.scatter(&eff_mean, &mut eff_mean_mat);
@@ -129,9 +176,10 @@ impl RssBlockFitter for McmcSampler {
 
         Ok(BlockFitResult {
             pip: pip_mat,
-            effect_mean: eff_mean_mat,
-            effect_std: eff_std_mat,
+            posterior_mean: eff_mean_mat,
+            posterior_se: eff_std_mat,
             avg_elbo: f32::NAN,
+            credible_sets,
         })
     }
 
@@ -146,6 +194,26 @@ mod tests {
     use crate::linalg::dmatrix::{subset_columns, subset_rows};
     use rand::prelude::*;
     use rand_distr::StandardNormal;
+
+    fn draw(alphas: Vec<Vec<f32>>) -> SparseSample {
+        SparseSample {
+            alphas,
+            betas: vec![0.0; 2],
+            sigma2_eps: 1.0,
+        }
+    }
+
+    #[test]
+    fn mean_alphas_align_switched_components() {
+        let a = vec![1.0, 0.0, 0.0];
+        let b = vec![0.0, 0.0, 1.0];
+        let samples = [
+            draw(vec![a.clone(), b.clone()]),
+            draw(vec![b.clone(), a.clone()]),
+            draw(vec![a.clone(), b.clone()]),
+        ];
+        assert_eq!(mean_alphas(&samples), vec![a, b]);
+    }
 
     #[test]
     fn missing_z_equal_a_fit_on_the_observed_variants() {
@@ -190,7 +258,7 @@ mod tests {
         let alone = sampler.fit_block(&x_obs, &z_obs, &rss, seed + 1).unwrap();
         for (r, &j) in obs.iter().enumerate() {
             assert_eq!(both.pip[(j, 1)], alone.pip[(r, 0)]);
-            assert_eq!(both.effect_mean[(j, 1)], alone.effect_mean[(r, 0)]);
+            assert_eq!(both.posterior_mean[(j, 1)], alone.posterior_mean[(r, 0)]);
         }
         for &j in &missing {
             assert_eq!(both.pip[(j, 1)], 0.0);

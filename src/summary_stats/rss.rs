@@ -23,6 +23,7 @@
 
 use crate::linalg::dmatrix::{subset_columns, subset_rows};
 use crate::linalg::traits::RandomizedAlgs;
+use crate::stats::CredibleSet;
 use anyhow::Result;
 use nalgebra::{DMatrix, DVector};
 use rustc_hash::FxHashMap;
@@ -296,6 +297,16 @@ impl ObservedGroup {
             self.rows.iter().copied(),
         )?;
         Ok((x, z))
+    }
+
+    /// Credible sets over the observed variants as sets over the block's.
+    pub fn scatter_sets(&self, sub: &[CredibleSet]) -> Vec<CredibleSet> {
+        sub.iter()
+            .map(|s| CredibleSet {
+                effect: s.effect,
+                members: s.members.iter().map(|&(j, a)| (self.rows[j], a)).collect(),
+            })
+            .collect()
     }
 
     /// Write `sub` (observed variants × group traits) into `full` (variants ×

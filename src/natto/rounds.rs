@@ -14,7 +14,7 @@ use super::abf::{aggregate, Aggregate};
 use super::ipw::{estimate_aipw, z_score, Contrast};
 use super::logistic::{crossfit_propensities, round6, CrossFit, FoldDesigns, Folds, LogitParams};
 use crate::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
-use crate::stats::{credible_set, mean_sd, normalize_log_weights, pip};
+use crate::stats::{credible_set, mean_sd, mixture_mean_se, normalize_log_weights, pip};
 use anyhow::{ensure, Result};
 use log::{debug, info};
 use nalgebra::{DMatrix, DVector};
@@ -113,6 +113,11 @@ pub struct NattoResult {
     /// Credible set of each effect (variant indices, by decreasing alpha).
     pub credible_sets: Vec<Vec<usize>>,
     pub pip: Vec<f64>,
+    /// Mean and sd of the effect over the alpha mixture of the selected
+    /// effects, each with the theta and IJ se of the round that selected it
+    /// (see [`mixture_mean_se`]); 0 without a selection.
+    pub posterior_mean: Vec<f64>,
+    pub posterior_se: Vec<f64>,
     pub cutoff: f64,
     pub backfit_sweeps_run: usize,
 }
@@ -219,6 +224,9 @@ struct Effect {
     alpha: Vec<f64>,
     cs: Vec<usize>,
     pred: Prediction,
+    /// The selecting round's estimates.
+    theta: Vec<f64>,
+    se: Vec<f64>,
 }
 
 struct VariantFit {
@@ -560,7 +568,13 @@ impl Ctx<'_> {
         let alpha = softmax_alpha(&stats.z_wald, prior);
         let cs = credible_set(&alpha, self.shared.params.coverage);
         let pred = Prediction::new(self.shared, &alpha, &stats.theta);
-        Effect { alpha, cs, pred }
+        Effect {
+            alpha,
+            cs,
+            pred,
+            theta: stats.theta.clone(),
+            se: stats.se.clone(),
+        }
     }
 }
 
@@ -807,10 +821,15 @@ fn run(ctx: &Ctx, first: RoundStats) -> NattoResult {
     }
 
     let alpha: Vec<Vec<f64>> = effects.iter().map(|e| e.alpha.clone()).collect();
+    let theta: Vec<&[f64]> = effects.iter().map(|e| e.theta.as_slice()).collect();
+    let se: Vec<&[f64]> = effects.iter().map(|e| e.se.as_slice()).collect();
+    let (posterior_mean, posterior_se) = mixture_mean_se(p, &alpha, &theta, &se);
     NattoResult {
         history,
         pip: pip(&alpha, p),
         alpha,
+        posterior_mean,
+        posterior_se,
         credible_sets: effects.into_iter().map(|e| e.cs).collect(),
         cutoff: ctx.shared.cutoff,
         backfit_sweeps_run: sweeps_run,
@@ -1007,6 +1026,25 @@ mod tests {
             assert_eq!(x.theta, y.theta);
             assert_eq!(x.se, y.se);
         }
+    }
+
+    #[test]
+    fn posterior_moments_mix_each_effects_selecting_round() {
+        let (y, g, w) = three_traits(600, 20);
+        let prm = NattoParams {
+            backfit_sweeps: 0,
+            ..params()
+        };
+        let y0: Vec<f64> = y.column(0).iter().copied().collect();
+        let res = fit_natto(&y0, &g, &w, &prm).unwrap();
+        assert!(!res.alpha.is_empty());
+        // without backfitting, effect l is selected in round l + 1
+        let rounds = &res.history[..res.alpha.len()];
+        let theta: Vec<&[f64]> = rounds.iter().map(|r| r.theta.as_slice()).collect();
+        let se: Vec<&[f64]> = rounds.iter().map(|r| r.se.as_slice()).collect();
+        let (m, se) = mixture_mean_se(g.ncols(), &res.alpha, &theta, &se);
+        assert_eq!(res.posterior_mean, m);
+        assert_eq!(res.posterior_se, se);
     }
 
     #[test]

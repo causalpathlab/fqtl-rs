@@ -3,8 +3,10 @@
 
 use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
+use crate::stats::mixture_mean_se;
 use crate::summary_stats::pipeline::BlockFitResult;
 use crate::susie::cavi::{fit_susie_cavi_traits, CaviSusieParams};
+use crate::susie::susie_credible_sets;
 use anyhow::Result;
 use log::warn;
 use nalgebra::DMatrix;
@@ -50,6 +52,7 @@ pub fn fit_block_cavi(
     let mut pip_mat = DMatrix::<f32>::zeros(p, t);
     let mut eff_mean_mat = DMatrix::<f32>::zeros(p, t);
     let mut eff_std_mat = DMatrix::<f32>::zeros(p, t);
+    let mut credible_sets = vec![Vec::new(); t];
     let mut total_elbo = 0.0f32;
     let mut num_fitted = 0;
 
@@ -65,17 +68,23 @@ pub fn fit_block_cavi(
                 continue;
             }
         };
-        let beta = result.beta_mean();
+        let sd: Vec<Vec<f64>> = result
+            .s2
+            .iter()
+            .map(|s| s.iter().map(|v| v.sqrt()).collect())
+            .collect();
+        let (mean, se) = mixture_mean_se(p, &result.alpha, &result.mu, &sd);
         for j in 0..p {
             pip_mat[(j, tt)] = result.pip[j] as f32;
-            eff_mean_mat[(j, tt)] = beta[j] as f32;
-            let mut var_j = 0.0f64;
-            for l in 0..result.alpha.len() {
-                var_j += result.alpha[l][j] * (result.s2[l][j] + result.mu[l][j].powi(2));
-            }
-            var_j -= (beta[j]).powi(2);
-            eff_std_mat[(j, tt)] = var_j.max(0.0).sqrt() as f32;
+            eff_mean_mat[(j, tt)] = mean[j] as f32;
+            eff_std_mat[(j, tt)] = se[j] as f32;
         }
+        let alpha: Vec<Vec<f32>> = result
+            .alpha
+            .iter()
+            .map(|a| a.iter().map(|&v| v as f32).collect())
+            .collect();
+        credible_sets[tt] = susie_credible_sets(&alpha, x_block);
         if let Some(&last_elbo) = result.elbo_trace.last() {
             total_elbo += last_elbo as f32;
             num_fitted += 1;
@@ -84,8 +93,9 @@ pub fn fit_block_cavi(
 
     Ok(BlockFitResult {
         pip: pip_mat,
-        effect_mean: eff_mean_mat,
-        effect_std: eff_std_mat,
+        posterior_mean: eff_mean_mat,
+        posterior_se: eff_std_mat,
         avg_elbo: total_elbo / num_fitted.max(1) as f32,
+        credible_sets,
     })
 }
