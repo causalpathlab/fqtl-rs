@@ -631,6 +631,18 @@ impl PhenotypeArgs {
         let w = match &covar {
             Some(t) => {
                 let w_rows: Vec<Option<&Vec<f64>>> = ids().map(|id| t.rows.get(id)).collect();
+                let no_row = w_rows.iter().filter(|r| r.is_none()).count();
+                ensure!(
+                    no_row < n,
+                    "no individual with a phenotype has a row in {}; do its ids match the \
+                     genotypes' individual ids?",
+                    self.covar.as_deref().unwrap_or_default()
+                );
+                if no_row > 0 {
+                    warn!(
+                        "{no_row} individuals have no covariate row; their covariates are missing"
+                    );
+                }
                 let raw = DMatrix::from_fn(n, t.names.len(), |r, c| {
                     w_rows[r].map_or(f64::NAN, |row| row[c])
                 });
@@ -656,21 +668,22 @@ fn covariates_with_indicators(w: &DMatrix<f64>, names: &[Box<str>]) -> Result<DM
     let filled = masked.fill_columns(&masked.column_means()?)?;
     let mut cols: Vec<DVector<f64>> = Vec::new();
     let mut patterns: Vec<DVector<f64>> = Vec::new();
+    let mut num_filled = 0.0;
     for (j, name) in names.iter().enumerate() {
         if counts[j] == 0.0 {
             warn!("covariate '{name}' has no observed value; dropped");
             continue;
         }
+        num_filled += w.nrows() as f64 - counts[j];
         cols.push(filled.column(j).into_owned());
         let missing = masked.mask.column(j).map(|m| 1.0 - m);
         if missing.iter().any(|&v| v > 0.0) && !patterns.contains(&missing) {
             patterns.push(missing);
         }
     }
-    let num_missing = (w.nrows() * w.ncols()) as f64 - counts.sum();
     if !patterns.is_empty() {
         info!(
-            "{num_missing} missing covariate values filled with their means; \
+            "{num_filled} missing covariate values filled with their means; \
              {} missing-pattern indicator columns added",
             patterns.len()
         );
@@ -797,6 +810,20 @@ mod tests {
             assert!((got.w[(r, 0)] - want).abs() < 1e-12);
         }
         assert_eq!(got.w.column(1).as_slice(), &[0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn a_covariate_table_matching_no_individual_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let pheno = table(&dir, "p.tsv", "id\ta\ni1\t1\ni2\t2\n");
+        let covar = table(&dir, "c.tsv", "id\tq\nf1\t1\nf2\t2\n");
+        let args = PhenotypeArgs {
+            pheno,
+            pheno_cols: vec![],
+            covar: Some(covar),
+        };
+        let e = args.read(&geno(&["i1", "i2"])).err().unwrap().to_string();
+        assert!(e.contains("no individual"), "{e}");
     }
 
     #[test]

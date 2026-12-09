@@ -11,7 +11,7 @@ use crate::io::text::read_lines;
 use crate::linalg::masked::{Masked, MaskedMatOps};
 use crate::linalg::traits::MatOps;
 use anyhow::{ensure, Result};
-use log::info;
+use log::{info, warn};
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 use rust_htslib::tpool::ThreadPool;
@@ -412,8 +412,15 @@ pub fn estimate_adaptive_prior_vars(
         if block_m < 10 {
             continue;
         }
-        let Ok(x_block) = block_genotypes(&input.geno, block) else {
-            continue;
+        let x_block = match block_genotypes(&input.geno, block) {
+            Ok(x) => x,
+            Err(e) => {
+                warn!(
+                    "block {}: {e:#}; left out of the prior estimate",
+                    block.block_idx
+                );
+                continue;
+            }
         };
         // a missing z-score counts as no association
         let z_block =

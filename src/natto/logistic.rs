@@ -510,7 +510,7 @@ pub struct CrossFit {
 /// its `starts` (per fold; see [`fit_logit`]). `weights` (per sample) scale
 /// the training rows; a sample of weight 0 is left out of the fits (it still
 /// gets a held-out propensity). `None` exposures are skipped (and return
-/// `None`).
+/// `None`), as is an exposure with no weight in an arm of a training fold.
 pub fn crossfit_propensities<const K: usize>(
     exposures: [Option<&[bool]>; K],
     weights: Option<&[f64]>,
@@ -520,8 +520,23 @@ pub fn crossfit_propensities<const K: usize>(
 ) -> [Option<CrossFit>; K] {
     let folds = designs.folds();
     let n: usize = folds.test.iter().map(Vec::len).sum();
+    // weight of the exposed and unexposed training samples of each fold
+    let both_arms_weighted = |a: &[bool]| {
+        folds.train.iter().all(|tr| {
+            let (mut exposed, mut unexposed) = (0.0, 0.0);
+            for &i in tr {
+                let w = weight(weights, i);
+                if a[i] {
+                    exposed += w;
+                } else {
+                    unexposed += w;
+                }
+            }
+            exposed > 0.0 && unexposed > 0.0
+        })
+    };
     std::array::from_fn(|c| {
-        exposures[c].map(|a| {
+        exposures[c].filter(|a| both_arms_weighted(a)).map(|a| {
             let fits: Vec<(Vec<f64>, DVector<f64>)> = (0..folds.len())
                 .into_par_iter()
                 .map(|f| {
@@ -561,6 +576,28 @@ mod tests {
             .map(|e| FactorCoding::learn(rows.iter().map(|&i| e[i]), 8))
             .collect();
         Design::new(dense, &codings, etas, rows)
+    }
+
+    #[test]
+    fn a_cut_with_no_weight_in_an_arm_is_not_fitted() {
+        let n = 60;
+        let w = DMatrix::from_fn(n, 1, |i, _| (i % 5) as f64);
+        let folds = Folds::new(&(0..n).map(|i| i % 3).collect::<Vec<_>>(), 3);
+        let designs = FoldDesigns::new(&w, Arc::new(folds));
+        let a: Vec<bool> = (0..n).map(|i| i % 4 == 0).collect();
+        let b: Vec<bool> = (0..n).map(|i| i % 2 == 0).collect();
+        // every exposed sample of `a` weighted 0
+        let weights: Vec<f64> = (0..n).map(|i| f64::from(!a[i])).collect();
+        let fits = crossfit_propensities(
+            [Some(a.as_slice()), Some(b.as_slice())],
+            Some(&weights),
+            [None, None],
+            &designs,
+            &LogitParams::default(),
+        );
+        assert!(fits[0].is_none());
+        let b_fit = fits[1].as_ref().unwrap();
+        assert!(b_fit.e.iter().all(|v| v.is_finite()));
     }
 
     #[test]

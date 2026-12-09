@@ -11,7 +11,6 @@ use crate::engine::sgvb::{
 };
 use crate::linalg::masked::{Masked, MaskedMatOps};
 use crate::linalg::traits::ConvertMatOps;
-use crate::stats::is_degenerate;
 use crate::summary_stats::pipeline::BlockFitResult;
 use crate::summary_stats::rss::ObservedGroup;
 use anyhow::{ensure, Result};
@@ -298,12 +297,17 @@ fn fit_block_inner(
     let x_tensor = x_block.to_tensor(device)?.contiguous()?;
     // missing entries: 0 in y and in the mask
     let ym = Masked::<DMatrix<f32>>::from_nan(y_block)?;
-    let (counts, means, sds) = (ym.column_counts()?, ym.column_means()?, ym.column_sds()?);
+    let (counts, constant) = (ym.column_counts()?, ym.constant_columns()?);
     let unusable: Vec<usize> = (0..k)
-        .filter(|&t| counts[t] < 2.0 || is_degenerate(means[t], sds[t]))
+        .filter(|&t| {
+            counts[t] < 2.0 || constant[t] || y_block.column(t).iter().any(|v| v.is_infinite())
+        })
         .collect();
     for &t in &unusable {
-        warn!("SGVB: column {t} has fewer than 2 observed values or is constant; not fitted");
+        warn!(
+            "SGVB: column {t} has fewer than 2 observed values, is constant or has infinite \
+             values; not fitted"
+        );
     }
     let any_missing = counts.iter().any(|&c| c < n as f32);
     ensure!(
@@ -769,10 +773,14 @@ mod tests {
             y[(i, 0)] = f32::NAN;
         }
         y.column_mut(1).fill(f32::NAN);
+        let mut y = y.insert_column(2, 0.0);
+        y.set_column(2, &y.column(0).clone_owned());
+        y[(4, 2)] = f32::INFINITY;
         let res = fit_block_sgvb(&x, &y, None, &config(), &Device::Cpu).unwrap();
         assert!(res.pip.iter().all(|v| v.is_finite()));
         assert_top(&res.pip, 0, 3);
-        // an all-missing column is not fitted
+        // an all-missing column, or one with an infinite value, is not fitted
         assert!(res.pip.column(1).iter().all(|&v| v == 0.0));
+        assert!(res.pip.column(2).iter().all(|&v| v == 0.0));
     }
 }

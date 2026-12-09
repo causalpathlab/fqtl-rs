@@ -16,7 +16,6 @@ use nalgebra::DMatrix;
 
 use crate::linalg::masked::{Masked, MaskedMatOps};
 use crate::linalg::traits::ConvertMatOps;
-use crate::stats::is_degenerate;
 
 /// Parameters for CAVI SuSiE.
 pub struct CaviSusieParams {
@@ -147,11 +146,16 @@ pub fn fit_susie_cavi_traits(
     let counts: Vec<f64> = ym.column_counts()?.to_vec1()?;
     let means: Vec<f64> = ym.column_means()?.to_vec1()?;
     let sds: Vec<f64> = ym.column_sds()?.to_vec1()?;
+    let constant = ym.constant_columns()?;
     let Masked { values: yc, mask } = ym.center_columns()?;
     let mut fits: Vec<Result<TraitFit>> = (0..m)
         .map(|t| {
+            ensure!(
+                !y.column(t).iter().any(|v| v.is_infinite()),
+                "outcome has infinite values"
+            );
             ensure!(counts[t] >= 2.0, "only {} observed values", counts[t]);
-            ensure!(!is_degenerate(means[t], sds[t]), "outcome is constant");
+            ensure!(!constant[t], "outcome is constant");
             Ok(TraitFit {
                 alpha: vec![vec![1.0 / p as f64; p]; l],
                 mu: vec![vec![0.0; p]; l],
@@ -428,6 +432,9 @@ mod tests {
         y.column_mut(1).fill(1.5);
         y.column_mut(2).fill(f64::NAN);
         y[(0, 2)] = 1.0;
+        let mut y = y.insert_column(3, 0.0);
+        y.set_column(3, &y.column(0).clone_owned());
+        y[(5, 3)] = f64::INFINITY;
         let res = fit_susie_cavi_traits(&tensor(&x), &y, &CaviSusieParams::default()).unwrap();
         let y0: Vec<f64> = y.column(0).iter().copied().collect();
         assert_close(res[0].as_ref().unwrap(), &column_fit(&x, &y0));
@@ -435,5 +442,7 @@ mod tests {
         assert!(e1.contains("constant"), "{e1}");
         let e2 = res[2].as_ref().unwrap_err().to_string();
         assert!(e2.contains("observed"), "{e2}");
+        let e3 = res[3].as_ref().unwrap_err().to_string();
+        assert!(e3.contains("infinite"), "{e3}");
     }
 }

@@ -39,6 +39,9 @@ pub trait MaskedMatOps: Sized {
     fn column_means(&self) -> Result<Self::Vec>;
     /// Standard deviation of each column's observed entries.
     fn column_sds(&self) -> Result<Self::Vec>;
+    /// Whether each column's observed entries are all equal (exactly; true
+    /// when none is observed).
+    fn constant_columns(&self) -> Result<Vec<bool>>;
     /// Each column centred on its observed entries; masked entries stay 0.
     fn center_columns(&self) -> Result<Self>;
     /// Each column centred and scaled on its observed entries (a constant
@@ -101,6 +104,19 @@ where
             .row_sum()
             .transpose()
             .zip_map(&counts, |s, c| s / c.max(T::one())))
+    }
+
+    fn constant_columns(&self) -> Result<Vec<bool>> {
+        Ok(self
+            .values
+            .column_iter()
+            .zip(self.mask.column_iter())
+            .map(|(x, m)| {
+                let mut obs = x.iter().zip(m.iter()).filter(|(_, &m)| m != T::zero());
+                obs.next()
+                    .is_none_or(|(&first, _)| obs.all(|(&v, _)| v == first))
+            })
+            .collect())
     }
 
     fn column_sds(&self) -> Result<DVector<T>> {
@@ -247,6 +263,16 @@ impl MaskedMatOps for Masked<Tensor> {
             .div(&self.column_counts()?.maximum(1.0)?)?)
     }
 
+    fn constant_columns(&self) -> Result<Vec<bool>> {
+        let observed = self.mask.ne(0.0)?;
+        let inf = self.values.ones_like()?.affine(0.0, f64::INFINITY)?;
+        let max = observed.where_cond(&self.values, &inf.neg()?)?.max(0)?;
+        let min = observed.where_cond(&self.values, &inf)?.min(0)?;
+        let max: Vec<f64> = max.to_dtype(DType::F64)?.to_vec1()?;
+        let min: Vec<f64> = min.to_dtype(DType::F64)?.to_vec1()?;
+        Ok(max.iter().zip(&min).map(|(hi, lo)| hi <= lo).collect())
+    }
+
     fn column_sds(&self) -> Result<Tensor> {
         let centred = self
             .values
@@ -374,6 +400,20 @@ mod tests {
 
     fn row_t(t: &Tensor) -> DMatrix<f64> {
         mat(&t.unsqueeze(0).unwrap())
+    }
+
+    #[test]
+    fn constant_columns_are_exact_over_observed_entries() {
+        let m = with_nans();
+        let want = vec![false, false, true, false];
+        let x = Masked::<DMatrix<f64>>::from_nan(&m).unwrap();
+        assert_eq!(x.constant_columns().unwrap(), want);
+        let t = Masked::<Tensor>::from_nan(&tensor(&m)).unwrap();
+        assert_eq!(t.constant_columns().unwrap(), want);
+        // a raw-scale f32 column with a small spread is not constant
+        let r = DMatrix::<f32>::from_column_slice(4, 1, &[1e4, 1e4 + 2.0, 1e4 - 2.0, 1e4]);
+        let r = Masked::<DMatrix<f32>>::from_nan(&r).unwrap();
+        assert_eq!(r.constant_columns().unwrap(), vec![false]);
     }
 
     #[test]
