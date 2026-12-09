@@ -1,11 +1,11 @@
-use crate::matrix_util::traits::{MatOps, RandomizedAlgs};
+use crate::linalg::traits::{MatOps, RandomizedAlgs};
 use anyhow::Result;
 use log::info;
 use nalgebra::DMatrix;
 use rand::seq::index::sample;
 use rand::SeedableRng;
 
-use crate::genomic_data::coordinates::chr_eq;
+use crate::genomics::coordinates::chr_eq;
 
 /// An LD block: contiguous range of SNPs
 #[derive(Debug, Clone)]
@@ -168,7 +168,7 @@ pub fn load_ld_blocks_from_file(
     snp_positions: &[u64],
     snp_chromosomes: &[Box<str>],
 ) -> Result<Vec<LdBlock>> {
-    use crate::matrix_util::common_io::open_buf_reader;
+    use crate::io::text::open_buf_reader;
     use std::io::BufRead;
 
     let reader = open_buf_reader(path)?;
@@ -378,7 +378,7 @@ fn build_blocks_from_cuts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matrix_util::traits::SampleOps;
+    use crate::linalg::traits::SampleOps;
 
     #[test]
     fn test_create_uniform_blocks() {

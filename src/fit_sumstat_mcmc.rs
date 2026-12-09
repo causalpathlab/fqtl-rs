@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::Args;
-use fqtl_rs::matrix_util::common_io::mkdir_parent;
+use fqtl_rs::io::text::mkdir_parent;
 use log::info;
 
 use fqtl_rs::mcmc::{McmcFitConfig, McmcPriorType, McmcSampler};

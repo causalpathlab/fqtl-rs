@@ -1,7 +1,7 @@
 use anyhow::Result;
 use nalgebra::DMatrix;
 
-use crate::genomic_data::coordinates::chr_eq;
+use crate::genomics::coordinates::chr_eq;
 
 /// Genotype matrix with metadata
 #[derive(Debug, Clone)]

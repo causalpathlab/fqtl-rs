@@ -1,8 +1,8 @@
 use anyhow::Result;
 use clap::Args;
-use fqtl_rs::genotype::bed_writer::write_plink;
-use fqtl_rs::genotype::GenotypeMatrix;
-use fqtl_rs::matrix_util::common_io::{mkdir_parent, open_buf_writer};
+use fqtl_rs::io::genotype::GenotypeMatrix;
+use fqtl_rs::io::plink::write_plink;
+use fqtl_rs::io::text::{mkdir_parent, open_buf_writer};
 use fqtl_rs::simulation::dosage_confounded::{
     simulate_dosage_confounded, DosageSimParams, EffectMode, NoiseModel,
 };

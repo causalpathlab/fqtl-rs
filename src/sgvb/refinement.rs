@@ -3,8 +3,8 @@
 //! Selects high-PIP variants via an elbow heuristic and refits a joint model.
 
 use crate::candle_util::candle_core::Device;
-use crate::matrix_util::dmatrix_util::{subset_columns, subset_rows};
-use crate::matrix_util::traits::MatOps;
+use crate::linalg::dmatrix::{subset_columns, subset_rows};
+use crate::linalg::traits::MatOps;
 use anyhow::Result;
 use log::info;
 use nalgebra::DMatrix;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::matrix_util::test_support::write_gz_members;
+use crate::io::test_support::write_gz_members;
 
 ////////////////////////////////////
 // First-line header detection     //

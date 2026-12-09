@@ -1,4 +1,4 @@
-use crate::matrix_util::traits::{MatOps, SampleOps};
+use crate::linalg::traits::{MatOps, SampleOps};
 use anyhow::Result;
 use log::info;
 use nalgebra::DMatrix;

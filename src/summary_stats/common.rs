@@ -7,8 +7,8 @@
 
 use rustc_hash::FxHashSet as HashSet;
 
-use crate::matrix_util::common_io::read_lines;
-use crate::matrix_util::traits::MatOps;
+use crate::io::text::read_lines;
+use crate::linalg::traits::MatOps;
 use anyhow::{ensure, Result};
 use clap::Args;
 use log::info;
@@ -16,7 +16,9 @@ use nalgebra::DMatrix;
 use rayon::prelude::*;
 use rust_htslib::tpool::ThreadPool;
 
-use crate::genotype::{BedReader, GenomicRegion, GenotypeMatrix, GenotypeReader};
+use crate::io::plink::BedReader;
+
+use crate::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
 use crate::io::results::{write_parameters, write_variant_results, VariantRow};
 use crate::summary_stats::rss_svd::RssSvdNal;
 use crate::summary_stats::{

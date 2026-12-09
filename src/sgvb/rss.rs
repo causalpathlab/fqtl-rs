@@ -4,7 +4,7 @@ use crate::candle_util::sgvb::{
     samples_local_reparam_loss, FixedGaussianPrior, GaussianRegressionSGVB, RssLikelihood,
     SGVBConfig,
 };
-use crate::matrix_util::traits::ConvertMatOps;
+use crate::linalg::traits::ConvertMatOps;
 use anyhow::Result;
 use log::info;
 use nalgebra::DMatrix;

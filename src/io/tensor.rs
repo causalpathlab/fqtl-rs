@@ -1,6 +1,6 @@
-use crate::matrix_util::common_io::{read_lines_of_types, Delimiter};
-use crate::matrix_util::parquet::*;
-use crate::matrix_util::traits::*;
+use crate::io::parquet::*;
+use crate::io::text::{read_lines_of_types, Delimiter};
+use crate::linalg::traits::*;
 
 use candle_core::{Device, Tensor};
 

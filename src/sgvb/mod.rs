@@ -12,7 +12,7 @@ pub use rss::fit_block_rss;
 pub use crate::summary_stats::common::{adaptive_prior_grid, BlockFitResult, RssParams};
 
 use crate::candle_util::candle_core::Device;
-use crate::matrix_util::traits::ConvertMatOps;
+use crate::linalg::traits::ConvertMatOps;
 use anyhow::Result;
 use log::info;
 use nalgebra::DMatrix;

@@ -1,4 +1,4 @@
-use crate::matrix_util::common_io::Delimiter;
+use crate::io::text::Delimiter;
 use candle_core::{Device, Tensor};
 
 /// some linear algebra routines
@@ -52,12 +52,12 @@ pub trait SampleOps {
 
     /// Seeded, thread-order-independent `U(0,1)` sample. Byte-identical across
     /// runs, thread counts, and machines for a fixed `seed`. See
-    /// [`crate::matrix_util::rand_util`].
+    /// [`crate::linalg::rand`].
     fn runif_seeded(dd: usize, nn: usize, seed: u64) -> Self::Mat;
 
     /// Seeded, thread-order-independent `N(0,1)` sample. Byte-identical across
     /// runs, thread counts, and machines for a fixed `seed`. See
-    /// [`crate::matrix_util::rand_util`].
+    /// [`crate::linalg::rand`].
     fn rnorm_seeded(dd: usize, nn: usize, seed: u64) -> Self::Mat;
 }
 

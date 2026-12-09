@@ -4,7 +4,7 @@
 use fqtl_rs::candle_util::candle_core::{Device, Tensor};
 use fqtl_rs::candle_util::sgvb::cavi_susie::{cavi_susie, CaviSusieParams};
 use fqtl_rs::causal::{genotype_pcs, natto, NattoParams};
-use fqtl_rs::matrix_util::traits::MatOps;
+use fqtl_rs::linalg::traits::MatOps;
 use fqtl_rs::simulation::dosage_confounded::{
     simulate_dosage_confounded, DosageSimParams, NoiseModel,
 };

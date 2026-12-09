@@ -114,7 +114,7 @@ impl BlackBoxLikelihood for RssLikelihood {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matrix_util::traits::{ConvertMatOps, SampleOps};
+    use crate::linalg::traits::{ConvertMatOps, SampleOps};
     use crate::summary_stats::rss_svd::RssSvdNal;
     use candle_core::{DType, Device};
     use nalgebra::DMatrix;

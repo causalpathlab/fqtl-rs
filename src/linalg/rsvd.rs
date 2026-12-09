@@ -1,4 +1,4 @@
-use crate::matrix_util::traits::*;
+use crate::linalg::traits::*;
 use nalgebra::{DMatrix, DVector};
 use nalgebra_sparse::{csc::CscMatrix, csr::CsrMatrix};
 

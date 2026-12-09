@@ -5,7 +5,7 @@ use crate::candle_util::sgvb::{
     GaussianRegressionSGVB, LocalReparamSample, PriorKind, RegressionSGVB, SGVBConfig,
     VariationalDistribution, WeightedGaussianLikelihood,
 };
-use crate::matrix_util::traits::ConvertMatOps;
+use crate::linalg::traits::ConvertMatOps;
 use anyhow::Result;
 use nalgebra::DMatrix;
 use rand::prelude::*;

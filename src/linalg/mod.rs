@@ -1,3 +1,9 @@
+//! Dense linear algebra helpers: matrix traits, nalgebra extensions, randomized SVD, random matrices.
+pub mod dmatrix;
+pub mod rand;
+pub mod rsvd;
+pub mod traits;
+
 /// Pick a per-job cell block size given the feature count.
 /// Target ≈ `MIN_BLOCK_SIZE × 10 000` cells×features of work per job;
 /// clamped to `[MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]`.

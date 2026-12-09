@@ -23,7 +23,7 @@
 //!   recessive `b 1[G=2]`.
 
 use crate::causal::rounds::exposed;
-use crate::genotype::GenotypeMatrix;
+use crate::io::genotype::GenotypeMatrix;
 use crate::stats::{is_degenerate, mean_sd, standardize};
 use anyhow::{ensure, Result};
 use nalgebra::DMatrix;

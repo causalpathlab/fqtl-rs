@@ -1,7 +1,7 @@
 //! Nalgebra-only RSS eigenspace projection for summary-statistics fine-mapping.
 //!
 //! The one implementation of the RSS eigendecomposition, shared by the SGVB
-//! and MCMC fitters, using `crate::matrix_util::traits::RandomizedAlgs::rsvd`
+//! and MCMC fitters, using `crate::linalg::traits::RandomizedAlgs::rsvd`
 //! for the randomized SVD. SGVB converts the design and projected z-scores to
 //! tensors.
 //!
@@ -21,7 +21,7 @@
 //! where D̃ = √(D² + λ) are the regularized singular values.
 //! This gives a standard fixed-variance Gaussian regression in K-space.
 
-use crate::matrix_util::traits::RandomizedAlgs;
+use crate::linalg::traits::RandomizedAlgs;
 use anyhow::Result;
 use nalgebra::{DMatrix, DVector};
 

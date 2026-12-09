@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
-use super::GenotypeMatrix;
+use crate::io::genotype::GenotypeMatrix;
 
 const BED_MAGIC: [u8; 3] = [0x6C, 0x1B, 0x01];
 
@@ -92,7 +92,7 @@ fn write_fam(prefix: &str, geno: &GenotypeMatrix) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::genomic_data::plink::PlinkBed;
+    use crate::io::plink::PlinkBed;
     use nalgebra::DMatrix;
 
     #[test]

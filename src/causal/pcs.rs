@@ -6,7 +6,7 @@
 //! partly reveal each variant's own genotype in its propensity model (Lemma 1,
 //! positivity) and absorb the causal signal.
 
-use crate::matrix_util::traits::{MatOps, RandomizedAlgs};
+use crate::linalg::traits::{MatOps, RandomizedAlgs};
 use anyhow::{ensure, Result};
 use nalgebra::DMatrix;
 

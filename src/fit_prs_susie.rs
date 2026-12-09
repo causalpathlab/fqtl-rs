@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Args, ValueEnum};
-use fqtl_rs::matrix_util::common_io::mkdir_parent;
-use fqtl_rs::matrix_util::traits::MatOps;
+use fqtl_rs::io::text::mkdir_parent;
+use fqtl_rs::linalg::traits::MatOps;
 use log::info;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
@@ -260,7 +260,7 @@ fn build_sgvb_config(
 ) -> FitConfig {
     let batch_size = args
         .batch_size
-        .unwrap_or_else(|| fqtl_rs::matrix_util::utils::default_block_size(num_variants));
+        .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(num_variants));
     FitConfig {
         model_type: ModelType::Susie,
         prior_type: PriorType::Single,

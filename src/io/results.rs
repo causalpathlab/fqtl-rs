@@ -4,7 +4,7 @@ use rust_htslib::bgzf;
 use rust_htslib::tpool::ThreadPool;
 use std::io::Write;
 
-use crate::genotype::GenotypeMatrix;
+use crate::io::genotype::GenotypeMatrix;
 
 /// A single row of variant-level fine-mapping results.
 pub struct VariantRow {

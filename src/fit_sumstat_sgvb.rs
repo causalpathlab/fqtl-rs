@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Args;
-use fqtl_rs::matrix_util::common_io::mkdir_parent;
-use fqtl_rs::matrix_util::traits::MatOps;
+use fqtl_rs::io::text::mkdir_parent;
+use fqtl_rs::linalg::traits::MatOps;
 use log::info;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
@@ -167,9 +167,9 @@ pub fn fit_sumstat_sgvb(args: &FitSumstatSgvbArgs) -> Result<()> {
         num_sgvb_samples: args.num_sgvb_samples,
         learning_rate: args.learning_rate,
         num_iterations: args.num_iterations,
-        batch_size: args.batch_size.unwrap_or_else(|| {
-            fqtl_rs::matrix_util::utils::default_block_size(input.zscores.nrows())
-        }),
+        batch_size: args
+            .batch_size
+            .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(input.zscores.nrows())),
         prior_vars,
         elbo_window: args.elbo_window,
         seed: args.common.seed,

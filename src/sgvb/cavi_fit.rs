@@ -4,7 +4,7 @@
 
 use crate::candle_util::candle_core::Device;
 use crate::candle_util::sgvb::cavi_susie::{cavi_susie, CaviSusieParams};
-use crate::matrix_util::traits::ConvertMatOps;
+use crate::linalg::traits::ConvertMatOps;
 use anyhow::Result;
 use nalgebra::DMatrix;
 

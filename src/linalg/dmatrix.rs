@@ -1,11 +1,11 @@
 use nalgebra::{DMatrix, Matrix};
 use nalgebra_sparse::csc::CscMatrix;
 
-use crate::matrix_util::rand_util::{collect_seeded, entropy_seed};
+use crate::linalg::rand::{collect_seeded, entropy_seed};
 use num_traits::Float;
 use rand_distr::{StandardNormal, Uniform};
 
-use crate::matrix_util::traits::*;
+use crate::linalg::traits::*;
 
 pub fn subset_columns<T, D, S, I>(
     matrix: &Matrix<T, nalgebra::Dyn, D, S>,

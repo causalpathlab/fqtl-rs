@@ -7,20 +7,24 @@ use rand::SeedableRng;
 use rayon::prelude::*;
 use rust_htslib::tpool::ThreadPool;
 
-use fqtl_rs::genotype::{BedReader, GenomicRegion, GenotypeReader};
-use fqtl_rs::io::gene_annotations::{load_bed_annotations, load_gtf};
-use fqtl_rs::matrix_util::common_io::mkdir_parent;
-use fqtl_rs::matrix_util::dmatrix_util::subset_columns;
+use fqtl_rs::io::plink::BedReader;
+
+use fqtl_rs::genomics::annotations::{load_bed_annotations, load_gtf};
+use fqtl_rs::io::genotype::{GenomicRegion, GenotypeReader};
+use fqtl_rs::io::text::mkdir_parent;
+use fqtl_rs::linalg::dmatrix::subset_columns;
 use fqtl_rs::simulation::{
     generate_confounder_matrix, generate_gene_expressions, generate_mediated_phenotype,
     sample_confounder_mixing_y, sample_mediation_effects, simulate_gene_annotations,
     split_discovery_replication, subset_dvector, subset_rows, ConfounderParams, ExpressionParams,
     MediationEffectParams, PhenotypeParams,
 };
+use fqtl_rs::simulation::{
+    write_confounders, write_gene_table, write_mediation_ground_truth, GeneTableInput,
+};
 use fqtl_rs::summary_stats::{
     compute_block_ld_scores, compute_block_sumstats, compute_yty_diagonal, create_uniform_blocks,
-    estimate_ld_blocks, load_ld_blocks_from_file, write_confounders, write_gene_table,
-    write_ld_blocks, write_mediation_ground_truth, EqtlSumstatWriter, GeneTableInput, LdBlock,
+    estimate_ld_blocks, load_ld_blocks_from_file, write_ld_blocks, EqtlSumstatWriter, LdBlock,
     LdBlockParams, LdScoreWriter, SnpWriterParams, SumstatRecord, SumstatWriter,
 };
 

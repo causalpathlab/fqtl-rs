@@ -13,7 +13,7 @@
 use anyhow::Result;
 use fqtl_rs::candle_util::candle_core::Device;
 use fqtl_rs::candle_util::sgvb::cavi_susie::{cavi_susie, CaviSusieParams};
-use fqtl_rs::matrix_util::traits::{ConvertMatOps, MatOps, SampleOps};
+use fqtl_rs::linalg::traits::{ConvertMatOps, MatOps, SampleOps};
 use fqtl_rs::sgvb::{fit_block, fit_block_rss, BlockFitResult, FitConfig, ModelType, RssParams};
 use fqtl_rs::simulation::sample_cell_type_genetic_effects;
 use fqtl_rs::summary_stats::polygenic_score::{

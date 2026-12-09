@@ -43,38 +43,6 @@ pub fn alleles_match(sum_a1: &str, sum_a2: &str, ref_a1: &str, ref_a2: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::genomic_data::coordinates::chr_eq;
-
-    #[test]
-    fn test_chr_eq_same_prefix() {
-        assert!(chr_eq("chr1", "chr1"));
-        assert!(chr_eq("chrX", "chrX"));
-        assert!(!chr_eq("chr1", "chr2"));
-    }
-
-    #[test]
-    fn test_chr_eq_no_prefix() {
-        assert!(chr_eq("1", "1"));
-        assert!(chr_eq("X", "X"));
-        assert!(!chr_eq("1", "2"));
-    }
-
-    #[test]
-    fn test_chr_eq_mixed_prefix() {
-        assert!(chr_eq("chr1", "1"));
-        assert!(chr_eq("1", "chr1"));
-        assert!(chr_eq("chrX", "X"));
-        assert!(chr_eq("X", "chrX"));
-        assert!(chr_eq("chrMT", "MT"));
-        assert!(chr_eq("MT", "chrMT"));
-    }
-
-    #[test]
-    fn test_chr_eq_mixed_no_match() {
-        assert!(!chr_eq("chr1", "2"));
-        assert!(!chr_eq("1", "chr2"));
-        assert!(!chr_eq("chrX", "Y"));
-    }
 
     #[test]
     fn test_is_strand_ambiguous() {
