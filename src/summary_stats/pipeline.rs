@@ -371,17 +371,17 @@ pub fn fit_blocks<F>(
 where
     F: Fn(usize, &LdBlock) -> Result<BlockFitResult> + Sync,
 {
-    let zeros = |block_m: usize, avg_elbo: f32| BlockFitResult {
-        pip: DMatrix::<f32>::zeros(block_m, num_traits),
-        effect_mean: DMatrix::<f32>::zeros(block_m, num_traits),
-        effect_std: DMatrix::<f32>::zeros(block_m, num_traits),
+    let zeros = |_: usize, block: &LdBlock, avg_elbo: f32| BlockFitResult {
+        pip: DMatrix::<f32>::zeros(block.num_snps(), num_traits),
+        effect_mean: DMatrix::<f32>::zeros(block.num_snps(), num_traits),
+        effect_std: DMatrix::<f32>::zeros(block.num_snps(), num_traits),
         avg_elbo,
     };
     fit_blocks_with(blocks, num_jobs, zeros, |r| r.avg_elbo, fit)
 }
 
-/// [`fit_blocks`] for any per-block result type: `zeros(num_variants, elbo)` builds
-/// the result of a skipped or failed block, and `elbo` reads the value to log.
+/// [`fit_blocks`] for any per-block result type: `zeros(block index, block, elbo)`
+/// builds the result of a skipped or failed block, and `elbo` reads the value to log.
 pub fn fit_blocks_with<R, F, Z, E>(
     blocks: &[LdBlock],
     num_jobs: usize,
@@ -392,18 +392,18 @@ pub fn fit_blocks_with<R, F, Z, E>(
 where
     R: Send,
     F: Fn(usize, &LdBlock) -> Result<R> + Sync,
-    Z: Fn(usize, f32) -> R + Sync,
+    Z: Fn(usize, &LdBlock, f32) -> R + Sync,
     E: Fn(&R) -> f32 + Sync,
 {
     let num_blocks = blocks.len();
     let fit_block_fn = |(block_idx, block): (usize, &LdBlock)| -> (usize, R) {
         let block_m = block.num_snps();
         if block_m < 10 {
-            return (block_idx, zeros(block_m, 0.0));
+            return (block_idx, zeros(block_idx, block, 0.0));
         }
         let result = fit(block_idx, block).unwrap_or_else(|e| {
             log::warn!("Block {} failed: {}, using zeros", block_idx, e);
-            zeros(block_m, f32::NEG_INFINITY)
+            zeros(block_idx, block, f32::NEG_INFINITY)
         });
         info!(
             "Block {}/{}: {} SNPs, avg_elbo={:.2}",

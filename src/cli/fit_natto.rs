@@ -4,15 +4,21 @@ use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::parquet::{write_table, Column};
 use fqtl_rs::io::plink::BedReader;
 use fqtl_rs::io::results::{write_parameters, write_variant_results, VariantRow};
+use fqtl_rs::linalg::dmatrix::subset_columns;
 use fqtl_rs::natto::rounds::NUM_CUTS;
 use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
-use fqtl_rs::summary_stats::pipeline::{read_genotypes, GenotypeInputParams};
-use log::info;
+use fqtl_rs::summary_stats::pipeline::{
+    filter_individuals, read_genotypes, select_ld_blocks, GenotypeInputParams,
+};
+use fqtl_rs::summary_stats::LdBlock;
+use log::{info, warn};
 use nalgebra::DMatrix;
 use rust_htslib::tpool::ThreadPool;
 use rustc_hash::FxHashMap as HashMap;
 
-use super::common::{GenotypeArgs, PhenotypeArgs, RunArgs, SeedArgs};
+use super::common::{
+    skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, PhenotypeArgs, RunArgs, SeedArgs,
+};
 
 #[derive(Args, Debug, Clone)]
 pub struct FitNattoArgs {
@@ -21,6 +27,12 @@ pub struct FitNattoArgs {
 
     #[command(flatten)]
     pub phenotype: PhenotypeArgs,
+
+    #[command(flatten)]
+    pub ld: LdBlockArgs,
+
+    #[command(flatten)]
+    pub genes: GeneArgs,
 
     #[arg(
         long,
@@ -116,27 +128,37 @@ pub struct FitNattoArgs {
     pub run: RunArgs,
 }
 
+/// One trait's fit in one block.
+struct TraitFit {
+    block: usize,
+    trait_idx: usize,
+    res: NattoResult,
+}
+
 pub fn run(args: &FitNattoArgs) -> Result<()> {
     args.run.init()?;
 
     // ── data ────────────────────────────────────────────────────────────
-    let geno = read_genotypes(&GenotypeInputParams::from(&args.genotypes))?;
+    let mut geno = read_genotypes(&GenotypeInputParams::from(&args.genotypes))?;
     let pheno = args.phenotype.read(&geno)?;
-    let keep = pheno.keep;
-    let n = keep.len();
+    let total = geno.num_individuals();
+    filter_individuals(&mut geno, &pheno.keep);
+    let n = geno.num_individuals();
     let p = geno.num_snps();
+    let names = &pheno.names;
     info!(
-        "natto: {} of {} individuals, {} variants",
+        "natto: {} of {} individuals, {} variants, {} traits",
         n,
-        geno.num_individuals(),
-        p
+        total,
+        p,
+        names.len()
     );
 
-    let y = pheno.y;
     let w = pheno.w;
+    let all: Vec<usize> = (0..n).collect();
     let w = match &args.pc_bed {
         Some(prefix) => {
-            let pcs = ancestry_pcs(prefix, &geno, &keep, args.num_pcs)?;
+            let pcs = ancestry_pcs(prefix, &geno, &all, args.num_pcs)?;
             let mut wp = DMatrix::zeros(n, w.ncols() + pcs.ncols());
             wp.columns_mut(0, w.ncols()).copy_from(&w);
             wp.columns_mut(w.ncols(), pcs.ncols()).copy_from(&pcs);
@@ -144,7 +166,13 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
         }
         None => w,
     };
-    let g = dosage_matrix(&geno, &keep);
+    let g = dosage_matrix(&geno, &all);
+    let blocks = select_ld_blocks(&geno, &args.ld.to_params(args.rng.seed))?;
+    info!("Using {} LD blocks", blocks.len());
+    let assigned =
+        args.genes
+            .assign(&blocks, &geno, names, args.genotypes.chromosome.as_deref())?;
+    let mut skipped = assigned.skipped;
 
     // ── fit ─────────────────────────────────────────────────────────────
     let params = NattoParams {
@@ -160,29 +188,96 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
         backfit_sweeps: args.backfit_sweeps,
         ..NattoParams::default()
     };
-    let res = natto::fit_natto(&y, &g, &w, &params)?;
+    let mut fits: Vec<TraitFit> = Vec::new();
+    for (b, block) in blocks.iter().enumerate() {
+        let traits = &assigned.per_block[b];
+        if traits.is_empty() {
+            continue;
+        }
+        info!(
+            "Block {}/{}: {} variants, {} traits",
+            b + 1,
+            blocks.len(),
+            block.num_snps(),
+            traits.len()
+        );
+        let g_block = g.columns(block.snp_start, block.num_snps()).into_owned();
+        let y_block = subset_columns(&pheno.y, traits.iter().copied())?;
+        let results = natto::fit_natto_traits(&y_block, &g_block, &w, &params)?;
+        for (&t, res) in traits.iter().zip(results) {
+            match res {
+                Ok(res) => fits.push(TraitFit {
+                    block: b,
+                    trait_idx: t,
+                    res,
+                }),
+                Err(e) => {
+                    warn!("trait {} in block {b}: {e}; not fitted", names[t]);
+                    skipped.push((t, format!("block {b}: {e}")));
+                }
+            }
+        }
+    }
 
     // ── output ──────────────────────────────────────────────────────────
     let out = &args.run.output;
     let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
-    let last = res.last();
-    let rows: Vec<VariantRow> = (0..p)
-        .map(|j| VariantRow {
-            snp_idx: j,
-            labels: vec![],
+    let mut rows: Vec<VariantRow> = Vec::new();
+    for f in &fits {
+        let block = &blocks[f.block];
+        let (res, last) = (&f.res, f.res.last());
+        rows.extend((0..block.num_snps()).map(|j| VariantRow {
+            snp_idx: block.snp_start + j,
+            labels: vec![names[f.trait_idx].clone()],
             pip: res.pip[j] as f32,
             effect_mean: last.theta[j] as f32,
             effect_std: last.se[j] as f32,
             z_marginal: res.first().z_wald[j] as f32,
-        })
-        .collect();
-    write_variant_results(&format!("{out}.variants.bed.gz"), &[], &rows, &geno, &tpool)?;
-    write_history(&format!("{out}.history.parquet"), &res, &geno)?;
+        }));
+    }
+    write_variant_results(
+        &format!("{out}.variants.bed.gz"),
+        &["trait"],
+        &rows,
+        &geno,
+        &tpool,
+    )?;
+    write_history(
+        &format!("{out}.history.parquet"),
+        &fits,
+        &blocks,
+        names,
+        &geno,
+    )?;
 
-    let cs: Vec<Vec<&str>> = res
-        .credible_sets
+    let per_trait: Vec<serde_json::Value> = fits
         .iter()
-        .map(|s| s.iter().map(|&j| geno.snp_ids[j].as_ref()).collect())
+        .map(|f| {
+            let block = &blocks[f.block];
+            let cs: Vec<Vec<&str>> = f
+                .res
+                .credible_sets
+                .iter()
+                .map(|s| {
+                    s.iter()
+                        .map(|&j| geno.snp_ids[block.snp_start + j].as_ref())
+                        .collect()
+                })
+                .collect();
+            info!(
+                "natto: trait {}: credible sets {:?}",
+                names[f.trait_idx], cs
+            );
+            serde_json::json!({
+                "trait": names[f.trait_idx],
+                "block": f.block,
+                "num_variants": block.num_snps(),
+                "rounds_run": f.res.history.len(),
+                "cutoff": f.res.cutoff,
+                "backfit_sweeps_run": f.res.backfit_sweeps_run,
+                "credible_sets": cs,
+            })
+        })
         .collect();
     write_parameters(
         &format!("{out}.params.json"),
@@ -191,18 +286,12 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
             "num_individuals": n,
             "num_variants": p,
             "covariates": w.ncols(),
-            "rounds_run": res.history.len(),
-            "cutoff": res.cutoff,
-            "backfit_sweeps_run": res.backfit_sweeps_run,
-            "credible_sets": cs,
+            "num_blocks": blocks.len(),
+            "traits": per_trait,
+            "skipped_traits": skipped_json(names, &skipped),
             "args": format!("{args:?}"),
         }),
     )?;
-    info!(
-        "natto: {} rounds, credible sets {:?}",
-        res.history.len(),
-        cs
-    );
     Ok(())
 }
 
@@ -272,13 +361,20 @@ fn dosage_matrix(geno: &GenotypeMatrix, keep: &[usize]) -> DMatrix<f64> {
     g
 }
 
-/// Long table: one row per round × variant × {aggregate, cut 1, cut 2}. `z` is
+/// Long table: one row per trait × round × variant × {aggregate, cut 1, cut 2}. `z` is
 /// theta / se on every row (0 where the variance is degenerate). On aggregate
 /// rows it is that of the ABF-weighted effect, which is anti-conservative under
 /// the null (the weights favour the cut with the larger |z|): test with `z_wald`,
 /// the joint Wald z of the cuts used for selection, on aggregate rows only (NaN
 /// on cut rows).
-fn write_history(path: &str, res: &NattoResult, geno: &GenotypeMatrix) -> Result<()> {
+fn write_history(
+    path: &str,
+    fits: &[TraitFit],
+    blocks: &[LdBlock],
+    names: &[Box<str>],
+    geno: &GenotypeMatrix,
+) -> Result<()> {
+    let mut trait_name: Vec<Box<str>> = Vec::new();
     let mut round = Vec::new();
     let mut variant: Vec<Box<str>> = Vec::new();
     let mut cut = Vec::new();
@@ -289,37 +385,42 @@ fn write_history(path: &str, res: &NattoResult, geno: &GenotypeMatrix) -> Result
     let mut weight = Vec::new();
     let mut alpha = Vec::new();
     let mut selectable = Vec::new();
-    for (l, st) in res.history.iter().enumerate() {
-        let a = res.alpha.get(l);
-        for j in 0..st.theta.len() {
-            let aggregate = (0, st.theta[j], st.se[j], st.z[j], st.z_wald[j], 1.0);
-            let cuts = (0..NUM_CUTS).map(|c| {
-                (
-                    c as i32 + 1,
-                    st.theta_cut[c][j],
-                    st.se_cut[c][j],
-                    st.z_cut[c][j],
-                    f64::NAN,
-                    st.w_cut[c][j],
-                )
-            });
-            for (c, t, s, zz, zw, wt) in std::iter::once(aggregate).chain(cuts) {
-                round.push(l as i32 + 1);
-                variant.push(geno.snp_ids[j].clone());
-                cut.push(c);
-                theta.push(t as f32);
-                se.push(s as f32);
-                z.push(zz as f32);
-                z_wald.push(zw as f32);
-                weight.push(wt as f32);
-                alpha.push(a.map_or(f32::NAN, |a| a[j] as f32));
-                selectable.push(st.selectable[j] as i32);
+    for f in fits {
+        let (res, offset) = (&f.res, blocks[f.block].snp_start);
+        for (l, st) in res.history.iter().enumerate() {
+            let a = res.alpha.get(l);
+            for j in 0..st.theta.len() {
+                let aggregate = (0, st.theta[j], st.se[j], st.z[j], st.z_wald[j], 1.0);
+                let cuts = (0..NUM_CUTS).map(|c| {
+                    (
+                        c as i32 + 1,
+                        st.theta_cut[c][j],
+                        st.se_cut[c][j],
+                        st.z_cut[c][j],
+                        f64::NAN,
+                        st.w_cut[c][j],
+                    )
+                });
+                for (c, t, s, zz, zw, wt) in std::iter::once(aggregate).chain(cuts) {
+                    trait_name.push(names[f.trait_idx].clone());
+                    round.push(l as i32 + 1);
+                    variant.push(geno.snp_ids[offset + j].clone());
+                    cut.push(c);
+                    theta.push(t as f32);
+                    se.push(s as f32);
+                    z.push(zz as f32);
+                    z_wald.push(zw as f32);
+                    weight.push(wt as f32);
+                    alpha.push(a.map_or(f32::NAN, |a| a[j] as f32));
+                    selectable.push(st.selectable[j] as i32);
+                }
             }
         }
     }
     write_table(
         path,
         &[
+            ("trait".into(), Column::Str(&trait_name)),
             ("round".into(), Column::I32(&round)),
             ("variant".into(), Column::Str(&variant)),
             ("cut".into(), Column::I32(&cut)),

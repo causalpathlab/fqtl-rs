@@ -14,6 +14,7 @@ use fqtl_rs::summary_stats::pipeline::{
     SumstatInputParams,
 };
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
+use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::susie::{
     fit_block_cavi, fit_block_rss, fit_block_sgvb, median_prior_var, refine_high_pip_variants,
     BlockFitResult, McmcFitParams, McmcPriorType, McmcSampler, PerPriorFitResult, PriorType,
@@ -324,7 +325,9 @@ fn fit_sgvb(
     );
     let rss_params = run.rss_params(input.max_rank);
     let num_priors = fit_config.num_prior_results();
-    let zeros = |block_m: usize, elbo: f32| PerPriorFitResult::zeros(block_m, t, num_priors, elbo);
+    let zeros = |_: usize, block: &LdBlock, elbo: f32| {
+        PerPriorFitResult::zeros(block.num_snps(), t, num_priors, elbo)
+    };
     let sorted_results = fit_blocks_with(
         &input.blocks,
         run.num_jobs,

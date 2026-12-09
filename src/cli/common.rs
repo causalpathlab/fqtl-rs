@@ -3,10 +3,11 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::Device;
+use fqtl_rs::genomics::annotations::{read_bed_annotations, read_gtf};
 use fqtl_rs::io::genotype::GenotypeMatrix;
 use fqtl_rs::io::text::read_lines_of_words;
 use fqtl_rs::summary_stats::pipeline::{parse_prior_vars, GenotypeInputParams, LdBlockInputParams};
-use fqtl_rs::summary_stats::LdBlockParams;
+use fqtl_rs::summary_stats::{assign_traits, LdBlock, LdBlockParams, TraitAssignment};
 use fqtl_rs::susie::{ModelType, PriorType, SgvbFitParams};
 use log::{info, warn};
 use nalgebra::DMatrix;
@@ -451,6 +452,88 @@ impl SgvbArgs {
     }
 }
 
+// ── Genes ────────────────────────────────────────────────────────────────────
+
+/// Gene annotations that place each trait (gene) in an LD block.
+#[derive(Args, Debug, Clone)]
+pub struct GeneArgs {
+    #[arg(
+        long,
+        help_heading = "Genes",
+        help = "Gene annotations (GTF/GFF, or BED: chr start end gene_id [name [strand]])",
+        long_help = "Gene annotations: GTF/GFF, or BED with columns chr, start, end, gene_id\n\
+                     and optionally gene_name and strand. Traits are matched to genes by\n\
+                     Ensembl id (version ignored) or gene name, and each is fitted only in\n\
+                     the LD block holding its TSS, on every variant of that block. Without\n\
+                     this, every trait is fitted in every block."
+    )]
+    pub genes: Option<Box<str>>,
+}
+
+impl GeneArgs {
+    /// Assign the traits `names` to `blocks`: by TSS with `--genes`, else every
+    /// trait to every block. Skipped traits are logged.
+    pub fn assign(
+        &self,
+        blocks: &[LdBlock],
+        geno: &GenotypeMatrix,
+        names: &[Box<str>],
+        chromosome: Option<&str>,
+    ) -> Result<TraitAssignment> {
+        let genes = match self.genes.as_deref() {
+            None => None,
+            Some(path) if path.ends_with(".bed") || path.ends_with(".bed.gz") => {
+                Some(read_bed_annotations(path, chromosome, 0)?.genes)
+            }
+            Some(path) => Some(read_gtf(path, chromosome, None, None, 0)?.genes),
+        };
+        let out = assign_traits(
+            blocks,
+            &geno.chromosomes,
+            &geno.positions,
+            names,
+            genes.as_deref(),
+        );
+        for (t, why) in &out.skipped {
+            warn!("trait {}: {why}; not fitted", names[*t]);
+        }
+        if genes.is_some() {
+            let placed: usize = out.per_block.iter().map(Vec::len).sum();
+            info!(
+                "--genes: {placed} of {} traits placed in {} blocks",
+                names.len(),
+                out.per_block.iter().filter(|b| !b.is_empty()).count()
+            );
+        }
+        Ok(out)
+    }
+}
+
+/// Traits that were not fitted, with the reason, for the parameters JSON.
+pub fn skipped_json(names: &[Box<str>], skipped: &[(usize, String)]) -> serde_json::Value {
+    skipped
+        .iter()
+        .map(|(t, why)| serde_json::json!({"trait": names[*t], "reason": why}))
+        .collect()
+}
+
+/// Log the variants of one block with PIP >= 0.7 (at most 5), by trait name.
+pub fn log_top_hits(block: &LdBlock, names: &[&str], pip: &DMatrix<f32>, geno: &GenotypeMatrix) {
+    let mut hits: Vec<(f32, usize, usize)> = Vec::new();
+    for (c, col) in pip.column_iter().enumerate() {
+        for (j, &v) in col.iter().enumerate() {
+            if v >= 0.7 {
+                hits.push((v, j, c));
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for &(v, j, c) in hits.iter().take(5) {
+        let snp = &geno.snp_ids[block.snp_start + j];
+        info!("  ** {snp}: trait={}, pip={v:.4}", names[c]);
+    }
+}
+
 // ── Phenotypes ───────────────────────────────────────────────────────────────
 
 /// Phenotype and covariate tables for individual-level fits.
@@ -465,85 +548,114 @@ pub struct PhenotypeArgs {
 
     #[arg(
         long,
+        value_delimiter = ',',
         help_heading = "Phenotype",
-        help = "Phenotype column name (default: the first data column)"
+        help = "Phenotype columns to fit, comma-separated (default: every data column)",
+        long_help = "Phenotype columns to fit, comma-separated (default: every data column).\n\
+                     A missing value (NA or any non-numeric cell) leaves that individual out\n\
+                     of that trait's fit only."
     )]
-    pub pheno_col: Option<Box<str>>,
+    pub pheno_cols: Vec<Box<str>>,
 
     #[arg(
         long,
         help_heading = "Phenotype",
-        help = "Covariate table: header, first column = individual id"
+        help = "Covariate table: header, first column = individual id",
+        long_help = "Covariate table: header, first column = individual id.\n\
+                     Individuals with a missing covariate are dropped from the run."
     )]
     pub covar: Option<Box<str>>,
 }
 
-/// Phenotype and covariates of the individuals with complete data.
+/// Phenotypes and covariates of the individuals used.
 pub struct Phenotype {
     /// Rows of the genotype matrix that are used, in order.
     pub keep: Vec<usize>,
-    pub y: Vec<f64>,
+    /// Phenotypes, shape (keep.len(), num traits); NaN where missing.
+    pub y: DMatrix<f64>,
+    /// Trait (phenotype column) names.
+    pub names: Vec<Box<str>>,
     /// Covariates, shape (keep.len(), num covariates); zero columns if none.
     pub w: DMatrix<f64>,
 }
 
 impl PhenotypeArgs {
-    /// Read the tables and keep the genotyped individuals with a finite
-    /// phenotype and, if given, finite covariates.
+    /// Read the tables and keep the genotyped individuals with complete
+    /// covariates (if given) and at least one observed phenotype. Other
+    /// missing phenotypes stay NaN: each trait leaves them out of its own fit.
     pub fn read(&self, geno: &GenotypeMatrix) -> Result<Phenotype> {
         let pheno = read_id_table(&self.pheno)?;
         if pheno.names.is_empty() {
             bail!("{} has no phenotype column after the id column", self.pheno);
         }
-        let pcol = match &self.pheno_col {
-            Some(c) => pheno
-                .names
+        let cols: Vec<usize> = if self.pheno_cols.is_empty() {
+            (0..pheno.names.len()).collect()
+        } else {
+            self.pheno_cols
                 .iter()
-                .position(|n| n == c)
-                .with_context(|| format!("no column '{c}' in {}", self.pheno))?,
-            None => 0,
+                .map(|c| {
+                    pheno
+                        .names
+                        .iter()
+                        .position(|n| n == c)
+                        .with_context(|| format!("no column '{c}' in {}", self.pheno))
+                })
+                .collect::<Result<_>>()?
         };
         let covar = self.covar.as_deref().map(read_id_table).transpose()?;
 
+        let (mut no_pheno, mut no_covar) = (0usize, 0usize);
         let keep: Vec<usize> = (0..geno.num_individuals())
             .filter(|&i| {
                 let id = &geno.individual_ids[i];
                 let y_ok = pheno
                     .rows
                     .get(id)
-                    .and_then(|r| r.get(pcol))
-                    .is_some_and(|v| v.is_finite());
+                    .is_some_and(|r| cols.iter().any(|&c| r[c].is_finite()));
                 let w_ok = covar.as_ref().is_none_or(|t| {
-                    t.rows.get(id).is_some_and(|r| {
-                        r.len() == t.names.len() && r.iter().all(|v| v.is_finite())
-                    })
+                    t.rows
+                        .get(id)
+                        .is_some_and(|r| r.iter().all(|v| v.is_finite()))
                 });
+                no_pheno += usize::from(!y_ok);
+                no_covar += usize::from(y_ok && !w_ok);
                 y_ok && w_ok
             })
             .collect();
+        if no_covar > 0 {
+            info!("dropped {no_covar} individuals with missing covariates");
+        }
+        if no_pheno > 0 {
+            info!("dropped {no_pheno} genotyped individuals with no observed phenotype");
+        }
         let n = keep.len();
         if n == 0 {
             bail!(
-                "no genotyped individual has a finite phenotype{} in {}",
+                "no genotyped individual has a phenotype{} in {}",
                 if covar.is_some() {
-                    " and covariates"
+                    " and complete covariates"
                 } else {
                     ""
                 },
                 self.pheno
             );
         }
-        let y: Vec<f64> = keep
-            .iter()
-            .map(|&i| pheno.rows[&geno.individual_ids[i]][pcol])
-            .collect();
+        let y = DMatrix::from_fn(n, cols.len(), |r, c| {
+            let v = pheno.rows[&geno.individual_ids[keep[r]]][cols[c]];
+            if v.is_finite() {
+                v
+            } else {
+                f64::NAN
+            }
+        });
         let w = match &covar {
             Some(t) => DMatrix::from_fn(n, t.names.len(), |r, c| {
                 t.rows[&geno.individual_ids[keep[r]]][c]
             }),
             None => DMatrix::zeros(n, 0),
         };
-        Ok(Phenotype { keep, y, w })
+        let names = cols.iter().map(|&c| pheno.names[c].clone()).collect();
+        Ok(Phenotype { keep, y, names, w })
     }
 }
 
@@ -564,7 +676,10 @@ fn read_id_table(path: &str) -> Result<IdTable> {
         if line.is_empty() {
             continue;
         }
-        let vals = line[1..]
+        if line.len() > names.len() + 1 {
+            bail!("{path}: row '{}' has more cells than the header", line[0]);
+        }
+        let mut vals: Vec<f64> = line[1..]
             .iter()
             .map(|v| {
                 v.parse::<f64>().unwrap_or_else(|_| {
@@ -573,13 +688,99 @@ fn read_id_table(path: &str) -> Result<IdTable> {
                 })
             })
             .collect();
+        // a short row is missing its last cells
+        vals.resize(names.len(), f64::NAN);
         if rows.insert(line[0].clone(), vals).is_some() {
             bail!("duplicate id '{}' in {}", line[0], path);
         }
     }
     if bad > 0 {
-        warn!("{path}: {bad} non-numeric cells read as missing; their rows are dropped");
+        warn!("{path}: {bad} non-numeric cells read as missing");
     }
     info!("read {} rows from {path}", rows.len());
     Ok(IdTable { names, rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn table(dir: &tempfile::TempDir, name: &str, text: &str) -> Box<str> {
+        let path = dir.path().join(name);
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        path.to_str().unwrap().into()
+    }
+
+    fn geno(ids: &[&str]) -> GenotypeMatrix {
+        GenotypeMatrix {
+            genotypes: DMatrix::zeros(ids.len(), 0),
+            individual_ids: ids.iter().map(|&s| s.into()).collect(),
+            snp_ids: vec![],
+            chromosomes: vec![],
+            positions: vec![],
+            allele1: vec![],
+            allele2: vec![],
+        }
+    }
+
+    #[test]
+    fn missing_phenotypes_stay_missing_per_trait() {
+        let dir = tempfile::tempdir().unwrap();
+        let pheno = table(
+            &dir,
+            "p.tsv",
+            "id\ta\tb\ni1\t1\t2\ni2\tNA\t3\ni3\tNA\tNA\ni4\t4\t5\ni6\t6\t7\n",
+        );
+        let covar = table(
+            &dir,
+            "c.tsv",
+            "id\tq\ni1\t0.1\ni2\t0.2\ni3\t0.3\ni4\tNA\ni6\t0.6\n",
+        );
+        let args = PhenotypeArgs {
+            pheno,
+            pheno_cols: vec![],
+            covar: Some(covar),
+        };
+        // i5 has no phenotype row; i4 lacks a covariate; i3 has no phenotype value
+        let got = args
+            .read(&geno(&["i6", "i1", "i2", "i3", "i4", "i5"]))
+            .unwrap();
+        assert_eq!(got.keep, vec![0, 1, 2]);
+        assert_eq!(got.names, vec!["a".into(), "b".into()] as Vec<Box<str>>);
+        assert_eq!(got.y.shape(), (3, 2));
+        assert_eq!((got.y[(0, 0)], got.y[(0, 1)]), (6.0, 7.0));
+        assert!(got.y[(2, 0)].is_nan());
+        assert_eq!(got.y[(2, 1)], 3.0);
+        assert_eq!(got.w.as_slice(), &[0.6, 0.1, 0.2]);
+    }
+
+    #[test]
+    fn chosen_columns_are_read_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let pheno = table(&dir, "p.tsv", "id\ta\tb\tc\ni1\t1\t2\t3\ni2\t4\tNA\t6\n");
+        let args = PhenotypeArgs {
+            pheno: pheno.clone(),
+            pheno_cols: vec!["c".into(), "b".into()],
+            covar: None,
+        };
+        let got = args.read(&geno(&["i1", "i2"])).unwrap();
+        assert_eq!(got.names, vec!["c".into(), "b".into()] as Vec<Box<str>>);
+        assert_eq!(
+            got.y.row(0).iter().copied().collect::<Vec<_>>(),
+            vec![3.0, 2.0]
+        );
+        assert!(got.y[(1, 1)].is_nan());
+        assert_eq!(got.w.ncols(), 0);
+
+        let bad = PhenotypeArgs {
+            pheno,
+            pheno_cols: vec!["z".into()],
+            covar: None,
+        };
+        assert!(bad.read(&geno(&["i1"])).is_err());
+    }
 }
