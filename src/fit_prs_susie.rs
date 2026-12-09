@@ -12,9 +12,9 @@ use fqtl_rs::summary_stats::pipeline::{
 };
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
 use fqtl_rs::summary_stats::LdBlock;
-use fqtl_rs::susie::prs::fit_block_cavi;
 use fqtl_rs::susie::{
-    fit_block_sgvb, BlockFitResult, ComputeDevice, ModelType, PriorType, SgvbFitParams,
+    fit_block_cavi, fit_block_sgvb, BlockFitResult, ComputeDevice, ModelType, PriorType,
+    SgvbFitParams,
 };
 
 /// SuSiE inference method for the fine-mapping step.

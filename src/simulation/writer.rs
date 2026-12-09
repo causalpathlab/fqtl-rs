@@ -6,9 +6,8 @@ use nalgebra::DMatrix;
 use rust_htslib::tpool::ThreadPool;
 use std::io::Write;
 
-use crate::io::text::open_buf_writer;
+use crate::io::text::{open_bgzf_writer, open_buf_writer};
 use crate::simulation::{CellTypeGeneticEffects, MediationGeneEffects};
-use crate::summary_stats::writer::open_bgzf_writer;
 use crate::summary_stats::LdBlock;
 
 /// Write ground truth causal effects (BGZF-compressed, tabix-compatible)

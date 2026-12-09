@@ -4,8 +4,8 @@ pub mod rand;
 pub mod rsvd;
 pub mod traits;
 
-/// Pick a per-job cell block size given the feature count.
-/// Target ≈ `MIN_BLOCK_SIZE × 10 000` cells×features of work per job;
+/// Pick a per-job row block size given the feature count.
+/// Target ≈ `MIN_BLOCK_SIZE × 10 000` rows×features of work per job;
 /// clamped to `[MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]`.
 pub fn default_block_size(num_features: usize) -> usize {
     const MIN_BLOCK_SIZE: usize = 100;

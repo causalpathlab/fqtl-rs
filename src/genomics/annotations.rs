@@ -1,5 +1,6 @@
-use crate::genomics::coordinates::{chr_eq, Gene, GeneAnnotations, Strand};
+//! Gene annotation readers: GFF/GTF records and BED gene tables.
 
+use crate::genomics::coordinates::{chr_eq, Gene, GeneAnnotations, Strand};
 use crate::io::text::read_lines_of_words_delim;
 use anyhow::Result;
 use log::info;
@@ -288,7 +289,7 @@ fn gff_record_to_gene(rec: &GffRecord) -> Gene {
     }
 }
 
-/// Load gene annotations from GTF/GFF file using faba's parser
+/// Read gene annotations from a GTF/GFF file.
 pub fn read_gtf(
     gtf_path: &str,
     chromosome_filter: Option<&str>,
@@ -298,7 +299,6 @@ pub fn read_gtf(
 ) -> Result<GeneAnnotations> {
     info!("Loading gene annotations from GTF: {}", gtf_path);
 
-    // Use faba's parser to read GFF records
     let all_records = read_gff_records(gtf_path)?;
 
     // Filter to "gene" features only
@@ -366,7 +366,7 @@ pub fn read_bed_annotations(
 ) -> Result<GeneAnnotations> {
     info!("Loading gene annotations from BED: {}", bed_path);
 
-    let parsed = crate::io::text::read_lines_of_words_delim(bed_path, &['\t', ',', ' '], -1)?;
+    let parsed = read_lines_of_words_delim(bed_path, &['\t', ',', ' '], -1)?;
 
     let mut genes = Vec::new();
     let mut seen_genes = rustc_hash::FxHashSet::default();

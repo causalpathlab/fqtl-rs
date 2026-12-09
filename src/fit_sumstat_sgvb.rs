@@ -11,10 +11,9 @@ use fqtl_rs::summary_stats::pipeline::{
     CommonSumstatArgs,
 };
 use fqtl_rs::summary_stats::LdBlock;
-use fqtl_rs::susie::rss::{refine_high_pip_variants, RefinementInput, RefinementParams};
 use fqtl_rs::susie::{
-    fit_block_rss, BlockFitResult, BlockFitResultDetailed, ComputeDevice, ModelType, PriorType,
-    RssParams, SgvbFitParams,
+    fit_block_rss, refine_high_pip_variants, BlockFitResult, BlockFitResultDetailed, ComputeDevice,
+    ModelType, PriorType, RefinementInput, RefinementParams, RssParams, SgvbFitParams,
 };
 
 #[derive(Args, Debug, Clone)]

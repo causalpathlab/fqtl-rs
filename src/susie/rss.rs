@@ -145,7 +145,7 @@ pub fn fit_block_rss(
 }
 
 /// Find the elbow/knee point in sorted (descending) candidates.
-pub fn find_pip_elbow(candidates: &[(usize, f32)]) -> usize {
+fn find_pip_elbow(candidates: &[(usize, f32)]) -> usize {
     let n = candidates.len();
     if n < 3 {
         return n;

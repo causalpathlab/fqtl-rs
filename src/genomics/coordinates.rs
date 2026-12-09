@@ -59,7 +59,7 @@ impl GeneAnnotations {
     }
 }
 
-/// forward vs. backward(reverse) alignment reads
+/// Strand of a gene or feature: `+` (forward) or `-` (backward).
 #[derive(Hash, PartialEq, Eq, PartialOrd, Ord, Clone, Debug, Copy, Default)]
 pub enum Strand {
     #[default]
@@ -75,8 +75,8 @@ impl std::fmt::Display for Strand {
 }
 
 impl From<Strand> for Box<str> {
-    fn from(read_direction: Strand) -> Self {
-        match read_direction {
+    fn from(strand: Strand) -> Self {
+        match strand {
             Strand::Forward => Box::from("+"),
             Strand::Backward => Box::from("-"),
         }

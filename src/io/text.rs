@@ -289,6 +289,18 @@ pub fn open_buf_reader(input_file: &str) -> anyhow::Result<Box<dyn BufRead>> {
 // First-line inspection of a table //
 ////////////////////////////////////
 
+/// Open a BGZF writer with htslib thread pool for parallel compression.
+pub fn open_bgzf_writer(
+    path: &str,
+    tpool: Option<&rust_htslib::tpool::ThreadPool>,
+) -> anyhow::Result<rust_htslib::bgzf::Writer> {
+    let mut writer = rust_htslib::bgzf::Writer::from_path(path)?;
+    if let Some(tp) = tpool {
+        writer.set_thread_pool(tp)?;
+    }
+    Ok(writer)
+}
+
 ///
 /// Open a file for writing, and return a buffered writer
 /// * `output_file` - file name--either gzipped or not

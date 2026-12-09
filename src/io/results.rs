@@ -1,6 +1,6 @@
+use crate::io::text::open_bgzf_writer;
 use anyhow::Result;
 use log::info;
-use rust_htslib::bgzf;
 use rust_htslib::tpool::ThreadPool;
 use std::io::Write;
 
@@ -30,8 +30,7 @@ pub fn write_variant_results(
 ) -> Result<()> {
     info!("Writing results to {}", out_file);
 
-    let mut writer = bgzf::Writer::from_path(out_file)?;
-    writer.set_thread_pool(tpool)?;
+    let mut writer = open_bgzf_writer(out_file, Some(tpool))?;
 
     // Header
     write!(writer, "#chr\tstart\tend\tsnp_id")?;

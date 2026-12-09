@@ -1,3 +1,4 @@
+use crate::io::text::open_bgzf_writer;
 use anyhow::Result;
 use log::info;
 use rust_htslib::bgzf;
@@ -7,15 +8,6 @@ use std::io::Write;
 use super::ld_block::LdBlock;
 use super::ld_score::LdScoreRecord;
 use super::marginal_ols::SumstatRecord;
-
-/// Open a BGZF writer with htslib thread pool for parallel compression.
-pub(crate) fn open_bgzf_writer(path: &str, tpool: Option<&ThreadPool>) -> Result<bgzf::Writer> {
-    let mut writer = bgzf::Writer::from_path(path)?;
-    if let Some(tp) = tpool {
-        writer.set_thread_pool(tp)?;
-    }
-    Ok(writer)
-}
 
 /// Shared SNP metadata for constructing streaming writers.
 pub struct SnpWriterParams<'a> {

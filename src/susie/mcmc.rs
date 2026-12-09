@@ -30,7 +30,7 @@ pub struct McmcFitParams {
     pub estimate_effect_var: bool,
 }
 
-/// MCMC-based per-block fitter using mcmc-util's ESS sparse regression.
+/// MCMC per-block fitter using the elliptical-slice sparse regression in `engine::mcmc`.
 pub struct McmcSampler {
     pub config: McmcFitParams,
 }

@@ -1,14 +1,12 @@
-//! CAVI (Coordinate Ascent Variational Inference) SuSiE fitting.
-//!
-//! Wraps `crate::susie::cavi` to produce `BlockFitResult` output.
+//! Per-block fine-mapping for the ridge-PRS route: runs CAVI SuSiE (`susie::cavi`) on
+//! each trait of an LD block and returns a `BlockFitResult`.
 
 use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
+use crate::summary_stats::pipeline::BlockFitResult;
 use crate::susie::cavi::{fit_susie_cavi, CaviSusieParams};
 use anyhow::Result;
 use nalgebra::DMatrix;
-
-use crate::summary_stats::pipeline::BlockFitResult;
 
 /// Fit a single block using CAVI SuSiE on individual-level data.
 ///

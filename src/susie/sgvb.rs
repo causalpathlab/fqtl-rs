@@ -150,25 +150,119 @@ pub struct BlockFitResultDetailed {
 impl BlockFitResultDetailed {
     /// Pick the best prior by local ELBO argmax.
     pub fn best_result(&self) -> BlockFitResult {
-        select_best_prior(self)
+        let best_idx = self
+            .per_prior_elbos
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        BlockFitResult {
+            pip: self.per_prior_pips[best_idx].clone(),
+            effect_mean: self.per_prior_effects[best_idx].clone(),
+            effect_std: self.per_prior_stds[best_idx].clone(),
+            avg_elbo: self.per_prior_elbos[best_idx],
+        }
     }
 }
 
-/// Select the best prior by ELBO argmax from a `BlockFitResultDetailed`.
-fn select_best_prior(detailed: &BlockFitResultDetailed) -> BlockFitResult {
-    let best_idx = detailed
-        .per_prior_elbos
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    BlockFitResult {
-        pip: detailed.per_prior_pips[best_idx].clone(),
-        effect_mean: detailed.per_prior_effects[best_idx].clone(),
-        effect_std: detailed.per_prior_stds[best_idx].clone(),
-        avg_elbo: detailed.per_prior_elbos[best_idx],
+/// Fit a fine-mapping model for a single LD block.
+pub fn fit_block_sgvb(
+    x_block: &DMatrix<f32>,
+    y_block: &DMatrix<f32>,
+    confounders: Option<&DMatrix<f32>>,
+    config: &SgvbFitParams,
+    device: &Device,
+) -> Result<BlockFitResult> {
+    let detailed = fit_block_inner(x_block, y_block, None, confounders, config, device)?;
+    Ok(detailed.best_result())
+}
+
+type PriorFactory = Box<dyn Fn(&VarBuilder) -> anyhow::Result<PriorKind>>;
+
+/// Build prior-construction closures from config: one per grid point for Single,
+/// one mixture for Ash.
+pub(crate) fn make_priors_for_config(config: &SgvbFitParams) -> Vec<(PriorFactory, String)> {
+    match config.prior_type {
+        PriorType::Single => config
+            .prior_vars
+            .iter()
+            .map(|&pv| {
+                let factory: PriorFactory = Box::new(move |_vb: &VarBuilder| {
+                    Ok(PriorKind::Fixed(FixedGaussianPrior::new(pv.sqrt())))
+                });
+                (factory, format!("prior_var={:.3}", pv))
+            })
+            .collect(),
+        PriorType::Ash => {
+            let prior_vars = config.prior_vars.clone();
+            let factory: PriorFactory = Box::new(move |vb: &VarBuilder| {
+                let tau_sq: Vec<f64> = std::iter::once(1e-10)
+                    .chain(prior_vars.iter().map(|&v| v as f64))
+                    .collect();
+                let mixture = MixtureGaussianPrior::from_grid(vb.pp("mix_prior"), tau_sq)?;
+                Ok(PriorKind::Mixture(mixture))
+            });
+            vec![(factory, "ash prior".to_string())]
+        }
     }
+}
+
+fn fit_block_inner(
+    x_block: &DMatrix<f32>,
+    y_block: &DMatrix<f32>,
+    var_block: Option<&DMatrix<f32>>,
+    confounders: Option<&DMatrix<f32>>,
+    config: &SgvbFitParams,
+    device: &Device,
+) -> Result<BlockFitResultDetailed> {
+    let n = x_block.nrows();
+    let p = x_block.ncols();
+    let k = y_block.ncols();
+
+    let x_tensor = x_block.to_tensor(device)?.contiguous()?;
+    let y_tensor = y_block.to_tensor(device)?.contiguous()?;
+    let var_tensor = var_block
+        .map(|v| -> Result<_> { Ok(v.to_tensor(device)?.contiguous()?) })
+        .transpose()?;
+    let conf_tensor = confounders
+        .map(|c| -> Result<_> { Ok(c.to_tensor(device)?.contiguous()?) })
+        .transpose()?;
+
+    let use_minibatch = n > config.batch_size;
+
+    let tensors = BlockTensors {
+        x: x_tensor,
+        y: y_tensor,
+        var: var_tensor,
+        conf: conf_tensor,
+        p,
+        k,
+        n,
+        use_minibatch,
+    };
+
+    let mut elbos_vec: Vec<f32> = Vec::new();
+    let mut pips_vec: Vec<DMatrix<f32>> = Vec::new();
+    let mut effects_vec: Vec<DMatrix<f32>> = Vec::new();
+    let mut stds_vec: Vec<DMatrix<f32>> = Vec::new();
+
+    for (make_prior, label) in make_priors_for_config(config) {
+        let (avg_elbo, pip, eff_mean, eff_std) =
+            fit_with_prior(&tensors, &make_prior, config, device)?;
+        info!("  {}, avg_elbo={:.2}", label, avg_elbo);
+        elbos_vec.push(avg_elbo);
+        pips_vec.push(pip);
+        effects_vec.push(eff_mean);
+        stds_vec.push(eff_std);
+    }
+
+    Ok(BlockFitResultDetailed {
+        per_prior_elbos: elbos_vec,
+        per_prior_pips: pips_vec,
+        per_prior_effects: effects_vec,
+        per_prior_stds: stds_vec,
+    })
 }
 
 pub(crate) enum GeneticModel {
@@ -272,7 +366,7 @@ fn extract_flat_results(
 }
 
 /// Precomputed tensors for block fitting.
-pub(crate) struct BlockTensors {
+struct BlockTensors {
     pub x: Tensor,
     pub y: Tensor,
     /// Per-observation variance (n, k). None → unit variance (FixedGaussianLikelihood).
@@ -312,7 +406,7 @@ pub(crate) fn run_sgvb_loop(
 }
 
 /// Train with a given prior. Returns (avg_elbo, pip, effect_mean, effect_std).
-pub(crate) fn fit_with_prior(
+fn fit_with_prior(
     tensors: &BlockTensors,
     make_prior: &dyn Fn(&VarBuilder) -> Result<PriorKind>,
     config: &SgvbFitParams,
@@ -424,7 +518,7 @@ pub(crate) fn fit_with_prior(
 }
 
 /// Compute local reparameterization sample with a custom design matrix (for minibatch).
-pub(crate) fn local_reparam_with_design<V: VariationalDistribution, P: AnalyticalKL>(
+fn local_reparam_with_design<V: VariationalDistribution, P: AnalyticalKL>(
     model: &RegressionSgvb<V, P>,
     num_samples: usize,
     x_batch: &Tensor,
@@ -461,103 +555,4 @@ pub(crate) fn local_reparam_with_design<V: VariationalDistribution, P: Analytica
 
     let kl = model.prior.kl_from_gaussian(&theta_mean, &theta_var)?;
     Ok(LocalReparamSample { eta, kl })
-}
-
-/// Fit a fine-mapping model for a single LD block.
-pub fn fit_block_sgvb(
-    x_block: &DMatrix<f32>,
-    y_block: &DMatrix<f32>,
-    confounders: Option<&DMatrix<f32>>,
-    config: &SgvbFitParams,
-    device: &Device,
-) -> Result<BlockFitResult> {
-    let detailed = fit_block_inner(x_block, y_block, None, confounders, config, device)?;
-    Ok(detailed.best_result())
-}
-
-type PriorFactory = Box<dyn Fn(&VarBuilder) -> anyhow::Result<PriorKind>>;
-
-/// Build prior-construction closures from config: one per grid point for Single,
-/// one mixture for Ash.
-pub(crate) fn make_priors_for_config(config: &SgvbFitParams) -> Vec<(PriorFactory, String)> {
-    match config.prior_type {
-        PriorType::Single => config
-            .prior_vars
-            .iter()
-            .map(|&pv| {
-                let factory: PriorFactory = Box::new(move |_vb: &VarBuilder| {
-                    Ok(PriorKind::Fixed(FixedGaussianPrior::new(pv.sqrt())))
-                });
-                (factory, format!("prior_var={:.3}", pv))
-            })
-            .collect(),
-        PriorType::Ash => {
-            let prior_vars = config.prior_vars.clone();
-            let factory: PriorFactory = Box::new(move |vb: &VarBuilder| {
-                let tau_sq: Vec<f64> = std::iter::once(1e-10)
-                    .chain(prior_vars.iter().map(|&v| v as f64))
-                    .collect();
-                let mixture = MixtureGaussianPrior::from_grid(vb.pp("mix_prior"), tau_sq)?;
-                Ok(PriorKind::Mixture(mixture))
-            });
-            vec![(factory, "ash prior".to_string())]
-        }
-    }
-}
-
-fn fit_block_inner(
-    x_block: &DMatrix<f32>,
-    y_block: &DMatrix<f32>,
-    var_block: Option<&DMatrix<f32>>,
-    confounders: Option<&DMatrix<f32>>,
-    config: &SgvbFitParams,
-    device: &Device,
-) -> Result<BlockFitResultDetailed> {
-    let n = x_block.nrows();
-    let p = x_block.ncols();
-    let k = y_block.ncols();
-
-    let x_tensor = x_block.to_tensor(device)?.contiguous()?;
-    let y_tensor = y_block.to_tensor(device)?.contiguous()?;
-    let var_tensor = var_block
-        .map(|v| -> Result<_> { Ok(v.to_tensor(device)?.contiguous()?) })
-        .transpose()?;
-    let conf_tensor = confounders
-        .map(|c| -> Result<_> { Ok(c.to_tensor(device)?.contiguous()?) })
-        .transpose()?;
-
-    let use_minibatch = n > config.batch_size;
-
-    let tensors = BlockTensors {
-        x: x_tensor,
-        y: y_tensor,
-        var: var_tensor,
-        conf: conf_tensor,
-        p,
-        k,
-        n,
-        use_minibatch,
-    };
-
-    let mut elbos_vec: Vec<f32> = Vec::new();
-    let mut pips_vec: Vec<DMatrix<f32>> = Vec::new();
-    let mut effects_vec: Vec<DMatrix<f32>> = Vec::new();
-    let mut stds_vec: Vec<DMatrix<f32>> = Vec::new();
-
-    for (make_prior, label) in make_priors_for_config(config) {
-        let (avg_elbo, pip, eff_mean, eff_std) =
-            fit_with_prior(&tensors, &make_prior, config, device)?;
-        info!("  {}, avg_elbo={:.2}", label, avg_elbo);
-        elbos_vec.push(avg_elbo);
-        pips_vec.push(pip);
-        effects_vec.push(eff_mean);
-        stds_vec.push(eff_std);
-    }
-
-    Ok(BlockFitResultDetailed {
-        per_prior_elbos: elbos_vec,
-        per_prior_pips: pips_vec,
-        per_prior_effects: effects_vec,
-        per_prior_stds: stds_vec,
-    })
 }
