@@ -9,7 +9,9 @@ use crate::engine::sgvb::{
     MixtureGaussianPrior, PriorKind, RegressionSgvb, SgvbParams, SpikeSlabVar, SusieVar,
     VariationalDistribution, WeightedGaussianLikelihood,
 };
+use crate::linalg::masked::{Masked, MaskedMatOps};
 use crate::linalg::traits::ConvertMatOps;
+use crate::stats::is_degenerate;
 use crate::summary_stats::pipeline::BlockFitResult;
 use crate::summary_stats::rss::ObservedGroup;
 use anyhow::{ensure, Result};
@@ -295,33 +297,23 @@ fn fit_block_inner(
 
     let x_tensor = x_block.to_tensor(device)?.contiguous()?;
     // missing entries: 0 in y and in the mask
+    let ym = Masked::<DMatrix<f32>>::from_nan(y_block)?;
+    let (counts, means, sds) = (ym.column_counts()?, ym.column_means()?, ym.column_sds()?);
     let unusable: Vec<usize> = (0..k)
-        .filter(|&t| {
-            let obs: Vec<f32> = y_block
-                .column(t)
-                .iter()
-                .copied()
-                .filter(|v| !v.is_nan())
-                .collect();
-            obs.len() < 2 || obs.iter().all(|&v| v == obs[0])
-        })
+        .filter(|&t| counts[t] < 2.0 || is_degenerate(means[t], sds[t]))
         .collect();
     for &t in &unusable {
         warn!("SGVB: column {t} has fewer than 2 observed values or is constant; not fitted");
     }
-    let any_missing = y_block.iter().any(|v| v.is_nan());
+    let any_missing = counts.iter().any(|&c| c < n as f32);
     ensure!(
         !(any_missing && var_block.is_some()),
         "missing values in y are not supported with a variance block"
     );
     let mask = any_missing
-        .then(|| y_block.map(|v| if v.is_nan() { 0.0f32 } else { 1.0 }))
-        .map(|m| -> Result<_> { Ok(m.to_tensor(device)?.contiguous()?) })
+        .then(|| -> Result<_> { Ok(ym.mask.to_tensor(device)?.contiguous()?) })
         .transpose()?;
-    let y_tensor = y_block
-        .map(|v| if v.is_nan() { 0.0 } else { v })
-        .to_tensor(device)?
-        .contiguous()?;
+    let y_tensor = ym.values.to_tensor(device)?.contiguous()?;
     let var_tensor = var_block
         .map(|v| -> Result<_> { Ok(v.to_tensor(device)?.contiguous()?) })
         .transpose()?;

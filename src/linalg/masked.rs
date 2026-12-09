@@ -39,6 +39,8 @@ pub trait MaskedMatOps: Sized {
     fn column_means(&self) -> Result<Self::Vec>;
     /// Standard deviation of each column's observed entries.
     fn column_sds(&self) -> Result<Self::Vec>;
+    /// Each column centred on its observed entries; masked entries stay 0.
+    fn center_columns(&self) -> Result<Self>;
     /// Each column centred and scaled on its observed entries (a constant
     /// column only centred); masked entries stay 0.
     fn center_scale_columns(&self) -> Result<Self>;
@@ -118,23 +120,33 @@ where
         ))
     }
 
-    fn center_scale_columns(&self) -> Result<Self> {
-        let (means, sds) = (self.column_means()?, self.column_sds()?);
+    fn center_columns(&self) -> Result<Self> {
+        let means = self.column_means()?;
         let mut values = self.values.clone();
         for (j, (mut x, m)) in values
             .column_iter_mut()
             .zip(self.mask.column_iter())
             .enumerate()
         {
-            let s = if sds[j] > T::zero() { sds[j] } else { T::one() };
             for (xi, &mi) in x.iter_mut().zip(m.iter()) {
-                *xi = mi * (*xi - means[j]) / s;
+                *xi = mi * (*xi - means[j]);
             }
         }
         Ok(Self {
             values,
             mask: self.mask.clone(),
         })
+    }
+
+    fn center_scale_columns(&self) -> Result<Self> {
+        let sds = self.column_sds()?;
+        let mut out = self.center_columns()?;
+        for (mut x, &s) in out.values.column_iter_mut().zip(sds.iter()) {
+            if s > T::zero() {
+                x /= s;
+            }
+        }
+        Ok(out)
     }
 
     fn hadamard(&self, other: &Self) -> Result<Self> {
@@ -247,18 +259,23 @@ impl MaskedMatOps for Masked<Tensor> {
             .sqrt()?)
     }
 
-    fn center_scale_columns(&self) -> Result<Self> {
-        let sds = self.column_sds()?;
-        let scale = sds.gt(0.0)?.where_cond(&sds, &sds.ones_like()?)?;
+    fn center_columns(&self) -> Result<Self> {
         let values = self
             .values
             .broadcast_sub(&self.column_means()?.unsqueeze(0)?)?
-            .broadcast_div(&scale.unsqueeze(0)?)?
             .mul(&self.mask)?;
         Ok(Self {
             values,
             mask: self.mask.clone(),
         })
+    }
+
+    fn center_scale_columns(&self) -> Result<Self> {
+        let sds = self.column_sds()?;
+        let scale = sds.gt(0.0)?.where_cond(&sds, &sds.ones_like()?)?;
+        let mut out = self.center_columns()?;
+        out.values = out.values.broadcast_div(&scale.unsqueeze(0)?)?;
+        Ok(out)
     }
 
     fn hadamard(&self, other: &Self) -> Result<Self> {
@@ -512,6 +529,11 @@ mod tests {
         );
         close(&dc.values, &mat(&tc.values), tol);
         close(&dc.mask, &mat(&tc.mask), tol);
+        close(
+            &d.center_columns().unwrap().values,
+            &mat(&t.center_columns().unwrap().values),
+            tol,
+        );
         let (dh, th) = (d.hadamard(&dc).unwrap(), t.hadamard(&tc).unwrap());
         close(&dh.values, &mat(&th.values), tol);
         let ((ds, dn), (ts, tn)) = (d.tr_mul(&dc).unwrap(), t.tr_mul(&tc).unwrap());

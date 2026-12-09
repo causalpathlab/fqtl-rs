@@ -14,6 +14,10 @@ use candle_core::{DType, Tensor};
 use log::{log, Level};
 use nalgebra::DMatrix;
 
+use crate::linalg::masked::{Masked, MaskedMatOps};
+use crate::linalg::traits::ConvertMatOps;
+use crate::stats::is_degenerate;
+
 /// Parameters for CAVI SuSiE.
 pub struct CaviSusieParams {
     /// Number of single-effect components L
@@ -138,42 +142,31 @@ pub fn fit_susie_cavi_traits(
     let x_sq = x.sqr()?;
     let d_all: Vec<f64> = x_sq.sum(0)?.to_vec1()?;
 
-    // centred responses and observed masks, row-major (n, m); 0 where missing
-    let mut yc = vec![0.0f64; n * m];
-    let mut mask = vec![0.0f64; n * m];
-    let mut fits: Vec<Result<TraitFit>> = Vec::with_capacity(m);
-    for t in 0..m {
-        let obs: Vec<usize> = (0..n).filter(|&i| !y[(i, t)].is_nan()).collect();
-        let fit = (|| -> Result<TraitFit> {
-            ensure!(obs.len() >= 2, "only {} observed values", obs.len());
-            let vals: Vec<f64> = obs.iter().map(|&i| y[(i, t)]).collect();
-            let yt = Tensor::from_slice(&vals, (vals.len(),), dev)?;
-            let mean = yt.mean_all()?.to_scalar::<f64>()?;
-            let centred = (yt - mean)?;
-            let var: f64 = centred.sqr()?.mean_all()?.to_scalar()?;
-            ensure!(var > 0.0, "outcome is constant");
-            for (&i, v) in obs.iter().zip(centred.to_vec1::<f64>()?) {
-                yc[i * m + t] = v;
-                mask[i * m + t] = 1.0;
-            }
+    // responses centred on their observed rows; 0 where missing
+    let ym = Masked::<Tensor>::from_nan(&y.to_tensor(dev)?)?;
+    let counts: Vec<f64> = ym.column_counts()?.to_vec1()?;
+    let means: Vec<f64> = ym.column_means()?.to_vec1()?;
+    let sds: Vec<f64> = ym.column_sds()?.to_vec1()?;
+    let Masked { values: yc, mask } = ym.center_columns()?;
+    let mut fits: Vec<Result<TraitFit>> = (0..m)
+        .map(|t| {
+            ensure!(counts[t] >= 2.0, "only {} observed values", counts[t]);
+            ensure!(!is_degenerate(means[t], sds[t]), "outcome is constant");
             Ok(TraitFit {
                 alpha: vec![vec![1.0 / p as f64; p]; l],
                 mu: vec![vec![0.0; p]; l],
                 s2: vec![vec![0.0; p]; l],
                 fitted: vec![0.0; p],
-                sigma2: var,
+                sigma2: sds[t] * sds[t],
                 d: d_all.clone(),
-                num_obs: obs.len(),
-                intercept: mean,
+                num_obs: counts[t] as usize,
+                intercept: means[t],
                 elbo_trace: Vec::with_capacity(params.max_iter),
                 done: false,
             })
-        })();
-        fits.push(fit);
-    }
-    let yc = Tensor::from_vec(yc, (n, m), dev)?;
+        })
+        .collect();
     let any_missing = fits.iter().any(|f| f.as_ref().is_ok_and(|f| f.num_obs < n));
-    let mask = Tensor::from_vec(mask, (n, m), dev)?;
     if any_missing {
         // d over each response's observed rows: (X∘X)' M
         let d_obs = x_sq.t()?.matmul(&mask)?.to_vec2::<f64>()?;

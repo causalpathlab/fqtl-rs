@@ -13,7 +13,8 @@
 use super::abf::{aggregate, Aggregate};
 use super::ipw::{estimate_aipw, z_score, Contrast};
 use super::logistic::{crossfit_propensities, round6, CrossFit, FoldDesigns, Folds, LogitParams};
-use crate::stats::{credible_set, mean_sd, normalize_log_weights, pip};
+use crate::linalg::masked::{Masked, MaskedMatOps};
+use crate::stats::{credible_set, is_degenerate, mean_sd, normalize_log_weights, pip};
 use anyhow::{ensure, Result};
 use log::{debug, info};
 use nalgebra::{DMatrix, DVector};
@@ -290,25 +291,23 @@ struct Outcome {
 }
 
 impl Outcome {
-    /// `y` has one value per sample, NaN where missing.
-    fn new(y: &[f64], params: &NattoParams) -> Result<Self> {
-        ensure!(
-            y.iter().all(|v| v.is_finite() || v.is_nan()),
-            "outcome has infinite values"
-        );
-        let obs: Vec<usize> = (0..y.len()).filter(|&i| !y[i].is_nan()).collect();
+    /// Column `t` of the outcomes `y`.
+    fn new(y: &Masked<DMatrix<f64>>, t: usize, params: &NattoParams) -> Result<Self> {
+        let n = y.values.nrows();
+        let mask = &y.mask.as_slice()[t * n..(t + 1) * n];
+        let obs: Vec<usize> = (0..n).filter(|&i| mask[i] > 0.0).collect();
         let min = 2 * params.num_folds;
         ensure!(
             obs.len() >= min,
             "only {} observed values, need at least {min}",
             obs.len()
         );
-        let y_obs: Vec<f64> = obs.iter().map(|&i| y[i]).collect();
-        let (_, ysd) = mean_sd(&y_obs);
-        ensure!(ysd > 0.0, "outcome is constant");
+        let y_obs: Vec<f64> = obs.iter().map(|&i| y.values[(i, t)]).collect();
+        let (ymean, ysd) = mean_sd(&y_obs);
+        ensure!(!is_degenerate(ymean, ysd), "outcome is constant");
         Ok(Self {
             y: y_obs,
-            obs: (obs.len() < y.len()).then_some(obs),
+            obs: (obs.len() < n).then_some(obs),
             w0: (params.prior_sd_ratio * ysd).powi(2),
             min_arm: params.min_arm,
         })
@@ -531,9 +530,15 @@ pub fn fit_natto_traits(
         shared.cut_ok.iter().filter(|c| c[1]).count()
     );
 
-    let outs: Vec<Result<Outcome>> = y
-        .column_iter()
-        .map(|col| Outcome::new(&col.iter().copied().collect::<Vec<f64>>(), params))
+    let ym = Masked::<DMatrix<f64>>::from_nan(y)?;
+    let outs: Vec<Result<Outcome>> = (0..y.ncols())
+        .map(|t| {
+            ensure!(
+                y.column(t).iter().all(|v| !v.is_infinite()),
+                "outcome has infinite values"
+            );
+            Outcome::new(&ym, t, params)
+        })
         .collect();
     let ok: Vec<&Outcome> = outs.iter().filter_map(|o| o.as_ref().ok()).collect();
     let (firsts, starts) = if ok.is_empty() {
