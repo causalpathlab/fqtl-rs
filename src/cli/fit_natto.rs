@@ -3,14 +3,15 @@ use clap::Args;
 use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::parquet::{write_table, Column};
 use fqtl_rs::io::plink::BedReader;
-use fqtl_rs::io::results::{write_parameters, write_variant_results};
+use fqtl_rs::io::results::{write_credible_sets, write_parameters, write_variant_results};
 use fqtl_rs::linalg::dmatrix::subset_columns;
 use fqtl_rs::natto::logistic::LogitParams;
 use fqtl_rs::natto::rounds::{bonferroni_cutoff, NUM_CUTS};
 use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
+use fqtl_rs::stats::CredibleSet;
 use fqtl_rs::summary_stats::pipeline::{
-    filter_individuals, read_genotypes, select_ld_blocks, variant_rows, BlockFitResult,
-    BlockTraitFit, GenotypeInputParams,
+    credible_set_rows, filter_individuals, read_genotypes, select_ld_blocks, variant_rows,
+    BlockFitResult, BlockTraitFit, GenotypeInputParams,
 };
 use fqtl_rs::summary_stats::LdBlock;
 use log::{info, warn};
@@ -265,11 +266,19 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
     // ── output ──────────────────────────────────────────────────────────
     let out = &args.run.output;
     let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
-    let rows = variant_rows(&block_results(&fits, &blocks), &blocks, names);
+    let results = block_results(&fits, &blocks);
     write_variant_results(
-        &format!("{out}.variants.bed.gz"),
+        &format!("{out}.results.bed.gz"),
         &["trait"],
-        &rows,
+        &EXTRA_COLUMNS,
+        &variant_rows(&results, &blocks, names),
+        &geno,
+        &tpool,
+    )?;
+    write_credible_sets(
+        &format!("{out}.credible_sets.tsv.gz"),
+        &["trait"],
+        &credible_set_rows(&results, &blocks, names),
         &geno,
         &tpool,
     )?;
@@ -306,12 +315,11 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
                 "rounds_run": f.res.history.len(),
                 "cutoff": f.res.cutoff,
                 "backfit_sweeps_run": f.res.backfit_sweeps_run,
-                "credible_sets": cs,
             })
         })
         .collect();
     write_parameters(
-        &format!("{out}.params.json"),
+        &format!("{out}.parameters.json"),
         &serde_json::json!({
             "method": "natto",
             "num_individuals": n,
@@ -384,25 +392,51 @@ fn dosage_matrix(geno: &GenotypeMatrix, block: &LdBlock) -> (DMatrix<f64>, usize
     (g, n_rounded)
 }
 
+/// The extra columns of NATTO's results: the final round's (unshrunk)
+/// adjusted effect and its IJ se.
+const EXTRA_COLUMNS: [&str; 2] = ["theta", "theta_se"];
+
 /// The fits of each block (`fits` are in block order) as one result per block:
-/// final-round effect and se, and the round-1 Wald z.
+/// the posterior moments over the selected effects, the round-1 Wald z, the
+/// credible sets, and the final round's theta and se ([`EXTRA_COLUMNS`]).
 fn block_results(fits: &[TraitFit], blocks: &[LdBlock]) -> Vec<(usize, BlockTraitFit)> {
+    let to_f32 = |rows: &[Vec<f64>]| -> Vec<Vec<f32>> {
+        rows.iter()
+            .map(|r| r.iter().map(|&v| v as f32).collect())
+            .collect()
+    };
     fits.chunk_by(|a, b| a.block == b.block)
         .map(|fs| {
             let m = blocks[fs[0].block].num_snps();
             let col = |v: fn(&NattoResult) -> &[f64]| {
                 DMatrix::from_fn(m, fs.len(), |j, c| v(&fs[c].res)[j] as f32)
             };
-            let fit = BlockTraitFit {
-                traits: fs.iter().map(|f| f.trait_idx).collect(),
-                fit: BlockFitResult {
+            let mut fit = BlockTraitFit::new(
+                fs.iter().map(|f| f.trait_idx).collect(),
+                BlockFitResult {
                     pip: col(|r| &r.pip),
-                    effect_mean: col(|r| &r.last().theta),
-                    effect_std: col(|r| &r.last().se),
+                    posterior_mean: col(|r| &r.posterior_mean),
+                    posterior_se: col(|r| &r.posterior_se),
                     avg_elbo: f32::NAN,
+                    alpha: fs.iter().map(|f| to_f32(&f.res.alpha)).collect(),
                 },
-                z: col(|r| &r.first().z_wald),
-            };
+                col(|r| &r.first().z_wald),
+            );
+            fit.credible_sets = fs
+                .iter()
+                .map(|f| {
+                    let r = &f.res;
+                    r.credible_sets
+                        .iter()
+                        .enumerate()
+                        .map(|(l, cs)| CredibleSet {
+                            effect: l,
+                            members: cs.iter().map(|&j| (j, r.alpha[l][j] as f32)).collect(),
+                        })
+                        .collect()
+                })
+                .collect();
+            fit.extra = vec![col(|r| &r.last().theta), col(|r| &r.last().se)];
             (fs[0].block, fit)
         })
         .collect()
@@ -423,7 +457,7 @@ fn write_history(
 ) -> Result<()> {
     let mut trait_name: Vec<Box<str>> = Vec::new();
     let mut round = Vec::new();
-    let mut variant: Vec<Box<str>> = Vec::new();
+    let mut snp_id: Vec<Box<str>> = Vec::new();
     let mut cut = Vec::new();
     let mut theta = Vec::new();
     let mut se = Vec::new();
@@ -451,7 +485,7 @@ fn write_history(
                 for (c, t, s, zz, zw, wt) in std::iter::once(aggregate).chain(cuts) {
                     trait_name.push(names[f.trait_idx].clone());
                     round.push(l as i32 + 1);
-                    variant.push(geno.snp_ids[offset + j].clone());
+                    snp_id.push(geno.snp_ids[offset + j].clone());
                     cut.push(c);
                     theta.push(t as f32);
                     se.push(s as f32);
@@ -469,7 +503,7 @@ fn write_history(
         &[
             ("trait".into(), Column::Str(&trait_name)),
             ("round".into(), Column::I32(&round)),
-            ("variant".into(), Column::Str(&variant)),
+            ("snp_id".into(), Column::Str(&snp_id)),
             ("cut".into(), Column::I32(&cut)),
             ("theta".into(), Column::F32(&theta)),
             ("se".into(), Column::F32(&se)),

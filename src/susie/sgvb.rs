@@ -99,23 +99,40 @@ pub struct PriorFitResult {
     pub column_elbos: Vec<f32>,
     /// Shape (p, k).
     pub pip: DMatrix<f32>,
-    pub effect_mean: DMatrix<f32>,
-    pub effect_std: DMatrix<f32>,
+    pub posterior_mean: DMatrix<f32>,
+    pub posterior_se: DMatrix<f32>,
+    /// Per column, each single effect's weights over the variants
+    /// (`alpha[t][l][j]`; none for spike-and-slab).
+    pub alpha: Vec<Vec<Vec<f32>>>,
+}
+
+/// A tensor of single-effect weights, shape (L, p, k), as `alpha[t][l][j]`.
+fn effects_by_column(alpha: &Tensor) -> Result<Vec<Vec<Vec<f32>>>> {
+    let a: Vec<Vec<Vec<f32>>> = alpha.to_dtype(candle_core::DType::F32)?.to_vec3()?;
+    let k = a.first().and_then(|l| l.first()).map_or(0, Vec::len);
+    Ok((0..k)
+        .map(|t| a.iter().map(|l| l.iter().map(|j| j[t]).collect()).collect())
+        .collect())
 }
 
 impl PriorFitResult {
     /// Read a trained model's results.
     pub(crate) fn new(genetic: &GeneticModel, elbo: LoopElbo, k: usize) -> Result<Self> {
-        let (pip, effect_mean, effect_std) = genetic.extract_results()?;
+        let (pip, posterior_mean, posterior_se) = genetic.extract_results()?;
         let from = <DMatrix<f32> as ConvertMatOps>::from_tensor;
+        let alpha = match genetic.alpha()? {
+            Some(a) => effects_by_column(&a)?,
+            None => vec![Vec::new(); k],
+        };
         Ok(Self {
+            alpha,
             column_elbos: elbo
                 .columns
                 .unwrap_or_else(|| vec![elbo.total / k.max(1) as f32; k]),
             elbo: elbo.total,
             pip: from(&pip)?,
-            effect_mean: from(&effect_mean)?,
-            effect_std: from(&effect_std)?,
+            posterior_mean: from(&posterior_mean)?,
+            posterior_se: from(&posterior_se)?,
         })
     }
 
@@ -125,8 +142,9 @@ impl PriorFitResult {
             elbo,
             column_elbos: vec![elbo / k.max(1) as f32; k],
             pip: DMatrix::zeros(p, k),
-            effect_mean: DMatrix::zeros(p, k),
-            effect_std: DMatrix::zeros(p, k),
+            posterior_mean: DMatrix::zeros(p, k),
+            posterior_se: DMatrix::zeros(p, k),
+            alpha: vec![Vec::new(); k],
         }
     }
 }
@@ -161,8 +179,12 @@ impl PerPriorFitResult {
         for (f, g) in self.fits.iter_mut().zip(other.fits) {
             f.elbo += g.elbo;
             group.scatter(&g.pip, &mut f.pip);
-            group.scatter(&g.effect_mean, &mut f.effect_mean);
-            group.scatter(&g.effect_std, &mut f.effect_std);
+            group.scatter(&g.posterior_mean, &mut f.posterior_mean);
+            group.scatter(&g.posterior_se, &mut f.posterior_se);
+            let p = f.pip.nrows();
+            for (&t, a) in group.cols.iter().zip(&g.alpha) {
+                f.alpha[t] = group.scatter_effects(a, p);
+            }
             for (&t, e) in group.cols.iter().zip(g.column_elbos) {
                 f.column_elbos[t] = e;
             }
@@ -190,8 +212,13 @@ impl PerPriorFitResult {
         };
         BlockFitResult {
             pip: pick(|f| &f.pip),
-            effect_mean: pick(|f| &f.effect_mean),
-            effect_std: pick(|f| &f.effect_std),
+            posterior_mean: pick(|f| &f.posterior_mean),
+            posterior_se: pick(|f| &f.posterior_se),
+            alpha: best
+                .iter()
+                .enumerate()
+                .map(|(t, &i)| self.fits[i].alpha[t].clone())
+                .collect(),
             avg_elbo: best
                 .iter()
                 .enumerate()
@@ -344,7 +371,7 @@ fn fit_block_inner(
         let mut fit = fit_with_prior(&tensors, &make_prior, config, device)?;
         info!("  {}, avg_elbo={:.2}", label, fit.elbo);
         for &t in &unusable {
-            for m in [&mut fit.pip, &mut fit.effect_mean, &mut fit.effect_std] {
+            for m in [&mut fit.pip, &mut fit.posterior_mean, &mut fit.posterior_se] {
                 m.column_mut(t).fill(0.0);
             }
         }
@@ -446,6 +473,15 @@ impl GeneticModel {
             Self::Susie(m) => m.variational.kl_categorical(prior_alpha)?,
             Self::BiSusie(m) => m.variational.kl_categorical(prior_alpha)?,
             Self::SpikeSlab(m) => m.variational.kl_bernoulli(prior_alpha)?,
+        })
+    }
+
+    /// Single-effect weights, shape (L, p, k); `None` for spike-and-slab.
+    pub fn alpha(&self) -> Result<Option<Tensor>> {
+        Ok(match self {
+            Self::Susie(m) => Some(m.variational.alpha()?),
+            Self::BiSusie(m) => Some(m.variational.alpha_joint()?),
+            Self::SpikeSlab(_) => None,
         })
     }
 

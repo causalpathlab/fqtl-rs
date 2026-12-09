@@ -1,0 +1,97 @@
+//! Every fine-mapping command writes the same results and credible-set
+//! format: NATTO and SuSiE on one simulated dataset.
+
+use flate2::read::MultiGzDecoder;
+use std::io::Read;
+use std::process::Command;
+
+fn run(args: &[&str]) {
+    let out = Command::new(env!("CARGO_BIN_EXE_fqtl"))
+        .args(args)
+        .output()
+        .expect("run fqtl");
+    assert!(
+        out.status.success(),
+        "fqtl {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn lines(path: &str) -> Vec<String> {
+    let mut text = String::new();
+    MultiGzDecoder::new(std::fs::File::open(path).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    text.lines().map(str::to_owned).collect()
+}
+
+const SHARED: &str =
+    "#chr\tstart\tend\tsnp_id\ttrait\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal";
+
+#[test]
+fn natto_and_susie_share_the_output_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
+    run(&[
+        "sim-natto",
+        "-o",
+        &p("sim"),
+        "--num-individuals",
+        "600",
+        "--seed",
+        "3",
+    ]);
+    let (bed, pheno, covar) = (p("sim"), p("sim.pheno.tsv"), p("sim.covar.tsv"));
+    let fit = |cmd: &[&str], out: &str| {
+        let out = p(out);
+        let mut args = cmd.to_vec();
+        args.extend([
+            "--bed-prefix",
+            &bed,
+            "--pheno",
+            &pheno,
+            "--covar",
+            &covar,
+            "-o",
+            &out,
+        ]);
+        run(&args)
+    };
+    fit(&["fit-natto"], "natto");
+    fit(&["fit-susie", "--chromosome", "1"], "susie");
+
+    let natto = lines(&p("natto.results.bed.gz"));
+    let susie = lines(&p("susie.results.bed.gz"));
+    assert_eq!(susie[0], SHARED);
+    assert_eq!(natto[0], format!("{SHARED}\ttheta\ttheta_se"));
+    // every cs is `.` or `L<n>`, and each labelled variant is in the set file
+    for (rows, out) in [(&natto, "natto"), (&susie, "susie")] {
+        let sets = lines(&p(&format!("{out}.credible_sets.tsv.gz")));
+        assert_eq!(sets[0], "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha");
+        let members: Vec<(String, String)> = sets[1..]
+            .iter()
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (f[2].to_owned(), f[3].to_owned())
+            })
+            .collect();
+        let mut labelled = 0;
+        for row in &rows[1..] {
+            let f: Vec<&str> = row.split('\t').collect();
+            let cs = f[6];
+            assert!(
+                cs == "." || (cs.starts_with('L') && cs[1..].parse::<usize>().is_ok()),
+                "{out}: cs '{cs}'"
+            );
+            if cs != "." {
+                labelled += 1;
+                assert!(
+                    members.contains(&(cs.to_owned(), f[3].to_owned())),
+                    "{out}: {row}"
+                );
+            }
+        }
+        assert!(labelled > 0, "{out}: no credible set");
+        assert!(std::path::Path::new(&p(&format!("{out}.parameters.json"))).exists());
+    }
+}

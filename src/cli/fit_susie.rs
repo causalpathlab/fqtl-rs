@@ -8,13 +8,14 @@ use log::{info, warn};
 use nalgebra::DMatrix;
 use rust_htslib::tpool::ThreadPool;
 
-use fqtl_rs::io::results::{write_parameters, write_variant_results};
+use fqtl_rs::io::results::{write_credible_sets, write_parameters, write_variant_results};
 use fqtl_rs::linalg::dmatrix::{subset_columns, subset_rows};
 use fqtl_rs::linalg::traits::MatOps;
 use fqtl_rs::stats::{is_degenerate, mean_sd, standardize};
 use fqtl_rs::summary_stats::pipeline::{
-    block_genotypes, filter_individuals, fit_blocks_with, read_genotypes, report_top_hits,
-    select_ld_blocks, variant_rows, BlockFitResult, BlockTraitFit, GenotypeInputParams,
+    block_genotypes, credible_set_rows, filter_individuals, fit_blocks_with, read_genotypes,
+    report_top_hits, select_ld_blocks, variant_rows, BlockFitResult, BlockTraitFit,
+    GenotypeInputParams,
 };
 use fqtl_rs::summary_stats::rss::observed_groups;
 use fqtl_rs::summary_stats::LdBlock;
@@ -174,11 +175,7 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
                 .and_then(|y_block| marginal_z(&block_genotypes(&geno, block), &y_block))
                 .unwrap_or_else(|_| DMatrix::from_element(m, k, f32::NAN))
         };
-        BlockTraitFit {
-            traits: traits.clone(),
-            z,
-            fit: BlockFitResult::zeros(m, k, avg_elbo),
-        }
+        BlockTraitFit::new(traits.clone(), BlockFitResult::zeros(m, k, avg_elbo), z)
     };
 
     let results = fit_blocks_with(
@@ -214,23 +211,28 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
                 };
                 fit_block_sgvb(&x_block, &y_block, None, &config, &device)?
             };
-            Ok(BlockTraitFit {
-                traits: traits.clone(),
-                z,
-                fit,
-            })
+            let mut res = BlockTraitFit::new(traits.clone(), fit, z);
+            res.set_susie_credible_sets(&x_block);
+            Ok(res)
         },
     )?;
 
     // ── output ──────────────────────────────────────────────────────────
     report_top_hits(&results, &blocks, names, &geno);
-    let rows = variant_rows(&results, &blocks, names);
     let out = &args.run.output;
     let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
     write_variant_results(
         &format!("{out}.results.bed.gz"),
         &["trait"],
-        &rows,
+        &[],
+        &variant_rows(&results, &blocks, names),
+        &geno,
+        &tpool,
+    )?;
+    write_credible_sets(
+        &format!("{out}.credible_sets.tsv.gz"),
+        &["trait"],
+        &credible_set_rows(&results, &blocks, names),
         &geno,
         &tpool,
     )?;

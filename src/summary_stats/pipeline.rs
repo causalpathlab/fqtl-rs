@@ -19,7 +19,10 @@ use rust_htslib::tpool::ThreadPool;
 use crate::io::plink::BedReader;
 
 use crate::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
-use crate::io::results::{write_parameters, write_variant_results, VariantRow};
+use crate::io::results::{
+    write_credible_sets, write_parameters, write_variant_results, CredibleSetRow, VariantRow,
+};
+use crate::stats::{credible_sets, CredibleSet};
 use crate::summary_stats::rss::RssSvd;
 use crate::summary_stats::{
     compute_uniform_ld_blocks, estimate_ld_blocks, read_ld_blocks, read_sumstat_zscores_with_n,
@@ -34,11 +37,15 @@ pub struct BlockFitResult {
     /// Per-(SNP, trait) posterior inclusion probabilities, shape (p, k).
     pub pip: DMatrix<f32>,
     /// Posterior mean effect sizes, shape (p, k).
-    pub effect_mean: DMatrix<f32>,
+    pub posterior_mean: DMatrix<f32>,
     /// Posterior std of effect sizes, shape (p, k).
-    pub effect_std: DMatrix<f32>,
+    pub posterior_se: DMatrix<f32>,
     /// Diagnostic score (ELBO for SGVB, NaN for MCMC).
     pub avg_elbo: f32,
+    /// Per trait column, each single effect's weights over the block's
+    /// variants, `alpha[t][l][j]`; no effects for a model without single
+    /// effects (spike-and-slab) or a column not fitted.
+    pub alpha: Vec<Vec<Vec<f32>>>,
 }
 
 impl BlockFitResult {
@@ -46,9 +53,10 @@ impl BlockFitResult {
     pub fn zeros(p: usize, k: usize, avg_elbo: f32) -> Self {
         Self {
             pip: DMatrix::zeros(p, k),
-            effect_mean: DMatrix::zeros(p, k),
-            effect_std: DMatrix::zeros(p, k),
+            posterior_mean: DMatrix::zeros(p, k),
+            posterior_se: DMatrix::zeros(p, k),
             avg_elbo,
+            alpha: vec![Vec::new(); k],
         }
     }
 }
@@ -61,24 +69,59 @@ pub struct BlockTraitFit {
     pub fit: BlockFitResult,
     /// Marginal z-scores, shape (block variants, traits).
     pub z: DMatrix<f32>,
+    /// Per trait, the credible sets reported (variants within the block).
+    pub credible_sets: Vec<Vec<CredibleSet>>,
+    /// Method-specific columns, each of shape (block variants, traits).
+    pub extra: Vec<DMatrix<f32>>,
 }
 
+/// Coverage of a SuSiE credible set.
+pub const SUSIE_COVERAGE: f32 = 0.95;
+/// A SuSiE credible set whose members' smallest absolute correlation is
+/// below this is not reported (susieR's `min_abs_corr`).
+pub const SUSIE_MIN_PURITY: f32 = 0.5;
+
 impl BlockTraitFit {
+    /// A fit without credible sets or extra columns yet.
+    pub fn new(traits: Vec<usize>, fit: BlockFitResult, z: DMatrix<f32>) -> Self {
+        let k = traits.len();
+        Self {
+            traits,
+            fit,
+            z,
+            credible_sets: vec![Vec::new(); k],
+            extra: Vec::new(),
+        }
+    }
+
+    /// SuSiE credible sets of each trait from its single effects: at
+    /// [`SUSIE_COVERAGE`], pure to [`SUSIE_MIN_PURITY`] in `x_block` (the
+    /// block's standardized genotypes, or the LD reference's).
+    pub fn set_susie_credible_sets(&mut self, x_block: &DMatrix<f32>) {
+        self.credible_sets = self
+            .fit
+            .alpha
+            .iter()
+            .map(|a| credible_sets(a, SUSIE_COVERAGE, Some((x_block, SUSIE_MIN_PURITY))))
+            .collect();
+    }
+
     /// The traits with a z-score in `block` out of a result over every trait.
     pub fn observed(result: &BlockFitResult, block: &LdBlock, zscores: &DMatrix<f32>) -> Self {
         let z_block = zscores.rows(block.snp_start, block.num_snps());
         let traits = observed_traits(&z_block);
         let pick = |m: &DMatrix<f32>| m.select_columns(&traits);
-        Self {
-            fit: BlockFitResult {
+        Self::new(
+            traits.clone(),
+            BlockFitResult {
                 pip: pick(&result.pip),
-                effect_mean: pick(&result.effect_mean),
-                effect_std: pick(&result.effect_std),
+                posterior_mean: pick(&result.posterior_mean),
+                posterior_se: pick(&result.posterior_se),
                 avg_elbo: result.avg_elbo,
+                alpha: traits.iter().map(|&t| result.alpha[t].clone()).collect(),
             },
-            z: z_block.select_columns(&traits),
-            traits,
-        }
+            z_block.select_columns(&traits),
+        )
     }
 }
 
@@ -573,11 +616,12 @@ pub fn write_sumstat_output(
 ) -> Result<()> {
     let t = input.zscores.ncols();
 
-    let variant_rows = variant_rows(
-        &observed_results(block_results, &input.blocks, &input.zscores),
-        &input.blocks,
-        &input.trait_names,
-    );
+    let mut results = observed_results(block_results, &input.blocks, &input.zscores);
+    for (b, res) in &mut results {
+        if res.fit.alpha.iter().any(|a| !a.is_empty()) {
+            res.set_susie_credible_sets(&block_genotypes(&input.geno, &input.blocks[*b]));
+        }
+    }
 
     let num_threads = rayon::current_num_threads().max(1) as u32;
     let tpool = ThreadPool::new(num_threads)?;
@@ -585,7 +629,15 @@ pub fn write_sumstat_output(
     write_variant_results(
         &format!("{}.results.bed.gz", output),
         &["trait"],
-        &variant_rows,
+        &[],
+        &variant_rows(&results, &input.blocks, &input.trait_names),
+        &input.geno,
+        &tpool,
+    )?;
+    write_credible_sets(
+        &format!("{}.credible_sets.tsv.gz", output),
+        &["trait"],
+        &credible_set_rows(&results, &input.blocks, &input.trait_names),
         &input.geno,
         &tpool,
     )?;
@@ -647,7 +699,7 @@ pub fn report_top_hits(
                 trait_names[res.traits[c]],
                 pip,
                 res.z[(j, c)],
-                res.fit.effect_mean[(j, c)],
+                res.fit.posterior_mean[(j, c)],
             );
         }
         if hits.len() > 5 {
@@ -714,15 +766,63 @@ pub fn variant_rows(
     let mut rows = Vec::new();
     for (block_idx, res) in results {
         let block = &blocks[*block_idx];
+        // per trait, each variant's set: the one where its alpha is largest
+        let cs: Vec<Vec<Option<(usize, f32)>>> = res
+            .credible_sets
+            .iter()
+            .map(|sets| {
+                let mut best: Vec<Option<(usize, f32)>> = vec![None; block.num_snps()];
+                for set in sets {
+                    for &(j, a) in &set.members {
+                        if best[j].is_none_or(|(_, b)| a > b) {
+                            best[j] = Some((set.effect, a));
+                        }
+                    }
+                }
+                best
+            })
+            .collect();
         for j in 0..block.num_snps() {
             rows.extend(res.traits.iter().enumerate().map(|(c, &t)| VariantRow {
                 snp_idx: block.snp_start + j,
                 labels: vec![trait_names[t].clone()],
                 pip: res.fit.pip[(j, c)],
-                effect_mean: res.fit.effect_mean[(j, c)],
-                effect_std: res.fit.effect_std[(j, c)],
+                cs: cs[c][j].map(|(l, _)| l),
+                posterior_mean: res.fit.posterior_mean[(j, c)],
+                posterior_se: res.fit.posterior_se[(j, c)],
                 z_marginal: res.z[(j, c)],
+                extra: res.extra.iter().map(|m| m[(j, c)]).collect(),
             }));
+        }
+    }
+    rows
+}
+
+/// Credible-set rows: per block, trait and set, its members by decreasing
+/// alpha.
+pub fn credible_set_rows(
+    results: &[(usize, BlockTraitFit)],
+    blocks: &[LdBlock],
+    trait_names: &[Box<str>],
+) -> Vec<CredibleSetRow> {
+    let mut rows = Vec::new();
+    for (block_idx, res) in results {
+        let block = &blocks[*block_idx];
+        for (&t, sets) in res.traits.iter().zip(&res.credible_sets) {
+            for set in sets {
+                let mut cum = 0.0f32;
+                rows.extend(set.members.iter().map(|&(j, alpha)| {
+                    cum += alpha;
+                    CredibleSetRow {
+                        labels: vec![trait_names[t].clone()],
+                        block: *block_idx,
+                        effect: set.effect,
+                        snp_idx: block.snp_start + j,
+                        alpha,
+                        cum_alpha: cum,
+                    }
+                }));
+            }
         }
     }
     rows

@@ -335,8 +335,9 @@ pub fn refine_high_pip_variants(
             if let Some(&j_new) = sel_lookup.get(&global_snp) {
                 for trait_k in 0..t {
                     result.pip[(snp_j, trait_k)] = refined.pip[(j_new, trait_k)];
-                    result.effect_mean[(snp_j, trait_k)] = refined.effect_mean[(j_new, trait_k)];
-                    result.effect_std[(snp_j, trait_k)] = refined.effect_std[(j_new, trait_k)];
+                    result.posterior_mean[(snp_j, trait_k)] =
+                        refined.posterior_mean[(j_new, trait_k)];
+                    result.posterior_se[(snp_j, trait_k)] = refined.posterior_se[(j_new, trait_k)];
                 }
             }
         }

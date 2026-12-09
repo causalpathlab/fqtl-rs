@@ -50,6 +50,7 @@ pub fn fit_block_cavi(
     let mut pip_mat = DMatrix::<f32>::zeros(p, t);
     let mut eff_mean_mat = DMatrix::<f32>::zeros(p, t);
     let mut eff_std_mat = DMatrix::<f32>::zeros(p, t);
+    let mut alpha = vec![Vec::new(); t];
     let mut total_elbo = 0.0f32;
     let mut num_fitted = 0;
 
@@ -76,6 +77,11 @@ pub fn fit_block_cavi(
             var_j -= (beta[j]).powi(2);
             eff_std_mat[(j, tt)] = var_j.max(0.0).sqrt() as f32;
         }
+        alpha[tt] = result
+            .alpha
+            .iter()
+            .map(|a| a.iter().map(|&v| v as f32).collect())
+            .collect();
         if let Some(&last_elbo) = result.elbo_trace.last() {
             total_elbo += last_elbo as f32;
             num_fitted += 1;
@@ -84,8 +90,9 @@ pub fn fit_block_cavi(
 
     Ok(BlockFitResult {
         pip: pip_mat,
-        effect_mean: eff_mean_mat,
-        effect_std: eff_std_mat,
+        posterior_mean: eff_mean_mat,
+        posterior_se: eff_std_mat,
         avg_elbo: total_elbo / num_fitted.max(1) as f32,
+        alpha,
     })
 }

@@ -298,6 +298,20 @@ impl ObservedGroup {
         Ok((x, z))
     }
 
+    /// Each effect's weights over the observed variants (`sub[l]`) placed on
+    /// the block's `p` variants (0 at the unobserved ones).
+    pub fn scatter_effects(&self, sub: &[Vec<f32>], p: usize) -> Vec<Vec<f32>> {
+        sub.iter()
+            .map(|a| {
+                let mut full = vec![0.0; p];
+                for (&j, &v) in self.rows.iter().zip(a) {
+                    full[j] = v;
+                }
+                full
+            })
+            .collect()
+    }
+
     /// Write `sub` (observed variants × group traits) into `full` (variants ×
     /// traits).
     pub fn scatter(&self, sub: &DMatrix<f32>, full: &mut DMatrix<f32>) {

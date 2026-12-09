@@ -150,7 +150,10 @@ pub struct FitSusieRssArgs {
     #[arg(
         long,
         help_heading = "SGVB",
-        help = "Jointly refit high-PIP variants across blocks (sgvb without --prs)"
+        help = "Jointly refit high-PIP variants across blocks (sgvb without --prs)",
+        long_help = "Jointly refit high-PIP variants across blocks (sgvb without --prs).\n\
+                     The refit updates those variants' PIPs and effects; credible sets stay\n\
+                     those of the per-block fits, since a joint effect can span blocks."
     )]
     pub refine: bool,
 
@@ -579,8 +582,10 @@ fn fit_prs(
         let mut full = BlockFitResult::zeros(block.num_snps(), t, fit.avg_elbo);
         for (c, &k) in traits.iter().enumerate() {
             full.pip.set_column(k, &fit.pip.column(c));
-            full.effect_mean.set_column(k, &fit.effect_mean.column(c));
-            full.effect_std.set_column(k, &fit.effect_std.column(c));
+            full.posterior_mean
+                .set_column(k, &fit.posterior_mean.column(c));
+            full.posterior_se.set_column(k, &fit.posterior_se.column(c));
+            full.alpha[k] = fit.alpha[c].clone();
         }
         Ok(full)
     })?;

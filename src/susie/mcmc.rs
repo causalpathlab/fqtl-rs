@@ -3,6 +3,7 @@
 use crate::engine::mcmc::sampler::McmcParams;
 use crate::engine::mcmc::sparse_regression::{
     fit_sparse_regression_mcmc, BernoulliNormalPrior, SoftmaxNormalPrior, SparseRegressionParams,
+    SparseSample,
 };
 use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
 use crate::summary_stats::rss::{fittable_groups, RssSvd};
@@ -40,6 +41,23 @@ impl McmcSampler {
     }
 }
 
+/// Each component's inclusion probabilities averaged over the draws.
+fn mean_alphas(samples: &[SparseSample]) -> Vec<Vec<f32>> {
+    let Some(first) = samples.first() else {
+        return Vec::new();
+    };
+    let w = 1.0 / samples.len() as f32;
+    let mut mean: Vec<Vec<f32>> = first.alphas.iter().map(|a| vec![0.0; a.len()]).collect();
+    for s in samples {
+        for (m, a) in mean.iter_mut().zip(&s.alphas) {
+            for (m, &v) in m.iter_mut().zip(a) {
+                *m += w * v;
+            }
+        }
+    }
+    mean
+}
+
 impl RssBlockFitter for McmcSampler {
     fn fit_block(
         &self,
@@ -59,6 +77,7 @@ impl RssBlockFitter for McmcSampler {
         let mut pip_mat = DMatrix::<f32>::zeros(p, t);
         let mut eff_mean_mat = DMatrix::<f32>::zeros(p, t);
         let mut eff_std_mat = DMatrix::<f32>::zeros(p, t);
+        let mut alpha = vec![Vec::new(); t];
 
         // Traits observing the same variants share one SVD; a trait's missing
         // variants are left out of its fit and get zero results.
@@ -121,6 +140,9 @@ impl RssBlockFitter for McmcSampler {
                     .column_mut(c)
                     .copy_from_slice(&result.posterior_mean_beta);
                 eff_std.column_mut(c).copy_from_slice(&std_beta);
+                if matches!(cfg.prior_type, McmcPriorType::Susie) {
+                    alpha[tt] = group.scatter_effects(&mean_alphas(&result.samples), p);
+                }
             }
             group.scatter(&pip, &mut pip_mat);
             group.scatter(&eff_mean, &mut eff_mean_mat);
@@ -129,9 +151,10 @@ impl RssBlockFitter for McmcSampler {
 
         Ok(BlockFitResult {
             pip: pip_mat,
-            effect_mean: eff_mean_mat,
-            effect_std: eff_std_mat,
+            posterior_mean: eff_mean_mat,
+            posterior_se: eff_std_mat,
             avg_elbo: f32::NAN,
+            alpha,
         })
     }
 
@@ -190,7 +213,7 @@ mod tests {
         let alone = sampler.fit_block(&x_obs, &z_obs, &rss, seed + 1).unwrap();
         for (r, &j) in obs.iter().enumerate() {
             assert_eq!(both.pip[(j, 1)], alone.pip[(r, 0)]);
-            assert_eq!(both.effect_mean[(j, 1)], alone.effect_mean[(r, 0)]);
+            assert_eq!(both.posterior_mean[(j, 1)], alone.posterior_mean[(r, 0)]);
         }
         for &j in &missing {
             assert_eq!(both.pip[(j, 1)], 0.0);
