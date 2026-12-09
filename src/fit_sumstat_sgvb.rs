@@ -1,21 +1,20 @@
 use anyhow::Result;
 use clap::Args;
-use fqtl_rs::matrix_util::common_io::mkdir_parent;
-use fqtl_rs::matrix_util::traits::MatOps;
+use fqtl_rs::io::text::mkdir_parent;
+use fqtl_rs::linalg::traits::MatOps;
 use log::info;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 
-use fqtl_rs::sgvb::refinement::{refine_high_pip_variants, RefinementInput, RefinementParams};
-use fqtl_rs::sgvb::{
-    fit_block_rss, BlockFitResult, BlockFitResultDetailed, ComputeDevice, FitConfig, ModelType,
-    PriorType, RssParams,
-};
-use fqtl_rs::summary_stats::common::{
-    estimate_adaptive_prior_vars, parse_prior_vars, prepare_sumstat_input, write_sumstat_output,
+use fqtl_rs::summary_stats::pipeline::{
+    estimate_adaptive_prior_vars, parse_prior_vars, read_sumstat_input, write_sumstat_output,
     CommonSumstatArgs,
 };
 use fqtl_rs::summary_stats::LdBlock;
+use fqtl_rs::susie::{
+    fit_block_rss, refine_high_pip_variants, BlockFitResult, BlockFitResultDetailed, ComputeDevice,
+    ModelType, PriorType, RefinementInput, RefinementParams, RssParams, SgvbFitParams,
+};
 
 #[derive(Args, Debug, Clone)]
 pub struct FitSumstatSgvbArgs {
@@ -147,7 +146,7 @@ pub fn fit_sumstat_sgvb(args: &FitSumstatSgvbArgs) -> Result<()> {
     info!("Compute device: {:?}, jobs: {}", args.device, num_jobs);
 
     // ── Step 1-3: Shared pipeline ────────────────────────────────────────
-    let input = prepare_sumstat_input(&args.common)?;
+    let input = read_sumstat_input(&args.common)?;
     let t = input.zscores.ncols();
 
     // ── Step 4: Build SGVB fit config ────────────────────────────────────
@@ -160,16 +159,16 @@ pub fn fit_sumstat_sgvb(args: &FitSumstatSgvbArgs) -> Result<()> {
             estimate_adaptive_prior_vars(&input, args.common.num_components, args.common.lambda);
     }
 
-    let fit_config = FitConfig {
+    let fit_config = SgvbFitParams {
         model_type,
         prior_type,
         num_components: args.common.num_components,
         num_sgvb_samples: args.num_sgvb_samples,
         learning_rate: args.learning_rate,
         num_iterations: args.num_iterations,
-        batch_size: args.batch_size.unwrap_or_else(|| {
-            fqtl_rs::matrix_util::utils::default_block_size(input.zscores.nrows())
-        }),
+        batch_size: args
+            .batch_size
+            .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(input.zscores.nrows())),
         prior_vars,
         elbo_window: args.elbo_window,
         seed: args.common.seed,
@@ -292,7 +291,7 @@ pub fn fit_sumstat_sgvb(args: &FitSumstatSgvbArgs) -> Result<()> {
             .collect()
     };
 
-    fqtl_rs::summary_stats::common::report_top_hits(
+    fqtl_rs::summary_stats::pipeline::report_top_hits(
         &globally_averaged,
         &input.blocks,
         &input.zscores,

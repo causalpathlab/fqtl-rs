@@ -7,21 +7,25 @@ use rand::SeedableRng;
 use rayon::prelude::*;
 use rust_htslib::tpool::ThreadPool;
 
-use fqtl_rs::genotype::{BedReader, GenomicRegion, GenotypeReader};
-use fqtl_rs::io::gene_annotations::{load_bed_annotations, load_gtf};
-use fqtl_rs::matrix_util::common_io::mkdir_parent;
-use fqtl_rs::matrix_util::dmatrix_util::subset_columns;
+use fqtl_rs::io::plink::BedReader;
+
+use fqtl_rs::genomics::annotations::{read_bed_annotations, read_gtf};
+use fqtl_rs::io::genotype::{GenomicRegion, GenotypeReader};
+use fqtl_rs::io::text::mkdir_parent;
+use fqtl_rs::linalg::dmatrix::subset_columns;
 use fqtl_rs::simulation::{
     generate_confounder_matrix, generate_gene_expressions, generate_mediated_phenotype,
     sample_confounder_mixing_y, sample_mediation_effects, simulate_gene_annotations,
     split_discovery_replication, subset_dvector, subset_rows, ConfounderParams, ExpressionParams,
     MediationEffectParams, PhenotypeParams,
 };
+use fqtl_rs::simulation::{
+    write_confounders, write_gene_table, write_mediation_ground_truth, GeneTableInput,
+};
 use fqtl_rs::summary_stats::{
-    compute_block_ld_scores, compute_block_sumstats, compute_yty_diagonal, create_uniform_blocks,
-    estimate_ld_blocks, load_ld_blocks_from_file, write_confounders, write_gene_table,
-    write_ld_blocks, write_mediation_ground_truth, EqtlSumstatWriter, GeneTableInput, LdBlock,
-    LdBlockParams, LdScoreWriter, SnpWriterParams, SumstatRecord, SumstatWriter,
+    compute_block_ld_scores, compute_block_sumstats, compute_uniform_ld_blocks,
+    compute_yty_diagonal, estimate_ld_blocks, read_ld_blocks, write_ld_blocks, EqtlSumstatWriter,
+    LdBlock, LdBlockParams, LdScoreWriter, SnpWriterParams, SumstatRecord, SumstatWriter,
 };
 
 #[derive(Args, Debug, Clone)]
@@ -287,7 +291,7 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<()> {
     // ── Step 2: Determine LD blocks ──────────────────────────────────────
     let blocks: Vec<LdBlock> = if let Some(ref block_file) = args.ld_block_file {
         info!("Loading LD blocks from {}", block_file);
-        load_ld_blocks_from_file(block_file, &geno.positions, &geno.chromosomes)?
+        read_ld_blocks(block_file, &geno.positions, &geno.chromosomes)?
     } else if m > args.min_block_snps * 2 {
         info!("Estimating LD blocks via Nystrom + rSVD");
         estimate_ld_blocks(
@@ -304,7 +308,7 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<()> {
         )?
     } else {
         info!("Too few SNPs for block estimation, using single block");
-        create_uniform_blocks(m, m, &geno.positions, &geno.chromosomes)
+        compute_uniform_ld_blocks(m, m, &geno.positions, &geno.chromosomes)
     };
 
     let num_blocks = blocks.len();
@@ -317,9 +321,9 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<()> {
     let genes = if let Some(ref gff_file) = args.gff_file {
         info!("Reading gene annotations from {}", gff_file);
         if gff_file.ends_with(".bed") || gff_file.ends_with(".bed.gz") {
-            load_bed_annotations(gff_file, Some(&args.chromosome), args.cis_window)?
+            read_bed_annotations(gff_file, Some(&args.chromosome), args.cis_window)?
         } else {
-            load_gtf(
+            read_gtf(
                 gff_file,
                 Some(&args.chromosome),
                 args.left_bound,

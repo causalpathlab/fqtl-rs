@@ -1,9 +1,9 @@
 use anyhow::Result;
 use clap::Args;
-use fqtl_rs::matrix_util::common_io::mkdir_parent;
+use fqtl_rs::io::text::mkdir_parent;
 use log::info;
 
-use fqtl_rs::genotype::bed_writer::write_plink;
+use fqtl_rs::io::plink::write_plink;
 use fqtl_rs::simulation::genotype_sim::{simulate_wright_fisher, WrightFisherParams};
 
 #[derive(Args, Debug, Clone)]

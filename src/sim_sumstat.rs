@@ -1,22 +1,25 @@
 use anyhow::Result;
 use clap::Args;
-use fqtl_rs::matrix_util::common_io::mkdir_parent;
+use fqtl_rs::io::text::mkdir_parent;
 use log::info;
 use nalgebra::DMatrix;
 use rand::SeedableRng;
 use rayon::prelude::*;
 use rust_htslib::tpool::ThreadPool;
 
-use fqtl_rs::genotype::{BedReader, GenomicRegion, GenotypeReader};
+use fqtl_rs::io::plink::BedReader;
+
+use fqtl_rs::io::genotype::{GenomicRegion, GenotypeReader};
 use fqtl_rs::simulation::{
     compose_phenotype, compose_phenotype_with_polygenic, compute_genetic_values,
     generate_confounder_matrix, genetic_covariance, sample_cell_type_genetic_effects,
     sample_factor_genetic_effects, CellTypeGeneticEffects, ConfounderParams, TraitFactorLoadings,
 };
+use fqtl_rs::simulation::{write_confounders, write_ground_truth};
 use fqtl_rs::summary_stats::{
-    compute_block_ld_scores, compute_block_sumstats, compute_yty_diagonal, create_uniform_blocks,
-    estimate_ld_blocks, load_ld_blocks_from_file, write_confounders, write_ground_truth,
-    write_ld_blocks, LdBlock, LdBlockParams, LdScoreWriter, SnpWriterParams, SumstatWriter,
+    compute_block_ld_scores, compute_block_sumstats, compute_uniform_ld_blocks,
+    compute_yty_diagonal, estimate_ld_blocks, read_ld_blocks, write_ld_blocks, LdBlock,
+    LdBlockParams, LdScoreWriter, SnpWriterParams, SumstatWriter,
 };
 
 #[derive(Args, Debug, Clone)]
@@ -186,7 +189,7 @@ pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<()> {
     // ── Step 2: Determine LD blocks ──────────────────────────────────────
     let blocks: Vec<LdBlock> = if let Some(ref block_file) = args.ld_block_file {
         info!("Loading LD blocks from {}", block_file);
-        load_ld_blocks_from_file(block_file, &geno.positions, &geno.chromosomes)?
+        read_ld_blocks(block_file, &geno.positions, &geno.chromosomes)?
     } else if m > args.min_block_snps * 2 {
         info!("Estimating LD blocks via Nystrom + rSVD");
         estimate_ld_blocks(
@@ -203,7 +206,7 @@ pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<()> {
         )?
     } else {
         info!("Too few SNPs for block estimation, using single block");
-        create_uniform_blocks(m, m, &geno.positions, &geno.chromosomes)
+        compute_uniform_ld_blocks(m, m, &geno.positions, &geno.chromosomes)
     };
 
     let num_blocks = blocks.len();
@@ -508,7 +511,7 @@ pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<()> {
 
 /// Write a dense trait-by-trait matrix as a gzipped TSV with a header row.
 fn write_trait_matrix(path: &str, m: &DMatrix<f32>, what: &str) -> Result<()> {
-    use fqtl_rs::matrix_util::common_io::open_buf_writer;
+    use fqtl_rs::io::text::open_buf_writer;
     use std::io::Write;
 
     let t = m.nrows();

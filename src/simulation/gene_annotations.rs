@@ -1,11 +1,9 @@
-pub use crate::genomic_data::coordinates::{Gene, GeneAnnotations};
-
 use log::info;
 use rand::RngExt;
 use rand::SeedableRng;
 
-use crate::genomic_data::gff::GeneId;
-use crate::genomic_data::sam::Strand;
+use crate::genomics::annotations::GeneId;
+use crate::genomics::coordinates::{Gene, GeneAnnotations, Strand};
 
 /// Simulate gene annotations for testing (random positions in region)
 pub fn simulate_gene_annotations(

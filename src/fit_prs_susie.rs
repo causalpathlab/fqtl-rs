@@ -1,19 +1,21 @@
 use anyhow::Result;
 use clap::{Args, ValueEnum};
-use fqtl_rs::matrix_util::common_io::mkdir_parent;
-use fqtl_rs::matrix_util::traits::MatOps;
+use fqtl_rs::io::text::mkdir_parent;
+use fqtl_rs::linalg::traits::MatOps;
 use log::info;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 
-use fqtl_rs::sgvb::cavi_fit::fit_block_cavi;
-use fqtl_rs::sgvb::{fit_block, BlockFitResult, ComputeDevice, FitConfig, ModelType, PriorType};
-use fqtl_rs::summary_stats::common::{
-    estimate_adaptive_prior_vars, parse_prior_vars, prepare_sumstat_input, report_top_hits,
+use fqtl_rs::summary_stats::pipeline::{
+    estimate_adaptive_prior_vars, parse_prior_vars, read_sumstat_input, report_top_hits,
     write_sumstat_output, CommonSumstatArgs,
 };
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
 use fqtl_rs::summary_stats::LdBlock;
+use fqtl_rs::susie::{
+    fit_block_cavi, fit_block_sgvb, BlockFitResult, ComputeDevice, ModelType, PriorType,
+    SgvbFitParams,
+};
 
 /// SuSiE inference method for the fine-mapping step.
 #[derive(ValueEnum, Clone, Debug, PartialEq)]
@@ -102,7 +104,7 @@ pub fn fit_prs_susie(args: &FitPrsSusieArgs) -> Result<()> {
     info!("Starting fit-prs-susie");
 
     // ── Step 1: Load genotypes, z-scores, LD blocks ─────────────────────
-    let input = prepare_sumstat_input(&args.common)?;
+    let input = read_sumstat_input(&args.common)?;
     let t = input.zscores.ncols();
 
     // ── Step 2: Compute ridge PRS ─────────────────────────────────────────
@@ -186,7 +188,7 @@ pub fn fit_prs_susie(args: &FitPrsSusieArgs) -> Result<()> {
             ),
             SusieMethod::Sgvb => {
                 let config = build_sgvb_config(args, &prior_vars, seed, block_m);
-                fit_block(&x_block, &yhat, None, &config, &device)
+                fit_block_sgvb(&x_block, &yhat, None, &config, &device)
             }
         };
 
@@ -251,17 +253,17 @@ pub fn fit_prs_susie(args: &FitPrsSusieArgs) -> Result<()> {
     Ok(())
 }
 
-/// Build SGVB FitConfig from CLI args.
+/// Build `SgvbFitParams` from CLI args.
 fn build_sgvb_config(
     args: &FitPrsSusieArgs,
     prior_vars: &[f32],
     block_seed: u64,
     num_variants: usize,
-) -> FitConfig {
+) -> SgvbFitParams {
     let batch_size = args
         .batch_size
-        .unwrap_or_else(|| fqtl_rs::matrix_util::utils::default_block_size(num_variants));
-    FitConfig {
+        .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(num_variants));
+    SgvbFitParams {
         model_type: ModelType::Susie,
         prior_type: PriorType::Single,
         num_components: args.common.num_components,

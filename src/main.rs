@@ -87,9 +87,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let default_filter = if cli.verbose {
-        fqtl_rs::matrix_util::common_io::VERBOSE_LOG_FILTER
+        fqtl_rs::io::text::VERBOSE_LOG_FILTER
     } else {
-        fqtl_rs::matrix_util::common_io::QUIET_LOG_FILTER
+        fqtl_rs::io::text::QUIET_LOG_FILTER
     };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter))
         .init();

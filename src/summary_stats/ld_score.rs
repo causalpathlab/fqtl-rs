@@ -71,7 +71,7 @@ pub fn compute_block_ld_scores(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matrix_util::traits::SampleOps;
+    use crate::linalg::traits::SampleOps;
 
     #[test]
     fn test_ld_scores_identity() {

@@ -3,7 +3,7 @@ use nalgebra::DMatrix;
 use rand::{RngExt, SeedableRng};
 use rand_distr::{Distribution, Poisson, Uniform};
 
-use crate::genotype::GenotypeMatrix;
+use crate::io::genotype::GenotypeMatrix;
 
 /// Parameters for Wright-Fisher forward simulation.
 pub struct WrightFisherParams {

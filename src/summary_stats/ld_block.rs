@@ -1,11 +1,11 @@
-use crate::matrix_util::traits::{MatOps, RandomizedAlgs};
+use crate::linalg::traits::{MatOps, RandomizedAlgs};
 use anyhow::Result;
 use log::info;
 use nalgebra::DMatrix;
 use rand::seq::index::sample;
 use rand::SeedableRng;
 
-use crate::genomic_data::coordinates::chr_eq;
+use crate::genomics::coordinates::chr_eq;
 
 /// An LD block: contiguous range of SNPs
 #[derive(Debug, Clone)]
@@ -163,12 +163,12 @@ pub fn estimate_ld_blocks(
 }
 
 /// Load LD blocks from a BED-like file (chr, start, end).
-pub fn load_ld_blocks_from_file(
+pub fn read_ld_blocks(
     path: &str,
     snp_positions: &[u64],
     snp_chromosomes: &[Box<str>],
 ) -> Result<Vec<LdBlock>> {
-    use crate::matrix_util::common_io::open_buf_reader;
+    use crate::io::text::open_buf_reader;
     use std::io::BufRead;
 
     let reader = open_buf_reader(path)?;
@@ -234,7 +234,7 @@ pub fn load_ld_blocks_from_file(
 }
 
 /// Create uniform-size blocks (fallback when no estimation needed).
-pub fn create_uniform_blocks(
+pub fn compute_uniform_ld_blocks(
     num_snps: usize,
     block_size: usize,
     positions: &[u64],
@@ -378,13 +378,13 @@ fn build_blocks_from_cuts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matrix_util::traits::SampleOps;
+    use crate::linalg::traits::SampleOps;
 
     #[test]
-    fn test_create_uniform_blocks() {
+    fn test_compute_uniform_ld_blocks() {
         let positions: Vec<u64> = (0..100).map(|i| i * 1000).collect();
         let chromosomes: Vec<Box<str>> = vec![Box::from("chr1"); 100];
-        let blocks = create_uniform_blocks(100, 25, &positions, &chromosomes);
+        let blocks = compute_uniform_ld_blocks(100, 25, &positions, &chromosomes);
 
         assert_eq!(blocks.len(), 4);
         assert_eq!(blocks[0].snp_start, 0);
@@ -399,7 +399,7 @@ mod tests {
         let mut chromosomes: Vec<Box<str>> = vec![Box::from("chr1"); 60];
         chromosomes.extend(vec![Box::from("chr2"); 40]);
 
-        let blocks = create_uniform_blocks(100, 50, &positions, &chromosomes);
+        let blocks = compute_uniform_ld_blocks(100, 50, &positions, &chromosomes);
 
         // Should not span chromosomes
         for block in &blocks {

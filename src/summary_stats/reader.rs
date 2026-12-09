@@ -5,8 +5,8 @@ use rust_htslib::bgzf;
 use rustc_hash::FxHashMap as HashMap;
 use std::io::{BufRead, BufReader};
 
-use crate::genomic_data::coordinates::chr_stripped;
-use crate::util::{alleles_match, AlleleMatch};
+use crate::genomics::alleles::{alleles_match, AlleleMatch};
+use crate::genomics::coordinates::chr_stripped;
 
 /// Column indices parsed from a sumstat header.
 struct SumstatColumns {

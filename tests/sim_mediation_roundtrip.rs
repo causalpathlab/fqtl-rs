@@ -8,8 +8,8 @@
 //! Run: cargo test -p fqtl-rs --test sim_mediation_roundtrip -- --nocapture
 
 use anyhow::Result;
-use fqtl_rs::genotype::bed_writer::write_plink;
-use fqtl_rs::genotype::GenotypeMatrix;
+use fqtl_rs::io::genotype::GenotypeMatrix;
+use fqtl_rs::io::plink::write_plink;
 use fqtl_rs::simulation::{
     generate_confounder_matrix, generate_gene_expressions, generate_mediated_phenotype,
     sample_confounder_mixing_y, sample_mediation_effects, simulate_gene_annotations,
@@ -74,7 +74,8 @@ fn test_sim_mediation_roundtrip() -> Result<()> {
     write_plink(bed_prefix.to_str().unwrap(), &geno)?;
 
     // Step 2: Run mediation simulation directly (not via CLI)
-    use fqtl_rs::genotype::{BedReader, GenomicRegion, GenotypeReader};
+    use fqtl_rs::io::genotype::{GenomicRegion, GenotypeReader};
+    use fqtl_rs::io::plink::BedReader;
 
     let mut reader = BedReader::new(bed_prefix.to_str().unwrap())?;
     let region = GenomicRegion::new(Some(Box::from("22")), None, None);

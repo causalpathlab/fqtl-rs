@@ -6,7 +6,7 @@
 //!
 //! Run: cargo test --release --test natto_recovery -- --nocapture
 
-use fqtl_rs::causal::{natto, NattoParams};
+use fqtl_rs::natto::{fit_natto, NattoParams};
 use fqtl_rs::simulation::dosage_confounded::{simulate_dosage_confounded, DosageSimParams};
 
 #[test]
@@ -24,7 +24,7 @@ fn natto_recovers_causal_dosage_variants() {
     })
     .unwrap();
     let g = sim.geno.genotypes.map(|x| x as f64);
-    let res = natto(&sim.y, &g, &sim.covar, &NattoParams::default()).unwrap();
+    let res = fit_natto(&sim.y, &g, &sim.covar, &NattoParams::default()).unwrap();
 
     let first = res.first();
     let last = res.last();
@@ -96,7 +96,7 @@ fn natto_backfit_recovers_under_strong_ld() {
         backfit_sweeps: 5,
         ..Default::default()
     };
-    let res = natto(&sim.y, &g, &sim.covar, &params).unwrap();
+    let res = fit_natto(&sim.y, &g, &sim.covar, &params).unwrap();
     eprintln!(
         "sweeps run {}, credible sets {:?}",
         res.backfit_sweeps_run, res.credible_sets

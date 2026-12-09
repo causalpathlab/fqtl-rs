@@ -1,11 +1,12 @@
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use fqtl_rs::causal::rounds::NUM_CUTS;
-use fqtl_rs::causal::{genotype_pcs, natto, NattoParams, NattoResult};
-use fqtl_rs::genotype::{BedReader, GenomicRegion, GenotypeMatrix, GenotypeReader};
+use fqtl_rs::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
+use fqtl_rs::io::parquet::{write_table, Column};
+use fqtl_rs::io::plink::BedReader;
 use fqtl_rs::io::results::{write_parameters, write_variant_results, VariantRow};
-use fqtl_rs::matrix_util::common_io::{mkdir_parent, read_lines_of_words};
-use fqtl_rs::matrix_util::parquet::{write_table, Column};
+use fqtl_rs::io::text::{mkdir_parent, read_lines_of_words};
+use fqtl_rs::natto::rounds::NUM_CUTS;
+use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
 use log::{info, warn};
 use nalgebra::DMatrix;
 use rust_htslib::tpool::ThreadPool;
@@ -223,7 +224,7 @@ pub fn fit_natto(args: &NattoArgs) -> Result<()> {
         backfit_sweeps: args.backfit_sweeps,
         ..NattoParams::default()
     };
-    let res = natto(&y, &g, &w, &params)?;
+    let res = natto::fit_natto(&y, &g, &w, &params)?;
 
     // ── output ──────────────────────────────────────────────────────────
     let out = &args.output;
@@ -307,7 +308,7 @@ fn ancestry_pcs(
     let g = DMatrix::from_fn(rows.len(), cols.len(), |r, c| {
         gw.genotypes[(rows[r], cols[c])] as f64
     });
-    let pcs = genotype_pcs(&g, k)?;
+    let pcs = compute_genotype_pcs(&g, k)?;
     info!("--pc-bed: {k} PCs from {} variants", cols.len());
     Ok(pcs)
 }

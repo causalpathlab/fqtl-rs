@@ -6,7 +6,7 @@ use rand::SeedableRng;
 use rand_distr::{Distribution, Normal};
 use rayon::prelude::*;
 
-use super::gene_annotations::GeneAnnotations;
+use crate::genomics::coordinates::GeneAnnotations;
 
 // ── Gene role classification ────────────────────────────────────────────────
 
@@ -458,7 +458,7 @@ pub fn split_discovery_replication(
 
 /// Extract rows from a matrix for a subset of individuals.
 pub fn subset_rows(mat: &DMatrix<f32>, indices: &[usize]) -> DMatrix<f32> {
-    crate::matrix_util::dmatrix_util::subset_rows(mat, indices.iter().copied())
+    crate::linalg::dmatrix::subset_rows(mat, indices.iter().copied())
         .expect("subset_rows: index out of bounds")
 }
 
@@ -482,7 +482,7 @@ pub fn standardize_dvector(v: &DVector<f32>) -> DVector<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matrix_util::traits::SampleOps;
+    use crate::linalg::traits::SampleOps;
     use crate::simulation::{
         generate_confounder_matrix, simulate_gene_annotations, ConfounderParams,
     };

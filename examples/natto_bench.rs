@@ -1,13 +1,13 @@
 //! Benchmark: NATTO vs CAVI SuSiE under confounding. Writes a long TSV of
 //! per-variant PIPs. Usage: cargo run --release --example natto_bench -- OUT.tsv [REPS]
 
-use fqtl_rs::candle_util::candle_core::{Device, Tensor};
-use fqtl_rs::candle_util::sgvb::cavi_susie::{cavi_susie, CaviSusieParams};
-use fqtl_rs::causal::{genotype_pcs, natto, NattoParams};
-use fqtl_rs::matrix_util::traits::MatOps;
+use fqtl_rs::engine::candle_core::{Device, Tensor};
+use fqtl_rs::linalg::traits::MatOps;
+use fqtl_rs::natto::{compute_genotype_pcs, fit_natto, NattoParams};
 use fqtl_rs::simulation::dosage_confounded::{
     simulate_dosage_confounded, DosageSimParams, NoiseModel,
 };
+use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviSusieParams};
 use nalgebra::{DMatrix, DVector};
 use std::io::Write;
 
@@ -35,7 +35,7 @@ fn susie_pip(g: &DMatrix<f64>, y: &[f64]) -> Vec<f64> {
     let dev = Device::Cpu;
     let xt = Tensor::from_vec(xv, (n, p), &dev).unwrap();
     let yt = Tensor::from_vec(yv, (n,), &dev).unwrap();
-    cavi_susie(&xt, &yt, &CaviSusieParams::default())
+    fit_susie_cavi(&xt, &yt, &CaviSusieParams::default())
         .unwrap()
         .pip
 }
@@ -111,12 +111,13 @@ fn main() {
             let p = g.ncols();
             let empty = DMatrix::zeros(g.nrows(), 0);
             let np = NattoParams::default();
-            let pcs = genotype_pcs(&sim.background, 5).unwrap();
+            let pcs = compute_genotype_pcs(&sim.background, 5).unwrap();
             let bf = NattoParams {
                 backfit_sweeps: 5,
                 ..np.clone()
             };
-            let run = |w: &DMatrix<f64>, prm: &NattoParams| natto(&sim.y, &g, w, prm).unwrap().pip;
+            let run =
+                |w: &DMatrix<f64>, prm: &NattoParams| fit_natto(&sim.y, &g, w, prm).unwrap().pip;
             let methods: Vec<(&str, Vec<f64>)> = vec![
                 ("NATTO | true W", run(&sim.covar, &np)),
                 ("NATTO | true W | backfit", run(&sim.covar, &bf)),
