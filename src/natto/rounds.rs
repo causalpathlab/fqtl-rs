@@ -4,14 +4,13 @@
 //! binary exposures (cuts `G >= 1` and `G >= 2`); each cut's effect is a Hájek
 //! contrast (AIPW with constant arm regressions) of potential-outcome means with
 //! its own cross-fitted logistic propensity; the two cuts are merged by ABF
-//! weights into one z; a
-//! single-effect softmax selects one variant per round; and the selection
-//! re-enters only the *propensity* models of the other variants, as the
-//! confounder `eta_j = sum_{k != j} alpha_k theta_k G_k`. The outcome is never
-//! residualized.
+//! weights into one z; a single-effect softmax selects one variant per round;
+//! and the selection re-enters only the *propensity* models of the other
+//! variants, as the confounder `eta_j = sum_{k != j} alpha_k theta_k G_k`. The
+//! outcome is never residualized.
 
 use super::abf::{aggregate, Aggregate};
-use super::ipw::{aipw, z_score, Contrast};
+use super::ipw::{estimate_aipw, z_score, Contrast};
 use super::logistic::{crossfit_propensities, Folds};
 use crate::stats::{credible_set, mean_sd, normalize_log_weights, pip};
 use anyhow::{ensure, Result};
@@ -210,7 +209,7 @@ impl Ctx<'_> {
         let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
             let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
             let e: Vec<f64> = e.iter().map(|v| v.clamp(clip, 1.0 - clip)).collect();
-            Some(aipw(self.y, a, &e, None))
+            Some(estimate_aipw(self.y, a, &e, None))
         });
         let agg = aggregate(&cuts.each_ref().map(Option::as_ref), self.w0);
         VariantFit { agg, cuts }
