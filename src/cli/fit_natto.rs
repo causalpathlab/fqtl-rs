@@ -4,6 +4,7 @@ use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::parquet::{write_table, Column};
 use fqtl_rs::io::plink::BedReader;
 use fqtl_rs::io::results::{write_parameters, write_variant_results, VariantRow};
+use fqtl_rs::natto::ipw::z_score;
 use fqtl_rs::natto::rounds::NUM_CUTS;
 use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
 use fqtl_rs::summary_stats::pipeline::{read_genotypes, GenotypeInputParams};
@@ -173,7 +174,7 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
             pip: res.pip[j] as f32,
             effect_mean: last.theta[j] as f32,
             effect_std: last.se[j] as f32,
-            z_marginal: res.first().z[j] as f32,
+            z_marginal: res.first().z_wald[j] as f32,
         })
         .collect();
     write_variant_results(&format!("{out}.variants.bed.gz"), &[], &rows, &geno, &tpool)?;
@@ -272,10 +273,10 @@ fn dosage_matrix(geno: &GenotypeMatrix, keep: &[usize]) -> DMatrix<f64> {
     g
 }
 
-/// Long table: one row per round × variant × {aggregate, cut 1, cut 2}. A cut
-/// row's z is its theta / se; the aggregate row's theta and se are the
-/// ABF-weighted effect and its IJ se, and its z is the joint Wald z of the cuts
-/// (the one used for selection), so it is not theta / se.
+/// Long table: one row per round × variant × {aggregate, cut 1, cut 2}. `z` is
+/// theta / se on every row (on aggregate rows, of the ABF-weighted effect);
+/// `z_wald` is the joint Wald z of the cuts used for selection, on aggregate
+/// rows only (NaN on cut rows).
 fn write_history(path: &str, res: &NattoResult, geno: &GenotypeMatrix) -> Result<()> {
     let mut round = Vec::new();
     let mut variant: Vec<Box<str>> = Vec::new();
@@ -283,29 +284,33 @@ fn write_history(path: &str, res: &NattoResult, geno: &GenotypeMatrix) -> Result
     let mut theta = Vec::new();
     let mut se = Vec::new();
     let mut z = Vec::new();
+    let mut z_wald = Vec::new();
     let mut weight = Vec::new();
     let mut alpha = Vec::new();
     let mut selectable = Vec::new();
     for (l, st) in res.history.iter().enumerate() {
         let a = res.alpha.get(l);
         for j in 0..st.theta.len() {
-            let aggregate = (0, st.theta[j], st.se[j], st.z[j], 1.0);
+            let (t, s) = (st.theta[j], st.se[j]);
+            let aggregate = (0, t, s, z_score(t, s * s), st.z_wald[j], 1.0);
             let cuts = (0..NUM_CUTS).map(|c| {
                 (
                     c as i32 + 1,
                     st.theta_cut[c][j],
                     st.se_cut[c][j],
                     st.z_cut[c][j],
+                    f64::NAN,
                     st.w_cut[c][j],
                 )
             });
-            for (c, t, s, zz, wt) in std::iter::once(aggregate).chain(cuts) {
+            for (c, t, s, zz, zw, wt) in std::iter::once(aggregate).chain(cuts) {
                 round.push(l as i32 + 1);
                 variant.push(geno.snp_ids[j].clone());
                 cut.push(c);
                 theta.push(t as f32);
                 se.push(s as f32);
                 z.push(zz as f32);
+                z_wald.push(zw as f32);
                 weight.push(wt as f32);
                 alpha.push(a.map_or(f32::NAN, |a| a[j] as f32));
                 selectable.push(st.selectable[j] as i32);
@@ -321,6 +326,7 @@ fn write_history(path: &str, res: &NattoResult, geno: &GenotypeMatrix) -> Result
             ("theta".into(), Column::F32(&theta)),
             ("se".into(), Column::F32(&se)),
             ("z".into(), Column::F32(&z)),
+            ("z_wald".into(), Column::F32(&z_wald)),
             ("w_abf".into(), Column::F32(&weight)),
             ("alpha".into(), Column::F32(&alpha)),
             ("selectable".into(), Column::I32(&selectable)),
