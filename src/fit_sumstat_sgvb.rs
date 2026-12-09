@@ -179,7 +179,7 @@ pub fn fit_sumstat_sgvb(args: &FitSumstatSgvbArgs) -> Result<()> {
 
     info!(
         "Model: {:?}, prior: {:?}, L={}, prior_vars={:?}, σ²_inf={:.2e}",
-        model_type, prior_type, args.common.num_components, &fit_config.prior_vars, args.sigma2_inf,
+        model_type, prior_type, args.common.num_components, fit_config.prior_vars, args.sigma2_inf,
     );
 
     // ── Step 5: Per-block RSS SGVB fine-mapping ──────────────────────────
