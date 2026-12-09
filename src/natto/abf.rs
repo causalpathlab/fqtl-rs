@@ -69,11 +69,11 @@ pub fn aggregate(cuts: &[Option<&Contrast>], w0: f64) -> Aggregate {
     }
     let var = ij_var(&psi);
     let tested: Vec<(&Contrast, f64)> = usable.into_iter().flatten().collect();
-    let z = wald_z(&tested).copysign(theta);
+    let z_wald = wald_z(&tested).copysign(theta);
     Aggregate {
         theta,
         var,
-        z_wald: z,
+        z_wald,
         weights,
     }
 }

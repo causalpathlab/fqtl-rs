@@ -4,7 +4,6 @@ use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::parquet::{write_table, Column};
 use fqtl_rs::io::plink::BedReader;
 use fqtl_rs::io::results::{write_parameters, write_variant_results, VariantRow};
-use fqtl_rs::natto::ipw::z_score;
 use fqtl_rs::natto::rounds::NUM_CUTS;
 use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
 use fqtl_rs::summary_stats::pipeline::{read_genotypes, GenotypeInputParams};
@@ -293,8 +292,7 @@ fn write_history(path: &str, res: &NattoResult, geno: &GenotypeMatrix) -> Result
     for (l, st) in res.history.iter().enumerate() {
         let a = res.alpha.get(l);
         for j in 0..st.theta.len() {
-            let (t, s) = (st.theta[j], st.se[j]);
-            let aggregate = (0, t, s, z_score(t, s * s), st.z_wald[j], 1.0);
+            let aggregate = (0, st.theta[j], st.se[j], st.z[j], st.z_wald[j], 1.0);
             let cuts = (0..NUM_CUTS).map(|c| {
                 (
                     c as i32 + 1,

@@ -73,7 +73,10 @@ pub struct RoundStats {
     /// ABF-weighted effect of the cuts and its IJ se.
     pub theta: Vec<f64>,
     pub se: Vec<f64>,
-    /// Joint Wald z of the cuts, with the sign of `theta` (not `theta / se`).
+    /// `theta / se` (0 where the variance is degenerate); anti-conservative
+    /// under the null, as the weights favour the cut with the larger |z|.
+    pub z: Vec<f64>,
+    /// Joint Wald z of the cuts, with the sign of `theta`: the selection z.
     pub z_wald: Vec<f64>,
     /// `[cut][variant]`; NaN where the cut was dropped.
     pub theta_cut: [Vec<f64>; NUM_CUTS],
@@ -472,6 +475,10 @@ fn round_stats(fits: &[VariantFit], prior: &[f64]) -> RoundStats {
     RoundStats {
         theta: fits.iter().map(|f| f.agg.theta).collect(),
         se: fits.iter().map(|f| f.agg.var.sqrt()).collect(),
+        z: fits
+            .iter()
+            .map(|f| z_score(f.agg.theta, f.agg.var))
+            .collect(),
         z_wald: fits.iter().map(|f| f.agg.z_wald).collect(),
         theta_cut: std::array::from_fn(|c| per_cut(c, &|ct| ct.theta)),
         se_cut: std::array::from_fn(|c| per_cut(c, &|ct| ct.ij_var().sqrt())),
