@@ -1,22 +1,13 @@
-mod fit_natto;
-mod fit_prs_susie;
-mod fit_regression;
-mod fit_sumstat_mcmc;
-mod fit_sumstat_sgvb;
-mod sim_geno;
-mod sim_mediation;
-mod sim_natto;
-mod sim_sumstat;
+mod cli;
 
-use fit_natto::*;
-use fit_prs_susie::*;
-use fit_regression::*;
-use fit_sumstat_mcmc::*;
-use fit_sumstat_sgvb::*;
-use sim_geno::*;
-use sim_mediation::*;
-use sim_natto::*;
-use sim_sumstat::*;
+use cli::fit_natto::FitNattoArgs;
+use cli::fit_regression::FitRegressionArgs;
+use cli::fit_susie::FitSusieArgs;
+use cli::fit_susie_rss::FitSusieRssArgs;
+use cli::sim_geno::*;
+use cli::sim_mediation::*;
+use cli::sim_natto::*;
+use cli::sim_sumstat::*;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -48,7 +39,7 @@ fn print_logo() {
 #[command(name = "fqtl")]
 #[command(about = "fqtl: functions for QTL analysis")]
 struct Cli {
-    #[arg(short = 'v', long, global = true)]
+    #[arg(short = 'v', long, global = true, help = "Log progress (info level)")]
     verbose: bool,
 
     #[command(subcommand)]
@@ -66,15 +57,12 @@ enum Commands {
     /// Simulate 0/1/2 dosages with ancestry confounding, LD and non-additive effects (for natto)
     SimNatto(SimNattoArgs),
     /// NATTO: Nuisance-Adjusted Treatment-To-Outcome causal selection of 0/1/2 variants
-    Natto(NattoArgs),
-    /// Fine-map causal variants from GWAS summary statistics using variational SuSiE
-    FitSumstatSgvb(FitSumstatSgvbArgs),
-    /// Fine-map causal variants from GWAS summary statistics using MCMC (ESS)
-    FitSumstatMcmc(FitSumstatMcmcArgs),
-    /// Ridge PRS from z-scores + SuSiE fine-mapping on predicted phenotypes
-    FitPrsSusie(FitPrsSusieArgs),
+    FitNatto(FitNattoArgs),
+    /// SuSiE fine-mapping on individual-level genotypes and a phenotype (CAVI or SGVB)
+    FitSusie(FitSusieArgs),
+    /// SuSiE fine-mapping from GWAS summary statistics and an LD reference (SGVB, MCMC, or --prs)
+    FitSusieRss(FitSusieRssArgs),
     /// Generic SGVB regression (Gaussian/NB/Poisson likelihoods × mean-field/SuSiE variational)
-    #[command(alias = "regression")]
     FitRegression(FitRegressionArgs),
 }
 
@@ -107,21 +95,10 @@ fn main() -> Result<()> {
         Commands::SimNatto(args) => {
             sim_natto(args)?;
         }
-        Commands::Natto(args) => {
-            fit_natto(args)?;
-        }
-        Commands::FitSumstatSgvb(args) => {
-            fit_sumstat_sgvb(args)?;
-        }
-        Commands::FitSumstatMcmc(args) => {
-            fit_sumstat_mcmc(args)?;
-        }
-        Commands::FitPrsSusie(args) => {
-            fit_prs_susie(args)?;
-        }
-        Commands::FitRegression(args) => {
-            fit_regression(args)?;
-        }
+        Commands::FitNatto(args) => cli::fit_natto::run(args)?,
+        Commands::FitSusie(args) => cli::fit_susie::run(args)?,
+        Commands::FitSusieRss(args) => cli::fit_susie_rss::run(args)?,
+        Commands::FitRegression(args) => cli::fit_regression::run(args)?,
     }
 
     Ok(())

@@ -1,184 +1,128 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::Args;
-use fqtl_rs::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
+use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::parquet::{write_table, Column};
 use fqtl_rs::io::plink::BedReader;
 use fqtl_rs::io::results::{write_parameters, write_variant_results, VariantRow};
-use fqtl_rs::io::text::{mkdir_parent, read_lines_of_words};
 use fqtl_rs::natto::rounds::NUM_CUTS;
 use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
-use log::{info, warn};
+use fqtl_rs::summary_stats::pipeline::{read_genotypes, GenotypeInputParams};
+use log::info;
 use nalgebra::DMatrix;
 use rust_htslib::tpool::ThreadPool;
 use rustc_hash::FxHashMap as HashMap;
 
+use super::common::{GenotypeArgs, PhenotypeArgs, RunArgs, SeedArgs};
+
 #[derive(Args, Debug, Clone)]
-pub struct NattoArgs {
-    #[arg(long, help = "PLINK BED file prefix (without .bed/.bim/.fam)")]
-    pub bed_prefix: Box<str>,
+pub struct FitNattoArgs {
+    #[command(flatten)]
+    pub genotypes: GenotypeArgs,
 
-    #[arg(long, help = "Phenotype table: header, first column = individual id")]
-    pub pheno: Box<str>,
-
-    #[arg(long, help = "Phenotype column name (default: the first data column)")]
-    pub pheno_col: Option<Box<str>>,
+    #[command(flatten)]
+    pub phenotype: PhenotypeArgs,
 
     #[arg(
         long,
-        help = "Confounder table: header, first column = individual id (omit = empty W)"
-    )]
-    pub covar: Option<Box<str>>,
-
-    #[arg(
-        long,
-        help = "Genome-wide PLINK prefix for ancestry PCs, appended to W (variants also in the tested set are dropped)"
+        help_heading = "Ancestry",
+        help = "PLINK BED prefix of genome-wide variants; its top PCs join the covariates"
     )]
     pub pc_bed: Option<Box<str>>,
 
-    #[arg(long, default_value = "5", help = "Number of PCs from --pc-bed")]
+    #[arg(
+        long,
+        default_value_t = 5,
+        help_heading = "Ancestry",
+        help = "Number of PCs from --pc-bed"
+    )]
     pub num_pcs: usize,
-
-    #[arg(long, help = "Chromosome to analyze")]
-    pub chromosome: Option<Box<str>>,
-
-    #[arg(long, help = "Left genomic position bound (bp)")]
-    pub left_bound: Option<u64>,
-
-    #[arg(long, help = "Right genomic position bound (bp)")]
-    pub right_bound: Option<u64>,
 
     #[arg(
         short = 'L',
         long,
-        default_value = "5",
-        help = "Maximum number of selections"
+        default_value_t = 10,
+        help_heading = "NATTO",
+        help = "Maximum number of selections L"
     )]
-    pub max_effects: usize,
+    pub num_components: usize,
 
-    #[arg(long, default_value = "5", help = "Cross-fitting folds")]
+    #[arg(
+        long,
+        default_value_t = 5,
+        help_heading = "NATTO",
+        help = "Cross-fitting folds"
+    )]
     pub num_folds: usize,
 
-    #[arg(long, default_value = "0.95", help = "Credible-set coverage")]
+    #[arg(
+        long,
+        default_value_t = 0.95,
+        help_heading = "NATTO",
+        help = "Credible-set coverage"
+    )]
     pub coverage: f64,
 
     #[arg(
         long,
-        default_value = "0.01",
+        default_value_t = 0.01,
+        help_heading = "NATTO",
         help = "Clip propensities to [clip, 1-clip]"
     )]
     pub clip: f64,
 
     #[arg(
         long,
+        help_heading = "NATTO",
         help = "Stopping cutoff on |z| (default: Bonferroni, qnorm(1 - 0.05/(2p)))"
     )]
     pub cutoff: Option<f64>,
 
     #[arg(
         long,
-        default_value = "0.2",
+        default_value_t = 0.2,
+        help_heading = "NATTO",
         help = "ABF prior sd of an effect, as a fraction of sd(y)"
     )]
     pub prior_sd_ratio: f64,
 
     #[arg(
         long,
-        default_value = "10",
+        default_value_t = 10,
+        help_heading = "NATTO",
         help = "Drop a cut if an arm has fewer samples in a training fold"
     )]
     pub min_arm: usize,
 
     #[arg(
         long,
-        default_value = "8",
+        default_value_t = 8,
+        help_heading = "NATTO",
         help = "Max factor levels of each eta (else quantile bins)"
     )]
     pub max_eta_levels: usize,
 
-    #[arg(long, default_value = "42", help = "Random seed (fold assignment)")]
-    pub seed: u64,
-
     #[arg(
         long,
-        default_value = "0",
+        default_value_t = 0,
+        help_heading = "NATTO",
         help = "Backfitting sweeps after the forward rounds (0 = off); stops early when credible sets settle"
     )]
     pub backfit_sweeps: usize,
 
-    #[arg(short, long, help = "Output prefix")]
-    pub output: Box<str>,
+    #[command(flatten)]
+    pub rng: SeedArgs,
+
+    #[command(flatten)]
+    pub run: RunArgs,
 }
 
-/// A numeric table keyed by its first column (individual id).
-struct IdTable {
-    /// Data column names (the id column excluded).
-    names: Vec<Box<str>>,
-    rows: HashMap<Box<str>, Vec<f64>>,
-}
-
-/// Read a table with a header whose first column is the individual id.
-fn read_id_table(path: &str) -> Result<IdTable> {
-    let tab = read_lines_of_words(path, 0)?;
-    let names: Vec<Box<str>> = tab.header.iter().skip(1).cloned().collect();
-    let mut rows = HashMap::default();
-    let mut bad = 0usize;
-    for line in tab.lines {
-        if line.is_empty() {
-            continue;
-        }
-        let vals = line[1..]
-            .iter()
-            .map(|v| {
-                v.parse::<f64>().unwrap_or_else(|_| {
-                    bad += 1;
-                    f64::NAN
-                })
-            })
-            .collect();
-        if rows.insert(line[0].clone(), vals).is_some() {
-            bail!("duplicate id '{}' in {}", line[0], path);
-        }
-    }
-    if bad > 0 {
-        warn!("{path}: {bad} non-numeric cells read as missing; their rows are dropped");
-    }
-    Ok(IdTable { names, rows })
-}
-
-pub fn fit_natto(args: &NattoArgs) -> Result<()> {
-    mkdir_parent(&args.output)?;
+pub fn run(args: &FitNattoArgs) -> Result<()> {
+    args.run.init()?;
 
     // ── data ────────────────────────────────────────────────────────────
-    let region = GenomicRegion::new(args.chromosome.clone(), args.left_bound, args.right_bound);
-    let geno = BedReader::new(&args.bed_prefix)?.read(None, Some(region))?;
-
-    let pheno = read_id_table(&args.pheno)?;
-    let pcol = match &args.pheno_col {
-        Some(c) => pheno
-            .names
-            .iter()
-            .position(|n| n == c)
-            .with_context(|| format!("no column '{c}' in {}", args.pheno))?,
-        None => 0,
-    };
-    let covar = args.covar.as_deref().map(read_id_table).transpose()?;
-
-    let keep: Vec<usize> = (0..geno.num_individuals())
-        .filter(|&i| {
-            let id = &geno.individual_ids[i];
-            let y_ok = pheno
-                .rows
-                .get(id)
-                .and_then(|r| r.get(pcol))
-                .is_some_and(|v| v.is_finite());
-            let w_ok = covar.as_ref().is_none_or(|t| {
-                t.rows
-                    .get(id)
-                    .is_some_and(|r| r.len() == t.names.len() && r.iter().all(|v| v.is_finite()))
-            });
-            y_ok && w_ok
-        })
-        .collect();
+    let geno = read_genotypes(&GenotypeInputParams::from(&args.genotypes))?;
+    let pheno = args.phenotype.read(&geno)?;
+    let keep = pheno.keep;
     let n = keep.len();
     let p = geno.num_snps();
     info!(
@@ -188,16 +132,8 @@ pub fn fit_natto(args: &NattoArgs) -> Result<()> {
         p
     );
 
-    let y: Vec<f64> = keep
-        .iter()
-        .map(|&i| pheno.rows[&geno.individual_ids[i]][pcol])
-        .collect();
-    let w = match &covar {
-        Some(t) => DMatrix::from_fn(n, t.names.len(), |r, c| {
-            t.rows[&geno.individual_ids[keep[r]]][c]
-        }),
-        None => DMatrix::zeros(n, 0),
-    };
+    let y = pheno.y;
+    let w = pheno.w;
     let w = match &args.pc_bed {
         Some(prefix) => {
             let pcs = ancestry_pcs(prefix, &geno, &keep, args.num_pcs)?;
@@ -212,7 +148,7 @@ pub fn fit_natto(args: &NattoArgs) -> Result<()> {
 
     // ── fit ─────────────────────────────────────────────────────────────
     let params = NattoParams {
-        max_effects: args.max_effects,
+        num_components: args.num_components,
         num_folds: args.num_folds,
         coverage: args.coverage,
         clip: args.clip,
@@ -220,14 +156,14 @@ pub fn fit_natto(args: &NattoArgs) -> Result<()> {
         prior_sd_ratio: args.prior_sd_ratio,
         min_arm: args.min_arm,
         max_eta_levels: args.max_eta_levels,
-        seed: args.seed,
+        seed: args.rng.seed,
         backfit_sweeps: args.backfit_sweeps,
         ..NattoParams::default()
     };
     let res = natto::fit_natto(&y, &g, &w, &params)?;
 
     // ── output ──────────────────────────────────────────────────────────
-    let out = &args.output;
+    let out = &args.run.output;
     let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
     let last = res.last();
     let rows: Vec<VariantRow> = (0..p)

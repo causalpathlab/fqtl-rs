@@ -1,0 +1,585 @@
+//! Argument groups shared by the commands, and their conversion into library settings.
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, ValueEnum};
+use fqtl_rs::engine::candle_core::Device;
+use fqtl_rs::io::genotype::GenotypeMatrix;
+use fqtl_rs::io::text::read_lines_of_words;
+use fqtl_rs::summary_stats::pipeline::{parse_prior_vars, GenotypeInputParams, LdBlockInputParams};
+use fqtl_rs::summary_stats::LdBlockParams;
+use fqtl_rs::susie::{ModelType, PriorType, SgvbFitParams};
+use log::{info, warn};
+use nalgebra::DMatrix;
+use rustc_hash::FxHashMap as HashMap;
+
+// ── Run: output, threads, seed ───────────────────────────────────────────────
+
+/// Output prefix and thread count; every fit command takes these.
+#[derive(Args, Debug, Clone)]
+pub struct RunArgs {
+    #[arg(
+        short,
+        long,
+        help_heading = "Run",
+        help = "Output file prefix",
+        long_help = "Prefix for every file this run writes.\n\
+                     Parent directories are created if they do not exist."
+    )]
+    pub output: Box<str>,
+
+    #[arg(
+        long,
+        default_value_t = 0,
+        help_heading = "Run",
+        help = "Number of threads (0 = all cores)"
+    )]
+    pub jobs: usize,
+}
+
+impl RunArgs {
+    /// Create the output directory and size the global thread pool from `--jobs`.
+    pub fn init(&self) -> Result<()> {
+        fqtl_rs::io::text::mkdir_parent(&self.output)?;
+        if self.jobs > 0 {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(self.jobs)
+                .build_global()
+                .context("setting --jobs")?;
+        }
+        Ok(())
+    }
+
+    /// Number of threads in use: `--jobs`, or all cores.
+    pub fn num_jobs(&self) -> usize {
+        rayon::current_num_threads()
+    }
+}
+
+/// Random seed, for commands whose randomness can be seeded.
+#[derive(Args, Debug, Clone)]
+pub struct SeedArgs {
+    #[arg(long, default_value_t = 42, help_heading = "Run", help = "Random seed")]
+    pub seed: u64,
+}
+
+// ── Device ───────────────────────────────────────────────────────────────────
+
+/// Hardware backend for SGVB.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKind {
+    Cpu,
+    Cuda,
+    Metal,
+}
+
+/// Compute device for SGVB fits.
+#[derive(Args, Debug, Clone)]
+pub struct DeviceArgs {
+    #[arg(
+        long,
+        value_enum,
+        default_value = "cpu",
+        help_heading = "Device",
+        help = "Compute device for SGVB"
+    )]
+    pub device: DeviceKind,
+
+    #[arg(
+        long,
+        default_value_t = 0,
+        help_heading = "Device",
+        help = "GPU index, for cuda or metal"
+    )]
+    pub device_id: usize,
+}
+
+impl DeviceArgs {
+    pub fn to_device(&self) -> Result<Device> {
+        Ok(match self.device {
+            DeviceKind::Cpu => Device::Cpu,
+            DeviceKind::Cuda => Device::new_cuda(self.device_id)?,
+            DeviceKind::Metal => Device::new_metal(self.device_id)?,
+        })
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        self.device != DeviceKind::Cpu
+    }
+
+    /// Device and number of parallel block fits. Only SGVB (`sgvb`) runs on `--device`;
+    /// on a GPU it fits one block at a time unless `--jobs` is set. Other fitters run
+    /// on the CPU with every thread.
+    pub fn resolve(&self, run: &RunArgs, sgvb: bool) -> Result<(Device, usize)> {
+        if !sgvb {
+            return Ok((Device::Cpu, run.num_jobs()));
+        }
+        let num_jobs = if run.jobs == 0 && self.is_gpu() {
+            1
+        } else {
+            run.num_jobs()
+        };
+        Ok((self.to_device()?, num_jobs))
+    }
+}
+
+// ── Genotypes ────────────────────────────────────────────────────────────────
+
+/// A PLINK BED region and the individuals to use from it.
+#[derive(Args, Debug, Clone)]
+pub struct GenotypeArgs {
+    #[arg(
+        long,
+        help_heading = "Genotypes",
+        help = "PLINK BED file prefix (without .bed/.bim/.fam)"
+    )]
+    pub bed_prefix: Box<str>,
+
+    #[arg(
+        long,
+        help_heading = "Genotypes",
+        help = "Chromosome to analyze (must match the .bim)"
+    )]
+    pub chromosome: Option<Box<str>>,
+
+    #[arg(
+        long,
+        help_heading = "Genotypes",
+        help = "Left genomic position bound in bp (inclusive)"
+    )]
+    pub left_bound: Option<u64>,
+
+    #[arg(
+        long,
+        help_heading = "Genotypes",
+        help = "Right genomic position bound in bp (inclusive)"
+    )]
+    pub right_bound: Option<u64>,
+
+    #[arg(
+        long,
+        help_heading = "Genotypes",
+        help = "Subsample to at most N individuals"
+    )]
+    pub max_individuals: Option<usize>,
+
+    #[arg(
+        long,
+        help_heading = "Genotypes",
+        conflicts_with = "remove",
+        help = "Keep only these individuals (file or comma-separated IIDs)",
+        long_help = "Keep only these individuals (like plink --keep).\n\n\
+            Accepts a file path or a comma-separated list of IIDs.\n\
+            File format: one individual per line, either \"FID IID\" or \"IID\".\n\
+            Lines starting with # are skipped. Gzipped files (.gz) are supported."
+    )]
+    pub keep: Option<Box<str>>,
+
+    #[arg(
+        long,
+        help_heading = "Genotypes",
+        conflicts_with = "keep",
+        help = "Remove these individuals (file or comma-separated IIDs)",
+        long_help = "Remove these individuals (like plink --remove).\n\n\
+            Accepts a file path or a comma-separated list of IIDs.\n\
+            File format: one individual per line, either \"FID IID\" or \"IID\".\n\
+            Lines starting with # are skipped. Gzipped files (.gz) are supported."
+    )]
+    pub remove: Option<Box<str>>,
+}
+
+impl From<&GenotypeArgs> for GenotypeInputParams {
+    fn from(a: &GenotypeArgs) -> Self {
+        Self {
+            bed_prefix: a.bed_prefix.clone(),
+            chromosome: a.chromosome.clone(),
+            left_bound: a.left_bound,
+            right_bound: a.right_bound,
+            max_individuals: a.max_individuals,
+            keep: a.keep.clone(),
+            remove: a.remove.clone(),
+        }
+    }
+}
+
+// ── LD blocks ────────────────────────────────────────────────────────────────
+
+/// LD blocks: read from a file, or estimated from the genotypes.
+#[derive(Args, Debug, Clone)]
+pub struct LdBlockArgs {
+    #[arg(
+        long,
+        help_heading = "LD Blocks",
+        help = "LD block file (BED: chr, start, end); estimated if omitted",
+        long_help = "LD block file in BED format (chr, start, end).\n\
+                     Each block is fine-mapped independently. If omitted, blocks are\n\
+                     estimated from the genotypes via Nystrom and rSVD embedding distances."
+    )]
+    pub ld_blocks: Option<Box<str>>,
+
+    #[arg(
+        long,
+        default_value_t = 500,
+        help_heading = "LD Blocks",
+        help = "Number of landmark SNPs for Nystrom LD block estimation"
+    )]
+    pub num_landmarks: usize,
+
+    #[arg(
+        long,
+        default_value_t = 20,
+        help_heading = "LD Blocks",
+        help = "rSVD rank for LD block estimation"
+    )]
+    pub ld_rank: usize,
+
+    #[arg(
+        long,
+        default_value_t = 200,
+        help_heading = "LD Blocks",
+        help = "Minimum LD block size in SNPs (smaller blocks are merged)"
+    )]
+    pub min_block_snps: usize,
+
+    #[arg(
+        long,
+        default_value_t = 5000,
+        help_heading = "LD Blocks",
+        help = "Maximum LD block size in SNPs (larger blocks are split)",
+        long_help = "Maximum LD block size in SNPs. Larger estimated blocks are split.\n\
+                     Only applies when blocks are estimated, not to --ld-blocks."
+    )]
+    pub max_block_snps: usize,
+}
+
+impl LdBlockArgs {
+    pub fn to_params(&self, seed: u64) -> LdBlockInputParams {
+        LdBlockInputParams {
+            file: self.ld_blocks.clone(),
+            estimate: LdBlockParams {
+                num_landmarks: self.num_landmarks,
+                num_components: self.ld_rank,
+                min_block_snps: Some(self.min_block_snps),
+                max_block_snps: Some(self.max_block_snps),
+                seed,
+            },
+        }
+    }
+}
+
+// ── SuSiE model ──────────────────────────────────────────────────────────────
+
+/// Sparse model for fine-mapping.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelArg {
+    /// Sum of single effects
+    Susie,
+    /// Bivariate SuSiE: separate predictor and outcome selection (SGVB only)
+    Bisusie,
+    /// Independent per-SNP Bernoulli inclusion
+    SpikeSlab,
+}
+
+impl From<ModelArg> for ModelType {
+    fn from(m: ModelArg) -> Self {
+        match m {
+            ModelArg::Susie => ModelType::Susie,
+            ModelArg::Bisusie => ModelType::BiSusie,
+            ModelArg::SpikeSlab => ModelType::SpikeSlab,
+        }
+    }
+}
+
+/// Prior family for effect sizes.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorArg {
+    /// One Gaussian; grid search over --prior-var, best ELBO kept
+    Single,
+    /// Mixture of Gaussians over the --prior-var grid, learned weights (SGVB only)
+    Ash,
+}
+
+impl From<PriorArg> for PriorType {
+    fn from(p: PriorArg) -> Self {
+        match p {
+            PriorArg::Single => PriorType::Single,
+            PriorArg::Ash => PriorType::Ash,
+        }
+    }
+}
+
+/// SuSiE model settings shared by `fit-susie` and `fit-susie-rss`.
+#[derive(Args, Debug, Clone)]
+pub struct SusieModelArgs {
+    #[arg(
+        short = 'L',
+        long,
+        default_value_t = 10,
+        help_heading = "Model",
+        help = "Number of sparse components L (max causal variants per block)"
+    )]
+    pub num_components: usize,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value = "susie",
+        help_heading = "Model",
+        help = "Sparse model"
+    )]
+    pub model: ModelArg,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value = "single",
+        help_heading = "Model",
+        help = "Prior family for effect sizes"
+    )]
+    pub prior: PriorArg,
+
+    #[arg(
+        long,
+        help_heading = "Model",
+        help = "Prior variance(s) for effect sizes, comma-separated",
+        long_help = "Prior variance(s) for effect sizes, comma-separated.\n\
+                     Default: fit-susie-rss builds an adaptive grid from the LDSC h² estimate;\n\
+                     fit-susie uses 0.2 (of the phenotype variance) for cavi and a fixed\n\
+                     grid for sgvb. SGVB fits each grid value and keeps the best ELBO;\n\
+                     CAVI and MCMC use its median."
+    )]
+    pub prior_var: Option<Box<str>>,
+}
+
+impl SusieModelArgs {
+    /// `--prior-var` as a list (empty when not given).
+    pub fn prior_vars(&self) -> Result<Vec<f32>> {
+        parse_prior_vars(self.prior_var.as_deref().unwrap_or_default())
+    }
+
+    /// Reject the model and prior that only SGVB fits when `sgvb` is false;
+    /// `needs` names the required setting in the error.
+    pub fn check_sgvb_only(&self, sgvb: bool, needs: &str) -> Result<()> {
+        if !sgvb && self.model == ModelArg::Bisusie {
+            bail!("--model bisusie needs {needs}");
+        }
+        if !sgvb && self.prior == PriorArg::Ash {
+            bail!("--prior ash needs {needs}");
+        }
+        Ok(())
+    }
+}
+
+// ── SGVB training ────────────────────────────────────────────────────────────
+
+/// Stochastic-gradient variational Bayes settings.
+#[derive(Args, Debug, Clone)]
+pub struct SgvbArgs {
+    #[arg(
+        long,
+        default_value_t = 20,
+        help_heading = "SGVB",
+        help = "Monte Carlo samples per gradient step"
+    )]
+    pub num_mc_samples: usize,
+
+    #[arg(
+        long,
+        default_value_t = 0.01,
+        help_heading = "SGVB",
+        help = "AdamW learning rate"
+    )]
+    pub learning_rate: f64,
+
+    #[arg(
+        long,
+        help_heading = "SGVB",
+        help = "Row minibatch size; omit to auto-scale by variant count",
+        long_help = "Row minibatch size. Omit it to auto-scale by variant count.\n\
+                     The full batch is used when N <= this value."
+    )]
+    pub batch_size: Option<usize>,
+
+    #[arg(
+        long,
+        default_value_t = 50,
+        help_heading = "SGVB",
+        help = "Trailing window for averaging the ELBO"
+    )]
+    pub elbo_window: usize,
+
+    #[arg(
+        long,
+        default_value_t = 1.0,
+        help_heading = "SGVB",
+        help = "Dirichlet concentration of the SuSiE selection prior (1 = uniform)"
+    )]
+    pub prior_alpha: f64,
+}
+
+/// `--num-iterations`, or its default: 1000 gradient steps for SGVB, 100 sweeps for CAVI.
+pub fn num_iterations(num_iterations: Option<usize>, sgvb: bool) -> usize {
+    num_iterations.unwrap_or(if sgvb { 1000 } else { 100 })
+}
+
+impl SgvbArgs {
+    /// SGVB settings for one fit over `num_variants` variants, without the
+    /// infinitesimal prior (`sigma2_inf` = 0).
+    pub fn to_params(
+        &self,
+        model: &SusieModelArgs,
+        prior_vars: Vec<f32>,
+        num_iterations: usize,
+        num_variants: usize,
+        seed: u64,
+    ) -> SgvbFitParams {
+        SgvbFitParams {
+            model_type: model.model.into(),
+            prior_type: model.prior.into(),
+            num_components: model.num_components,
+            num_sgvb_samples: self.num_mc_samples,
+            learning_rate: self.learning_rate,
+            num_iterations,
+            batch_size: self
+                .batch_size
+                .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(num_variants)),
+            prior_vars,
+            elbo_window: self.elbo_window,
+            seed,
+            sigma2_inf: 0.0,
+            prior_alpha: self.prior_alpha,
+        }
+    }
+}
+
+// ── Phenotypes ───────────────────────────────────────────────────────────────
+
+/// Phenotype and covariate tables for individual-level fits.
+#[derive(Args, Debug, Clone)]
+pub struct PhenotypeArgs {
+    #[arg(
+        long,
+        help_heading = "Phenotype",
+        help = "Phenotype table: header, first column = individual id"
+    )]
+    pub pheno: Box<str>,
+
+    #[arg(
+        long,
+        help_heading = "Phenotype",
+        help = "Phenotype column name (default: the first data column)"
+    )]
+    pub pheno_col: Option<Box<str>>,
+
+    #[arg(
+        long,
+        help_heading = "Phenotype",
+        help = "Covariate table: header, first column = individual id"
+    )]
+    pub covar: Option<Box<str>>,
+}
+
+/// Phenotype and covariates of the individuals with complete data.
+pub struct Phenotype {
+    /// Rows of the genotype matrix that are used, in order.
+    pub keep: Vec<usize>,
+    pub y: Vec<f64>,
+    /// Covariates, shape (keep.len(), num covariates); zero columns if none.
+    pub w: DMatrix<f64>,
+}
+
+impl PhenotypeArgs {
+    /// Read the tables and keep the genotyped individuals with a finite
+    /// phenotype and, if given, finite covariates.
+    pub fn read(&self, geno: &GenotypeMatrix) -> Result<Phenotype> {
+        let pheno = read_id_table(&self.pheno)?;
+        if pheno.names.is_empty() {
+            bail!("{} has no phenotype column after the id column", self.pheno);
+        }
+        let pcol = match &self.pheno_col {
+            Some(c) => pheno
+                .names
+                .iter()
+                .position(|n| n == c)
+                .with_context(|| format!("no column '{c}' in {}", self.pheno))?,
+            None => 0,
+        };
+        let covar = self.covar.as_deref().map(read_id_table).transpose()?;
+
+        let keep: Vec<usize> = (0..geno.num_individuals())
+            .filter(|&i| {
+                let id = &geno.individual_ids[i];
+                let y_ok = pheno
+                    .rows
+                    .get(id)
+                    .and_then(|r| r.get(pcol))
+                    .is_some_and(|v| v.is_finite());
+                let w_ok = covar.as_ref().is_none_or(|t| {
+                    t.rows.get(id).is_some_and(|r| {
+                        r.len() == t.names.len() && r.iter().all(|v| v.is_finite())
+                    })
+                });
+                y_ok && w_ok
+            })
+            .collect();
+        let n = keep.len();
+        if n == 0 {
+            bail!(
+                "no genotyped individual has a finite phenotype{} in {}",
+                if covar.is_some() {
+                    " and covariates"
+                } else {
+                    ""
+                },
+                self.pheno
+            );
+        }
+        let y: Vec<f64> = keep
+            .iter()
+            .map(|&i| pheno.rows[&geno.individual_ids[i]][pcol])
+            .collect();
+        let w = match &covar {
+            Some(t) => DMatrix::from_fn(n, t.names.len(), |r, c| {
+                t.rows[&geno.individual_ids[keep[r]]][c]
+            }),
+            None => DMatrix::zeros(n, 0),
+        };
+        Ok(Phenotype { keep, y, w })
+    }
+}
+
+/// A numeric table keyed by its first column (individual id).
+struct IdTable {
+    /// Data column names (the id column excluded).
+    names: Vec<Box<str>>,
+    rows: HashMap<Box<str>, Vec<f64>>,
+}
+
+/// Read a table with a header whose first column is the individual id.
+fn read_id_table(path: &str) -> Result<IdTable> {
+    let tab = read_lines_of_words(path, 0)?;
+    let names: Vec<Box<str>> = tab.header.iter().skip(1).cloned().collect();
+    let mut rows = HashMap::default();
+    let mut bad = 0usize;
+    for line in tab.lines {
+        if line.is_empty() {
+            continue;
+        }
+        let vals = line[1..]
+            .iter()
+            .map(|v| {
+                v.parse::<f64>().unwrap_or_else(|_| {
+                    bad += 1;
+                    f64::NAN
+                })
+            })
+            .collect();
+        if rows.insert(line[0].clone(), vals).is_some() {
+            bail!("duplicate id '{}' in {}", line[0], path);
+        }
+    }
+    if bad > 0 {
+        warn!("{path}: {bad} non-numeric cells read as missing; their rows are dropped");
+    }
+    info!("read {} rows from {path}", rows.len());
+    Ok(IdTable { names, rows })
+}

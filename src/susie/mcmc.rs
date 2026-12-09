@@ -10,10 +10,9 @@ use anyhow::Result;
 use nalgebra::DMatrix;
 
 /// MCMC prior type for sparse regression.
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy)]
 pub enum McmcPriorType {
     Susie,
-    #[value(alias = "spikeslab", alias = "ss")]
     SpikeSlab,
 }
 

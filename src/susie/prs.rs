@@ -8,6 +8,14 @@ use crate::susie::cavi::{fit_susie_cavi, CaviSusieParams};
 use anyhow::Result;
 use nalgebra::DMatrix;
 
+/// Median of a prior-variance grid (the upper middle value for an even count), or
+/// `None` for an empty grid. Single-prior fitters (CAVI, MCMC) take this value.
+pub fn median_prior_var(prior_vars: &[f32]) -> Option<f32> {
+    let mut sorted = prior_vars.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    sorted.get(sorted.len() / 2).copied()
+}
+
 /// Fit a single block using CAVI SuSiE on individual-level data.
 ///
 /// Uses median of `prior_vars` grid (CAVI is deterministic, no grid search needed).
@@ -25,13 +33,7 @@ pub fn fit_block_cavi(
 
     let x_tensor = x_block.to_tensor(&device)?;
 
-    let prior_var = if prior_vars.is_empty() {
-        0.2
-    } else {
-        let mut sorted = prior_vars.to_vec();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        sorted[sorted.len() / 2] as f64
-    };
+    let prior_var = median_prior_var(prior_vars).unwrap_or(0.2) as f64;
 
     let params = CaviSusieParams {
         num_components,

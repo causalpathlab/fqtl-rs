@@ -26,13 +26,22 @@ cargo build --release --features cuda    # Linux + CUDA
 - **`sim-geno`** — Wright-Fisher forward simulation of genotypes → PLINK BED
 - **`sim-sumstat`** — multi-trait GWAS summary statistics with LD structure
 - **`sim-mediation`** — SNP → expression → phenotype with confounders
+- **`sim-natto`** — 0/1/2 dosages with ancestry confounding, LD and non-additive effects
 
 ### Fine-mapping and regression
 
-- **`fit-sumstat-sgvb`** — multi-trait fine-mapping from GWAS z-scores (SuSiE / biSuSiE / spike-slab)
-- **`fit-sumstat-mcmc`** — same RSS likelihood via elliptical slice sampling
-- **`fit-prs-susie`** — ridge PRS from z-scores, then SuSiE on predicted phenotypes
-- **`fit-regression`** — generic SGVB regression (`gaussian|poisson|nb` × `gaussian|susie`)
+- **`fit-natto`** — NATTO: nuisance-adjusted causal selection of 0/1/2 variants (individual-level)
+- **`fit-susie`** — SuSiE on individual-level genotypes and a phenotype, per LD block
+  (`--algorithm cavi|sgvb`; covariates are regressed out of the phenotype)
+- **`fit-susie-rss`** — SuSiE from GWAS z-scores and an LD reference panel
+  (`--algorithm sgvb|mcmc`; `--prs` predicts phenotypes by ridge PRS, then fits SuSiE on them
+  with `cavi` or `sgvb`)
+- **`fit-regression`** — generic SGVB regression
+  (`--likelihood gaussian|poisson|negbin` × `--model gaussian|susie`)
+
+Flags mean the same thing in every command: `-L/--num-components`, `--num-iterations`,
+`--learning-rate`, `--num-mc-samples`, `--device`/`--device-id`, `--jobs`, `-o/--output`.
+See `docs/CONVENTIONS.md`.
 
 I/O focuses on PLINK filesets, delimited/parquet matrices, interval BED, and GFF/GTF.
 Single-cell count / pseudobulk paths are out of scope.

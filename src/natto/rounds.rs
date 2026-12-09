@@ -28,7 +28,7 @@ pub const NUM_CUTS: usize = 2;
 #[derive(Debug, Clone)]
 pub struct NattoParams {
     /// Maximum number of selections `L` (rounds run: at most `L + 1`).
-    pub max_effects: usize,
+    pub num_components: usize,
     pub num_folds: usize,
     /// Credible-set level `rho`.
     pub coverage: f64,
@@ -51,7 +51,7 @@ pub struct NattoParams {
 impl Default for NattoParams {
     fn default() -> Self {
         Self {
-            max_effects: 5,
+            num_components: 10,
             num_folds: 5,
             coverage: 0.95,
             clip: 0.01,
@@ -300,14 +300,14 @@ pub fn fit_natto(
     let mut effects: Vec<Effect> = Vec::new();
 
     // ── forward rounds ──────────────────────────────────────────────────
-    for round in 1..=params.max_effects + 1 {
+    for round in 1..=params.num_components + 1 {
         let prior = prior_excluding(p, effects.iter());
         let preds: Vec<&Prediction> = effects.iter().map(|e| &e.pred).collect();
         let stats = ctx.round(&preds, &prior);
         let max_z = max_selectable_z(&stats);
         info!("round {}: max selectable |z| = {:.3}", round, max_z);
         history.push(stats);
-        if round == params.max_effects + 1 || max_z < cutoff {
+        if round == params.num_components + 1 || max_z < cutoff {
             break;
         }
         let stats = history.last().expect("pushed");
