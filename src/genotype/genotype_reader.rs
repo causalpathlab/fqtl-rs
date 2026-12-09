@@ -86,12 +86,6 @@ pub trait GenotypeReader {
         max_individuals: Option<usize>,
         region: Option<GenomicRegion>,
     ) -> Result<GenotypeMatrix>;
-
-    /// Get total number of individuals (before filtering)
-    fn num_individuals(&mut self) -> Result<usize>;
-
-    /// Get total number of SNPs (before filtering)
-    fn num_snps(&mut self) -> Result<usize>;
 }
 
 #[cfg(test)]

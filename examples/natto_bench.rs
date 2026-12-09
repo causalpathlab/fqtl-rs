@@ -4,21 +4,12 @@
 use fqtl_rs::candle_util::candle_core::{Device, Tensor};
 use fqtl_rs::candle_util::sgvb::cavi_susie::{cavi_susie, CaviSusieParams};
 use fqtl_rs::causal::{genotype_pcs, natto, NattoParams};
+use fqtl_rs::matrix_util::traits::MatOps;
 use fqtl_rs::simulation::dosage_confounded::{
     simulate_dosage_confounded, DosageSimParams, NoiseModel,
 };
 use nalgebra::{DMatrix, DVector};
 use std::io::Write;
-
-fn standardize_cols(x: &DMatrix<f64>) -> DMatrix<f64> {
-    let mut x = x.clone();
-    for mut c in x.column_iter_mut() {
-        let m = c.mean();
-        let s = (c.iter().map(|v| (v - m).powi(2)).sum::<f64>() / c.len() as f64).sqrt();
-        c.apply(|v| *v = if s > 0.0 { (*v - m) / s } else { 0.0 });
-    }
-    x
-}
 
 /// y with W (and an intercept) regressed out by least squares.
 fn residualize(y: &[f64], w: &DMatrix<f64>) -> Vec<f64> {
@@ -32,7 +23,7 @@ fn residualize(y: &[f64], w: &DMatrix<f64>) -> Vec<f64> {
 
 fn susie_pip(g: &DMatrix<f64>, y: &[f64]) -> Vec<f64> {
     let (n, p) = g.shape();
-    let xs = standardize_cols(g);
+    let xs = g.scale_columns();
     let ym = y.iter().sum::<f64>() / n as f64;
     let ysd = (y.iter().map(|v| (v - ym).powi(2)).sum::<f64>() / n as f64).sqrt();
     let yv: Vec<f32> = y.iter().map(|v| ((v - ym) / ysd) as f32).collect();

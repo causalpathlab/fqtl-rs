@@ -1,8 +1,8 @@
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
 use super::susie_util::{kl_categorical_uniform, pip_from_alpha};
-use super::traits::{ComponentVariational, VariationalDistribution};
+use super::traits::VariationalDistribution;
 use super::variational_susie::smoothed_sigmoid;
 
 /// Bi-directional Susie (Sum of Single Effects) variational distribution.
@@ -27,8 +27,6 @@ pub struct BiSusieVar {
     beta_mean: Tensor,
     /// Effect size log-stds per component, shape (L, P, K)
     beta_ln_std: Tensor,
-    /// Number of components L
-    num_components: usize,
     /// Number of real predictors P (excluding null)
     num_predictors: usize,
     /// Number of outcomes K
@@ -105,7 +103,6 @@ impl BiSusieVar {
             logits_outcome,
             beta_mean,
             beta_ln_std,
-            num_components,
             num_predictors,
             num_outcomes,
             has_null,
@@ -150,34 +147,6 @@ impl BiSusieVar {
         pip_from_alpha(&self.alpha_joint()?)
     }
 
-    pub fn beta_mean(&self) -> &Tensor {
-        &self.beta_mean
-    }
-
-    pub fn beta_std(&self) -> Result<Tensor> {
-        self.beta_ln_std.exp()
-    }
-
-    pub fn device(&self) -> &Device {
-        self.logits_predictor.device()
-    }
-
-    pub fn dtype(&self) -> DType {
-        self.logits_predictor.dtype()
-    }
-
-    pub fn num_components(&self) -> usize {
-        self.num_components
-    }
-
-    pub fn num_predictors(&self) -> usize {
-        self.num_predictors
-    }
-
-    pub fn num_outcomes(&self) -> usize {
-        self.num_outcomes
-    }
-
     /// E[θ[p,k]] = Σ_l α_p[l,p] * π_k[l,k] * μ[l,p,k]
     pub fn theta_mean(&self) -> Result<Tensor> {
         let joint = self.alpha_joint()?;
@@ -208,21 +177,6 @@ impl BiSusieVar {
     }
 }
 
-impl ComponentVariational for BiSusieVar {
-    fn alpha(&self) -> Result<Tensor> {
-        self.alpha_joint()
-    }
-    fn beta_mean(&self) -> Result<Tensor> {
-        Ok(self.beta_mean.clone())
-    }
-    fn beta_std(&self) -> Result<Tensor> {
-        self.beta_std()
-    }
-    fn num_components(&self) -> usize {
-        self.num_components
-    }
-}
-
 impl VariationalDistribution for BiSusieVar {
     fn mean(&self) -> Result<Tensor> {
         self.theta_mean()
@@ -248,6 +202,7 @@ impl VariationalDistribution for BiSusieVar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::{DType, Device};
     use candle_nn::{VarBuilder, VarMap};
 
     #[test]

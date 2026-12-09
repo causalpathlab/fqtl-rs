@@ -1,7 +1,7 @@
 use crate::candle_util::candle_core::{DType, Device, Tensor};
 use crate::candle_util::candle_nn::{AdamW, VarBuilder, VarMap};
 use crate::candle_util::sgvb::{
-    samples_local_reparam_loss, FixedGaussianPrior, GaussianRegressionSGVB, RssLikelihood, RssSvd,
+    samples_local_reparam_loss, FixedGaussianPrior, GaussianRegressionSGVB, RssLikelihood,
     SGVBConfig,
 };
 use crate::matrix_util::traits::ConvertMatOps;
@@ -13,6 +13,7 @@ use super::config::{BlockFitResultDetailed, FitConfig, PriorFitResult};
 use super::models::{GeneticModel, GeneticModelSpec};
 use super::training::run_sgvb_loop;
 use crate::summary_stats::common::RssParams;
+use crate::summary_stats::rss_svd::RssSvdNal;
 
 /// Fit a fine-mapping model for a single LD block using RSS likelihood.
 ///
@@ -32,62 +33,30 @@ pub fn fit_block_rss(
     let p = x_block.ncols();
     let k = z_block.ncols();
 
-    let x_tensor = x_block.to_tensor(device)?;
-    let mut z_tensor = z_block.to_tensor(device)?;
-
-    let svd = RssSvd::from_genotypes(&x_tensor, rss.max_rank, rss.lambda, device)?;
-    let x_design = svd.x_design().clone();
+    let svd = RssSvdNal::from_genotypes(x_block, rss.max_rank, rss.lambda)?;
+    let x_design = svd.x_design().to_tensor(device)?.contiguous()?;
     let kk = svd.effective_rank();
 
     info!(
         "  RSS block: p={}, K={}, T={}, λ={:.2e}, σ²_inf={:.2e}",
-        p,
-        kk,
-        k,
-        svd.lambda(),
-        config.sigma2_inf,
+        p, kk, k, rss.lambda, config.sigma2_inf,
     );
 
-    // Local LDSC intercept estimation and z-score rescaling
-    if rss.ldsc_intercept && kk > 2 {
-        let vt = svd.v_mat().t()?;
-        let vt_z = vt.matmul(&z_tensor)?;
-
-        let d_vals: Vec<f32> = svd.singular_values().to_vec1()?;
-        let d_sq: Vec<f32> = d_vals.iter().map(|&d| d * d).collect();
-
-        let vt_z_data: Vec<f32> = vt_z.flatten_all()?.to_vec1()?;
-        let y_raw: Vec<Vec<f32>> = (0..kk)
-            .map(|kk_i| (0..k).map(|tt| vt_z_data[kk_i * k + tt]).collect())
-            .collect();
-
-        let (intercepts, slopes) = RssSvd::estimate_ldsc_intercept(&d_sq, &y_raw, k);
-
-        for tt in 0..k {
-            if intercepts[tt] > 1.01 || slopes[tt].abs() > 0.01 {
-                info!(
-                    "    LDSC trait {}: intercept={:.3}, slope(h)={:.4}",
-                    tt, intercepts[tt], slopes[tt],
-                );
-            }
-        }
-
-        let any_inflated = intercepts.iter().any(|&a| a > 1.0 + 1e-6);
-        if any_inflated {
-            let scale: Vec<f32> = intercepts.iter().map(|&a| 1.0 / a.sqrt()).collect();
-            let scale_tensor =
-                Tensor::from_vec(scale, (1, k), z_tensor.device())?.to_dtype(z_tensor.dtype())?;
-            z_tensor = z_tensor.broadcast_mul(&scale_tensor)?;
-        }
-    }
-
-    let y_tilde = svd.project_zscores(&z_tensor)?;
+    // Local LDSC intercept correction, then projection into the eigenspace
+    let y_tilde = svd
+        .project_zscores_ldsc(z_block, rss.ldsc_intercept)
+        .to_tensor(device)?
+        .contiguous()?;
     let rss_lik = RssLikelihood::from_projected(y_tilde);
     let mut results: Vec<PriorFitResult> = Vec::new();
 
     let intercept_design: Option<Tensor> = if config.sigma2_inf > 0.0 {
-        let ones_p = Tensor::ones((p, 1), x_design.dtype(), device)?;
-        Some(svd.project_zscores(&ones_p)?)
+        let ones_p = DMatrix::<f32>::from_element(p, 1, 1.0);
+        Some(
+            svd.project_zscores(&ones_p)
+                .to_tensor(device)?
+                .contiguous()?,
+        )
     } else {
         None
     };

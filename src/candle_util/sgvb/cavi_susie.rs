@@ -62,36 +62,6 @@ pub struct CaviSusieResult {
 }
 
 impl CaviSusieResult {
-    /// Convert alpha to a candle Tensor of shape (L, p).
-    pub fn alpha_tensor(&self, device: &Device) -> Result<Tensor> {
-        let l = self.alpha.len();
-        let p = self.alpha[0].len();
-        let flat: Vec<f32> = self
-            .alpha
-            .iter()
-            .flat_map(|row| row.iter().map(|&v| v as f32))
-            .collect();
-        Ok(Tensor::from_vec(flat, (l, p), device)?)
-    }
-
-    /// Convert mu to a candle Tensor of shape (L, p).
-    pub fn mu_tensor(&self, device: &Device) -> Result<Tensor> {
-        let l = self.mu.len();
-        let p = self.mu[0].len();
-        let flat: Vec<f32> = self
-            .mu
-            .iter()
-            .flat_map(|row| row.iter().map(|&v| v as f32))
-            .collect();
-        Ok(Tensor::from_vec(flat, (l, p), device)?)
-    }
-
-    /// Convert pip to a candle Tensor of shape (p,).
-    pub fn pip_tensor(&self, device: &Device) -> Result<Tensor> {
-        let flat: Vec<f32> = self.pip.iter().map(|&v| v as f32).collect();
-        Ok(Tensor::from_vec(flat, self.pip.len(), device)?)
-    }
-
     /// Compute posterior mean of beta: E[β] = Σ_l (α_l ⊙ μ_l), shape (p,).
     pub fn beta_mean(&self) -> Vec<f64> {
         let p = self.pip.len();
@@ -192,15 +162,8 @@ pub fn cavi_susie(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<Ca
             }
 
             // Softmax: α_l = softmax(log_bf)
-            let max_bf = log_bf.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let mut sum_exp = 0.0f64;
-            for (j, &lbf) in log_bf.iter().enumerate() {
-                alpha[ll][j] = (lbf - max_bf).exp();
-                sum_exp += alpha[ll][j];
-            }
-            for a in alpha[ll].iter_mut().take(p) {
-                *a /= sum_exp;
-            }
+            alpha[ll] =
+                crate::stats::normalize_log_weights(&log_bf).unwrap_or_else(|| vec![f64::NAN; p]);
 
             // Update fitted
             for j in 0..p {
@@ -243,7 +206,7 @@ pub fn cavi_susie(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<Ca
         elbo_trace.push(elbo);
 
         if iter % 10 == 0 || iter == params.max_iter - 1 {
-            let pip = compute_pip(&alpha, p);
+            let pip = crate::stats::pip(&alpha, p);
             let mut top: Vec<(usize, f64)> = pip.iter().enumerate().map(|(j, &v)| (j, v)).collect();
             top.sort_by(|a, b| b.1.total_cmp(&a.1));
             let top_str: Vec<String> = top
@@ -271,7 +234,7 @@ pub fn cavi_susie(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<Ca
         prev_elbo = elbo;
     }
 
-    let pip = compute_pip(&alpha, p);
+    let pip = crate::stats::pip(&alpha, p);
     let intercept = y_mean;
 
     Ok(CaviSusieResult {
@@ -283,19 +246,6 @@ pub fn cavi_susie(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<Ca
         intercept,
         elbo_trace,
     })
-}
-
-/// Compute PIP = 1 - Π_l(1 - α_l) for each feature.
-pub(crate) fn compute_pip(alpha: &[Vec<f64>], p: usize) -> Vec<f64> {
-    let mut pip = vec![0.0f64; p];
-    for j in 0..p {
-        let mut log_one_minus = 0.0f64;
-        for al in alpha {
-            log_one_minus += (1.0 - al[j]).max(1e-15).ln();
-        }
-        pip[j] = 1.0 - log_one_minus.exp();
-    }
-    pip
 }
 
 /// Compute ELBO for CAVI SuSiE.
@@ -354,116 +304,4 @@ fn compute_elbo_cavi(
     }
 
     Ok(ell - kl)
-}
-
-/// Write CAVI SuSiE results to parquet in melted format compatible with existing output.
-pub fn write_cavi_result_parquet(
-    result: &CaviSusieResult,
-    file_path: &str,
-    feature_names: Option<&[Box<str>]>,
-) -> Result<()> {
-    use parquet::basic::{Compression, ConvertedType, Type as ParquetType, ZstdLevel};
-    use parquet::data_type::{ByteArray, ByteArrayType, FloatType};
-    use parquet::file::properties::WriterProperties;
-    use parquet::file::writer::SerializedFileWriter;
-    use parquet::schema::types::Type;
-    use std::fs::File;
-    use std::sync::Arc;
-
-    let p = result.pip.len();
-    let beta = result.beta_mean();
-
-    // Build row names
-    let rows: Vec<ByteArray> = (0..p)
-        .map(|j| {
-            if let Some(names) = feature_names {
-                ByteArray::from(names[j].as_ref())
-            } else {
-                ByteArray::from(j.to_string().as_bytes())
-            }
-        })
-        .collect();
-
-    // Column name (single output "0")
-    let cols: Vec<ByteArray> = (0..p).map(|_| ByteArray::from("0".as_bytes())).collect();
-
-    // Value columns
-    let mean_vals: Vec<f32> = beta.iter().map(|&v| v as f32).collect();
-    let pip_vals: Vec<f32> = result.pip.iter().map(|&v| v as f32).collect();
-
-    let schema = Arc::new(
-        Type::group_type_builder("CaviSusie")
-            .with_fields(vec![
-                Arc::new(
-                    Type::primitive_type_builder("row", ParquetType::BYTE_ARRAY)
-                        .with_repetition(parquet::basic::Repetition::REQUIRED)
-                        .with_converted_type(ConvertedType::UTF8)
-                        .build()?,
-                ),
-                Arc::new(
-                    Type::primitive_type_builder("column", ParquetType::BYTE_ARRAY)
-                        .with_repetition(parquet::basic::Repetition::REQUIRED)
-                        .with_converted_type(ConvertedType::UTF8)
-                        .build()?,
-                ),
-                Arc::new(
-                    Type::primitive_type_builder("mean", ParquetType::FLOAT)
-                        .with_repetition(parquet::basic::Repetition::REQUIRED)
-                        .build()?,
-                ),
-                Arc::new(
-                    Type::primitive_type_builder("pip", ParquetType::FLOAT)
-                        .with_repetition(parquet::basic::Repetition::REQUIRED)
-                        .build()?,
-                ),
-            ])
-            .build()?,
-    );
-
-    let file = File::create(file_path)?;
-    let zstd_level = ZstdLevel::try_new(5)?;
-    let props = Arc::new(
-        WriterProperties::builder()
-            .set_compression(Compression::ZSTD(zstd_level))
-            .build(),
-    );
-    let mut writer = SerializedFileWriter::new(file, schema, props)?;
-    let mut row_group = writer.next_row_group()?;
-
-    // Write row names
-    if let Some(mut col_writer) = row_group.next_column()? {
-        col_writer
-            .typed::<ByteArrayType>()
-            .write_batch(&rows, None, None)?;
-        col_writer.close()?;
-    }
-
-    // Write column names
-    if let Some(mut col_writer) = row_group.next_column()? {
-        col_writer
-            .typed::<ByteArrayType>()
-            .write_batch(&cols, None, None)?;
-        col_writer.close()?;
-    }
-
-    // Write mean values
-    if let Some(mut col_writer) = row_group.next_column()? {
-        col_writer
-            .typed::<FloatType>()
-            .write_batch(&mean_vals, None, None)?;
-        col_writer.close()?;
-    }
-
-    // Write pip values
-    if let Some(mut col_writer) = row_group.next_column()? {
-        col_writer
-            .typed::<FloatType>()
-            .write_batch(&pip_vals, None, None)?;
-        col_writer.close()?;
-    }
-
-    row_group.close()?;
-    writer.close()?;
-
-    Ok(())
 }

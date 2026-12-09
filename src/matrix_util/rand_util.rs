@@ -1,6 +1,6 @@
 //! Deterministic, thread-order-independent random sampling.
 //!
-//! The `SampleOps` samplers (`rnorm` / `runif` / `rgamma`) historically fed
+//! The `SampleOps` samplers historically fed
 //! `rand::rng()` (OS entropy) through `into_par_iter().map_init(...)`, which is
 //! doubly non-reproducible: the RNG is unseeded, and rayon's work-stealing
 //! assigns flat indices to thread-local RNGs in a scheduling-dependent order,
@@ -32,20 +32,6 @@ pub fn mix_seed(base: u64, salt: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
-}
-
-/// Base seed mixed with the FNV-1a hash of `name`, giving a stable, portable
-/// sub-stream seed keyed by a string identity. Distinct names yield distinct
-/// (well-separated) streams automatically, so callers do not have to hand-
-/// assign disjoint integer salts.
-#[inline]
-pub fn name_seed(base: u64, name: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a offset basis
-    for &b in name.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3); // FNV-1a prime
-    }
-    mix_seed(base, h)
 }
 
 /// Draw `n` i.i.d. `f32` samples from `dist`, deterministically given `seed`
@@ -95,12 +81,6 @@ where
 #[inline]
 pub fn entropy_seed() -> u64 {
     rand::rng().random()
-}
-
-/// `n` draws from `N(0, stdev²)` under `seed`, as `f32`.
-pub fn normal_f32_seeded(n: usize, stdev: f32, seed: u64) -> Vec<f32> {
-    let dist = rand_distr::Normal::new(0.0f32, stdev).expect("finite stdev");
-    collect_f32_seeded(n, dist, seed)
 }
 
 #[cfg(test)]

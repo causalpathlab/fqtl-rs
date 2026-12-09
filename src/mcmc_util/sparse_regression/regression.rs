@@ -42,7 +42,7 @@ pub(crate) struct RegressionState {
 
 impl<'a, P> McmcModel for RegressionModel<'a, P>
 where
-    P: ComponentPrior<Inclusion = DVector<f32>, Effect = DVector<f32>, Theta = DVector<f32>>,
+    P: ComponentPrior<Inclusion = DVector<f32>>,
 {
     type State = RegressionState;
     type Sample = SparseSample;
@@ -156,7 +156,6 @@ where
             alphas: state.alphas.clone(),
             betas: state.betas.clone(),
             sigma2_eps: state.sigma2_eps,
-            effect_var: state.effect_var,
         }
     }
 
@@ -166,13 +165,11 @@ where
         let pip = compute_pip(&samples, p);
         let posterior_mean_beta = compute_posterior_mean_beta(&samples, p);
         let sigma2_eps_mean = samples.iter().map(|s| s.sigma2_eps).sum::<f32>() / t;
-        let effect_var_mean = samples.iter().map(|s| s.effect_var).sum::<f32>() / t;
         SparseResult {
             samples,
             pip,
             posterior_mean_beta,
             sigma2_eps_mean,
-            effect_var_mean,
         }
     }
 }
@@ -187,7 +184,7 @@ pub fn mcmc_sparse_regression<P>(
     reg: &RegressionConfig,
 ) -> SparseResult
 where
-    P: ComponentPrior<Inclusion = DVector<f32>, Effect = DVector<f32>, Theta = DVector<f32>>,
+    P: ComponentPrior<Inclusion = DVector<f32>>,
 {
     let model = RegressionModel {
         x,

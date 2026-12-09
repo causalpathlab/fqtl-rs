@@ -1,5 +1,4 @@
 use anyhow::Result;
-use log::info;
 use nalgebra::DMatrix;
 
 use crate::summary_stats::common::{BlockFitResult, RssBlockFitter, RssParams};
@@ -37,24 +36,9 @@ impl RssBlockFitter for McmcSampler {
 
         // RSS SVD projection into eigenspace
         let svd = RssSvdNal::from_genotypes(x_block, rss_params.max_rank, rss_params.lambda)?;
-        let kk = svd.effective_rank();
 
-        // LDSC intercept correction (in-place)
-        let mut z_block = z_block.clone();
-        if rss_params.ldsc_intercept && kk > 2 {
-            let (intercepts, slopes) = svd.ldsc_correct_zscores_inplace(&mut z_block);
-            for tt in 0..t {
-                if intercepts[tt] > 1.01 || slopes[tt].abs() > 0.01 {
-                    info!(
-                        "    LDSC trait {}: intercept={:.3}, slope(h)={:.4}",
-                        tt, intercepts[tt], slopes[tt],
-                    );
-                }
-            }
-        }
-
-        // Project into eigenspace
-        let y_tilde = svd.project_zscores(&z_block);
+        // LDSC intercept correction, then projection into the eigenspace
+        let y_tilde = svd.project_zscores_ldsc(z_block, rss_params.ldsc_intercept);
         let x_tilde = svd.x_design();
 
         let reg = RegressionConfig {

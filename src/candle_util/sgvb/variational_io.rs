@@ -1,4 +1,3 @@
-use crate::matrix_util::traits::IoOps;
 use anyhow::Result;
 use candle_core::Tensor;
 use parquet::basic::{Compression, ConvertedType, Type as ParquetType, ZstdLevel};
@@ -7,7 +6,6 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::Type;
 use std::fs::File;
-use std::path::Path;
 use std::sync::Arc;
 
 use super::traits::VariationalDistribution;
@@ -18,18 +16,6 @@ use super::traits::VariationalDistribution;
 
 /// Trait for outputting variational distribution parameters.
 pub trait VariationalOutput {
-    /// Write mean parameters to file (format detected from extension).
-    fn write_mean(&self, path: &str) -> Result<()>;
-
-    /// Write variance parameters to file.
-    fn write_var(&self, path: &str) -> Result<()>;
-
-    /// Write standard deviation parameters to file.
-    fn write_std(&self, path: &str) -> Result<()>;
-
-    /// Write all standard outputs with a header prefix.
-    fn write_all(&self, header: &str) -> Result<()>;
-
     /// Write to parquet in melted (long) format with row/column names.
     fn to_melted_parquet(
         &self,
@@ -37,69 +23,11 @@ pub trait VariationalOutput {
         row_names: (Option<&[Box<str>]>, Option<&str>),
         column_names: (Option<&[Box<str>]>, Option<&str>),
     ) -> Result<()>;
-
-    /// Write to parquet with default names
-    fn to_parquet(&self, file_path: &str) -> Result<()> {
-        self.to_melted_parquet(file_path, (None, None), (None, None))
-    }
-}
-
-/// Extended output trait for sparse variational distributions (e.g., Susie).
-pub trait SparseVariationalOutput: VariationalOutput {
-    /// Write posterior inclusion probabilities to file.
-    fn write_pip(&self, path: &str) -> Result<()>;
-
-    /// Write component selection probabilities (alpha) to file.
-    fn write_alpha(&self, path: &str) -> Result<()>;
-
-    /// Write all outputs including sparse-specific ones.
-    fn write_all_sparse(&self, header: &str) -> Result<()>;
-
-    /// Write to parquet in melted format (delegates to to_melted_parquet).
-    fn to_parquet_sparse(
-        &self,
-        file_path: &str,
-        row_names: Option<&[Box<str>]>,
-        column_names: Option<&[Box<str>]>,
-    ) -> Result<()> {
-        self.to_melted_parquet(file_path, (row_names, None), (column_names, None))
-    }
 }
 
 //
 // Helper functions
 //
-
-fn get_format_ext(path: &Path) -> String {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let name_lower = name.to_lowercase();
-    if name_lower.ends_with(".gz") {
-        let stem = &name[..name.len() - 3];
-        Path::new(stem)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase()
-    } else {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase()
-    }
-}
-
-fn write_tensor(tensor: &Tensor, path: &str) -> Result<()> {
-    let path = Path::new(path);
-    let ext = get_format_ext(path);
-    let tensor = tensor.to_device(&candle_core::Device::Cpu)?;
-
-    match ext.as_str() {
-        "csv" => tensor.to_csv(path.to_str().unwrap())?,
-        "parquet" | "pq" => tensor.to_parquet(path.to_str().unwrap())?,
-        _ => tensor.to_tsv(path.to_str().unwrap())?,
-    }
-    Ok(())
-}
 
 fn melt_tensor(tensor: &Tensor) -> Result<(Vec<f32>, Vec<usize>, Vec<usize>)> {
     let tensor = tensor.to_device(&candle_core::Device::Cpu)?;
@@ -211,23 +139,6 @@ fn write_melted_parquet(
 //
 
 impl VariationalOutput for super::GaussianVar {
-    fn write_mean(&self, path: &str) -> Result<()> {
-        write_tensor(&VariationalDistribution::mean(self)?, path)
-    }
-
-    fn write_var(&self, path: &str) -> Result<()> {
-        write_tensor(&VariationalDistribution::var(self)?, path)
-    }
-
-    fn write_std(&self, path: &str) -> Result<()> {
-        write_tensor(&self.std()?, path)
-    }
-
-    fn write_all(&self, header: &str) -> Result<()> {
-        self.write_mean(&format!("{}.mean.gz", header))?;
-        self.write_std(&format!("{}.std.gz", header))
-    }
-
     fn to_melted_parquet(
         &self,
         file_path: &str,
@@ -260,23 +171,6 @@ impl VariationalOutput for super::GaussianVar {
 //
 
 impl VariationalOutput for super::SusieVar {
-    fn write_mean(&self, path: &str) -> Result<()> {
-        write_tensor(&self.theta_mean()?, path)
-    }
-
-    fn write_var(&self, path: &str) -> Result<()> {
-        write_tensor(&VariationalDistribution::var(self)?, path)
-    }
-
-    fn write_std(&self, path: &str) -> Result<()> {
-        write_tensor(&VariationalDistribution::var(self)?.sqrt()?, path)
-    }
-
-    fn write_all(&self, header: &str) -> Result<()> {
-        self.write_mean(&format!("{}.mean.gz", header))?;
-        self.write_std(&format!("{}.std.gz", header))
-    }
-
     fn to_melted_parquet(
         &self,
         file_path: &str,
@@ -306,47 +200,7 @@ impl VariationalOutput for super::SusieVar {
     }
 }
 
-impl SparseVariationalOutput for super::SusieVar {
-    fn write_pip(&self, path: &str) -> Result<()> {
-        write_tensor(&self.pip()?, path)
-    }
-
-    fn write_alpha(&self, path: &str) -> Result<()> {
-        let alpha = self.alpha()?;
-        let dims = alpha.dims();
-        if dims.len() == 3 {
-            let (l, p, k) = (dims[0], dims[1], dims[2]);
-            write_tensor(&alpha.reshape((l * p, k))?, path)
-        } else {
-            write_tensor(&alpha, path)
-        }
-    }
-
-    fn write_all_sparse(&self, header: &str) -> Result<()> {
-        self.write_all(header)?;
-        self.write_pip(&format!("{}.pip.gz", header))?;
-        self.write_alpha(&format!("{}.alpha.gz", header))
-    }
-}
-
 impl VariationalOutput for super::BiSusieVar {
-    fn write_mean(&self, path: &str) -> Result<()> {
-        write_tensor(&self.theta_mean()?, path)
-    }
-
-    fn write_var(&self, path: &str) -> Result<()> {
-        write_tensor(&VariationalDistribution::var(self)?, path)
-    }
-
-    fn write_std(&self, path: &str) -> Result<()> {
-        write_tensor(&VariationalDistribution::var(self)?.sqrt()?, path)
-    }
-
-    fn write_all(&self, header: &str) -> Result<()> {
-        self.write_mean(&format!("{}.mean.gz", header))?;
-        self.write_std(&format!("{}.std.gz", header))
-    }
-
     fn to_melted_parquet(
         &self,
         file_path: &str,
@@ -376,29 +230,6 @@ impl VariationalOutput for super::BiSusieVar {
     }
 }
 
-impl SparseVariationalOutput for super::BiSusieVar {
-    fn write_pip(&self, path: &str) -> Result<()> {
-        write_tensor(&self.pip()?, path)
-    }
-
-    fn write_alpha(&self, path: &str) -> Result<()> {
-        let alpha = self.alpha_joint()?;
-        let dims = alpha.dims();
-        if dims.len() == 3 {
-            let (l, p, k) = (dims[0], dims[1], dims[2]);
-            write_tensor(&alpha.reshape((l * p, k))?, path)
-        } else {
-            write_tensor(&alpha, path)
-        }
-    }
-
-    fn write_all_sparse(&self, header: &str) -> Result<()> {
-        self.write_all(header)?;
-        self.write_pip(&format!("{}.pip.gz", header))?;
-        self.write_alpha(&format!("{}.alpha.gz", header))
-    }
-}
-
 //
 // Tests
 //
@@ -409,48 +240,6 @@ mod tests {
     use candle_core::{DType, Device};
     use candle_nn::{VarBuilder, VarMap};
     use tempfile::tempdir;
-
-    #[test]
-    fn test_gaussian_var_output() -> Result<()> {
-        let varmap = VarMap::new();
-        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
-        let gaussian = super::super::GaussianVar::new(vb, 10, 3)?;
-
-        let dir = tempdir()?;
-        let header = dir.path().join("test_gaussian");
-        gaussian.write_all(header.to_str().unwrap())?;
-
-        assert!(dir.path().join("test_gaussian.mean.gz").exists());
-        assert!(dir.path().join("test_gaussian.std.gz").exists());
-
-        let pq_path = dir.path().join("test_gaussian.parquet");
-        gaussian.to_parquet(pq_path.to_str().unwrap())?;
-        assert!(pq_path.exists());
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_susie_var_output() -> Result<()> {
-        let varmap = VarMap::new();
-        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
-        let susie = super::super::SusieVar::new(vb, 3, 10, 2)?;
-
-        let dir = tempdir()?;
-        let header = dir.path().join("test_susie");
-        susie.write_all_sparse(header.to_str().unwrap())?;
-
-        assert!(dir.path().join("test_susie.mean.gz").exists());
-        assert!(dir.path().join("test_susie.std.gz").exists());
-        assert!(dir.path().join("test_susie.pip.gz").exists());
-        assert!(dir.path().join("test_susie.alpha.gz").exists());
-
-        let pq_path = dir.path().join("test_susie.parquet");
-        susie.to_parquet(pq_path.to_str().unwrap())?;
-        assert!(pq_path.exists());
-
-        Ok(())
-    }
 
     #[test]
     fn test_parquet_with_names() -> Result<()> {

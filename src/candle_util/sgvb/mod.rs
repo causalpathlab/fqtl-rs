@@ -19,19 +19,19 @@ pub use composite_model::{
 pub use gaussian_prior::{FixedGaussianPrior, GaussianPrior, MixtureGaussianPrior, PriorKind};
 pub use likelihood::{
     lgamma_approx, FixedGaussianLikelihood, GaussianLikelihood, NegativeBinomialLikelihood,
-    OffsetPoissonLikelihood, PoissonLikelihood, RssLikelihood, RssSvd, WeightedGaussianLikelihood,
+    PoissonLikelihood, RssLikelihood, WeightedGaussianLikelihood,
 };
-pub use regression_linear::{GaussianRegressionSGVB, RegressionSGVB, SusieRegressionSGVB};
+pub use regression_linear::{GaussianRegressionSGVB, RegressionSGVB};
 pub use sgvb_util::{
     antithetic_epsilon, generic_local_reparam_loss, local_reparam_loss, SGVBConfig,
 };
 pub use susie_util::pip_from_alpha;
 pub use traits::{
-    AnalyticalKL, BlackBoxLikelihood, ComponentVariational, IndependentGateVariational,
-    LocalReparamModel, LocalReparamSample, Prior, VariationalDistribution,
+    AnalyticalKL, BlackBoxLikelihood, IndependentGateVariational, LocalReparamModel,
+    LocalReparamSample, Prior, VariationalDistribution,
 };
 pub use variational_bisusie::BiSusieVar;
 pub use variational_gaussian::GaussianVar;
-pub use variational_io::{SparseVariationalOutput, VariationalOutput};
+pub use variational_io::VariationalOutput;
 pub use variational_spike_slab::SpikeSlabVar;
 pub use variational_susie::SusieVar;

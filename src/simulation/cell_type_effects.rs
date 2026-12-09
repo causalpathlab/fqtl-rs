@@ -1,10 +1,9 @@
-use crate::matrix_util::traits::MatOps;
 use anyhow::Result;
 use log::info;
 use nalgebra::DMatrix;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
-use rand_distr::{Distribution, Gamma, Normal};
+use rand_distr::{Distribution, Normal};
 
 /// Cell type-specific genetic effects with hybrid shared/independent model
 #[derive(Debug, Clone)]
@@ -24,65 +23,6 @@ pub struct CellTypeGeneticEffects {
 
     /// Number of cell types
     pub num_cell_types: usize,
-}
-
-/// Sample cell type fractions for each individual using Dirichlet distribution
-///
-/// # Arguments
-/// * `num_individuals` - Number of individuals
-/// * `num_cell_types` - Number of cell types (K)
-/// * `alpha` - Dirichlet concentration parameters (length K or 1 for symmetric)
-/// * `seed` - Random seed
-///
-/// # Returns
-/// N × K matrix where each row sums to 1 (cell type fractions per individual)
-///
-/// # Model
-/// π_i ~ Dirichlet(α) for i = 1,...,N
-pub fn sample_cell_type_fractions(
-    num_individuals: usize,
-    num_cell_types: usize,
-    alpha: &[f32],
-    seed: u64,
-) -> Result<DMatrix<f32>> {
-    info!(
-        "Sampling cell type fractions: {} individuals, {} cell types",
-        num_individuals, num_cell_types
-    );
-
-    // Validate alpha
-    if alpha.is_empty() || (alpha.len() != 1 && alpha.len() != num_cell_types) {
-        anyhow::bail!(
-            "Alpha must have length 1 (symmetric) or {} (per cell type), got {}",
-            num_cell_types,
-            alpha.len()
-        );
-    }
-
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-
-    // Sample from Dirichlet by sampling Gamma and normalizing
-    // If X_i ~ Gamma(α_i, 1), then X_i / Σ_j X_j ~ Dirichlet(α)
-    let alphas: Vec<f32> = if alpha.len() == 1 {
-        vec![alpha[0]; num_cell_types]
-    } else {
-        alpha.to_vec()
-    };
-
-    let gamma_dists: Vec<Gamma<f64>> = alphas
-        .iter()
-        .map(|&a| Gamma::new(a as f64, 1.0).unwrap())
-        .collect();
-
-    let gamma_samples = DMatrix::from_fn(num_individuals, num_cell_types, |_, j| {
-        gamma_dists[j].sample(&mut rng) as f32
-    });
-
-    // Normalize rows to sum to 1 using matrix-util trait
-    let fractions = gamma_samples.sum_to_one_rows();
-
-    info!("Successfully sampled cell type fractions");
-    Ok(fractions)
 }
 
 /// Select causal variants and sample cell type-specific genetic effects
@@ -305,30 +245,6 @@ pub fn compute_genetic_values(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_sample_cell_type_fractions() {
-        let fractions = sample_cell_type_fractions(100, 5, &[1.0], 42).unwrap();
-
-        assert_eq!(fractions.nrows(), 100);
-        assert_eq!(fractions.ncols(), 5);
-
-        // Check rows sum to 1
-        for i in 0..100 {
-            let sum: f32 = fractions.row(i).iter().sum();
-            assert!((sum - 1.0).abs() < 1e-5);
-        }
-    }
-
-    #[test]
-    fn test_fractions_deterministic_with_seed() {
-        let f1 = sample_cell_type_fractions(50, 3, &[1.0], 42).unwrap();
-        let f2 = sample_cell_type_fractions(50, 3, &[1.0], 42).unwrap();
-        assert_eq!(f1, f2);
-
-        let f3 = sample_cell_type_fractions(50, 3, &[1.0], 999).unwrap();
-        assert_ne!(f1, f3);
-    }
 
     #[test]
     fn test_shared_causal_only() {

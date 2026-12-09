@@ -1,0 +1,85 @@
+# Conventions
+
+Rules for names, files and outputs in `fqtl-rs`. The 0.2 refactor brings the
+existing code in line with them; new code follows them from the start.
+
+## Library layout
+
+- Fine-mapping methods are peers at the top level: `natto`, `susie`,
+  `regression`. The inference engines they run on live under `engine`
+  (`engine::sgvb`, `engine::mcmc`), so an algorithm is a flag of a method, not a
+  module beside it.
+- Shared numerical helpers (PIP, credible sets, log-weight normalization,
+  sigmoid, standardization) live in `stats` and exist once. Before writing a
+  helper, look there.
+- Lower layers never import higher ones: `io`, `genomics`, `linalg` and `stats`
+  do not import methods or `simulation`.
+- The library does not depend on `clap`. Argument structs and value enums live
+  in the binary (`src/cli/`) and convert into library types with `From`.
+
+## Names
+
+| Kind | Rule |
+|---|---|
+| Modules | snake_case nouns named for their subject (`plink`, `annotations`, `pip`). Never `util`/`utils`; no two modules share a name. |
+| Settings types | `*Params` in the library; `*Args` only for clap structs in the binary. Results are `*Result`. |
+| Acronyms | Written as words: `SgvbParams`, `RssSvd`, `LdBlock`, `CaviSusieParams`, `McmcParams`. |
+| Fields | Counts `num_*`; variances `*_var`; `max_iter`, `tol`, `learning_rate`, `num_mc_samples`, `seed`. |
+| Functions | `read_*` / `write_*` for files, `parse_*` for strings, `simulate_*` for a public simulator, `sample_*` for one random draw, `fit_*` for estimators, `compute_*` for deterministic values. |
+
+## Command line
+
+- Subcommands are `fit-<method>[-<input>]` (`fit-natto`, `fit-susie`,
+  `fit-susie-rss`, `fit-regression`) and a single `sim`.
+- One spelling per idea across every command, with no aliases:
+
+  | Idea | Flag |
+  |---|---|
+  | number of effects L | `-L, --num-components` |
+  | rSVD rank of an LD block | `--ld-rank` |
+  | iterations / tolerance | `--num-iterations`, `--tol` |
+  | learning rate | `--learning-rate` |
+  | Monte Carlo draws | `--num-mc-samples` (MCMC: `--num-mcmc-samples`) |
+  | device | `--device cpu\|cuda\|metal`, `--device-id` |
+  | threads | `--jobs` (every command) |
+  | model / likelihood / prior | `--model` (fine-mapping model), `--likelihood` (regression), `--prior` (prior family) |
+  | input files | no `-file` suffix: `--sumstat`, `--ld-blocks`, `--gff` |
+  | output prefix | `-o, --output` (required) |
+
+- Every choice is a `value_enum`; every flag has help text; every argument group
+  has a `help_heading`.
+
+## Outputs
+
+- Every command writes `{out}.parameters.json` with keys `command`, `version`
+  and `args` (serialized, not `Debug`), plus a method summary where there is one.
+- Fine-mapping methods share one format:
+  - `{out}.results.bed.gz`: `#chr start end snp_id [trait] pip cs
+    posterior_mean posterior_se z_marginal`, then method-specific columns.
+    - `pip` = 1 − Πₗ(1 − αₗⱼ).
+    - `cs` is the credible-set label (`L1`, `L2`, …, or `.`).
+    - `posterior_mean` = Σₗ αₗⱼ bₗⱼ; `posterior_se` =
+      √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − posterior_mean²).
+  - `{out}.credible_sets.tsv.gz`: `[trait] cs snp_id alpha cum_alpha`, one
+    row per member in decreasing α.
+- Other tables are `{out}.<what>.parquet`. The variant column is always
+  `snp_id`.
+- Simulations write `{out}.ground_truth.tsv.gz`, `{out}.pheno.tsv.gz` and
+  `{out}.covar.tsv.gz`, each with an `iid` column.
+
+## Errors and logging
+
+- Return `anyhow::Result`, with `.context()` wherever a file is read.
+- No `unwrap`/`expect`/`assert!` on user input; keep those for internal
+  invariants.
+- Each command logs one start line and one finish line.
+
+## Checks before every commit
+
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Fix warnings; do not silence them with `#[allow]`.

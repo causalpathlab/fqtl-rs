@@ -24,6 +24,7 @@
 
 use crate::causal::rounds::exposed;
 use crate::genotype::GenotypeMatrix;
+use crate::stats::{is_degenerate, mean_sd, standardize};
 use anyhow::{ensure, Result};
 use nalgebra::DMatrix;
 use rand::rngs::StdRng;
@@ -188,24 +189,6 @@ pub struct DosageSim {
     pub vqtl: Vec<usize>,
 }
 
-/// Mean and population standard deviation.
-fn mean_sd(v: &[f64]) -> (f64, f64) {
-    let n = v.len() as f64;
-    let m = v.iter().sum::<f64>() / n;
-    (
-        m,
-        (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n).sqrt(),
-    )
-}
-
-fn standardize(v: &mut [f64]) {
-    let (m, s) = mean_sd(v);
-    let s = if s > 1e-12 { s } else { 1.0 };
-    for x in v.iter_mut() {
-        *x = (*x - m) / s;
-    }
-}
-
 pub fn simulate_dosage_confounded(params: &DosageSimParams) -> Result<DosageSim> {
     let n = params.num_individuals;
     let p = params.num_snps;
@@ -317,7 +300,7 @@ pub fn simulate_dosage_confounded(params: &DosageSimParams) -> Result<DosageSim>
         })
         .collect();
     let (gm, gsd) = mean_sd(&genetic);
-    let gscale = if gsd > 1e-12 && params.h2 > 0.0 {
+    let gscale = if !is_degenerate(gm, gsd) && params.h2 > 0.0 {
         params.h2.sqrt() / gsd
     } else {
         0.0

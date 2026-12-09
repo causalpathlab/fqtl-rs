@@ -1,8 +1,8 @@
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
 use super::susie_util::{kl_categorical_uniform, pip_from_alpha};
-use super::traits::{ComponentVariational, VariationalDistribution};
+use super::traits::VariationalDistribution;
 
 /// Affine-smoothed sigmoid: ε + (1 - 2ε) · σ(x).
 ///
@@ -45,8 +45,6 @@ pub struct SusieVar {
     beta_ln_std: Tensor,
     /// Number of real features (excluding null)
     p: usize,
-    /// Number of components L
-    num_components: usize,
     /// Whether a null position is appended to the softmax
     has_null: bool,
     /// Per-component Bernoulli gate. None = all components always active.
@@ -85,7 +83,7 @@ impl SusieVar {
     ///   mass naturally flows there.
     ///
     /// `alpha()` and `pip()` return only the p real positions; the null mass
-    /// is excluded. Use [`null_mass`] to inspect per-component null absorption.
+    /// is excluded.
     pub fn new_with_null(
         vb: VarBuilder,
         num_components: usize,
@@ -167,7 +165,6 @@ impl SusieVar {
             beta_mean,
             beta_ln_std,
             p,
-            num_components,
             has_null,
             gate,
         })
@@ -237,21 +234,6 @@ impl SusieVar {
         }
     }
 
-    /// Get log effective selection probabilities.
-    ///
-    /// - Ungated: log_softmax(logits, dim=p)
-    /// - Gated: log(π_l) + log_softmax(logits, dim=p)
-    pub fn log_alpha(&self) -> Result<Tensor> {
-        let log_sm = self.log_softmax_alpha()?;
-        match &self.gate {
-            None => Ok(log_sm),
-            Some(_) => {
-                let log_pi = self.component_pi()?.log()?.unsqueeze(1)?.unsqueeze(2)?;
-                log_sm.broadcast_add(&log_pi)
-            }
-        }
-    }
-
     /// Raw softmax selection probabilities for real features (before gating).
     /// Shape (L, p, k). Sums to ≤ 1 over p (< 1 when null absorbs mass).
     fn softmax_alpha(&self) -> Result<Tensor> {
@@ -275,22 +257,6 @@ impl SusieVar {
         candle_nn::ops::log_softmax(&self.logits, 1)
     }
 
-    /// Whether this SusieVar has a null absorber position.
-    pub fn has_null(&self) -> bool {
-        self.has_null
-    }
-
-    /// Per-component probability mass on the null position.
-    ///
-    /// Returns shape (L, k). Panics if `!has_null`.
-    pub fn null_mass(&self) -> Result<Tensor> {
-        assert!(self.has_null, "null_mass called on SusieVar without null");
-        self.log_softmax_full()?
-            .narrow(1, self.p, 1)?
-            .exp()?
-            .squeeze(1) // (L, k)
-    }
-
     /// Get the posterior inclusion probabilities (PIPs) for each feature and output.
     /// PIP_{j,k} = 1 - Π_l (1 - α_{l,j,k})
     ///
@@ -298,37 +264,6 @@ impl SusieVar {
     /// PIPs, shape (p, k)
     pub fn pip(&self) -> Result<Tensor> {
         pip_from_alpha(&self.alpha()?)
-    }
-
-    /// Get effect size means per component.
-    ///
-    /// # Returns
-    /// Effect size means, shape (L, p, k)
-    pub fn beta_mean(&self) -> &Tensor {
-        &self.beta_mean
-    }
-
-    /// Get effect size standard deviations per component.
-    ///
-    /// # Returns
-    /// Effect size stds, shape (L, p, k)
-    pub fn beta_std(&self) -> Result<Tensor> {
-        self.beta_ln_std.exp()
-    }
-
-    /// Get the device of the parameters.
-    pub fn device(&self) -> &Device {
-        self.logits.device()
-    }
-
-    /// Get the dtype of the parameters.
-    pub fn dtype(&self) -> DType {
-        self.logits.dtype()
-    }
-
-    /// Get number of components L.
-    pub fn num_components(&self) -> usize {
-        self.num_components
     }
 }
 
@@ -361,21 +296,6 @@ impl VariationalDistribution for SusieVar {
     }
 }
 
-impl ComponentVariational for SusieVar {
-    fn alpha(&self) -> Result<Tensor> {
-        self.alpha()
-    }
-    fn beta_mean(&self) -> Result<Tensor> {
-        Ok(self.beta_mean().clone())
-    }
-    fn beta_std(&self) -> Result<Tensor> {
-        self.beta_std()
-    }
-    fn num_components(&self) -> usize {
-        self.num_components()
-    }
-}
-
 impl SusieVar {
     /// Get the actual mean of θ: E[θ] = Σ_l (α_l ⊙ μ_l)
     ///
@@ -386,39 +306,12 @@ impl SusieVar {
         let theta_l = alpha.broadcast_mul(&self.beta_mean)?; // (L, p, k)
         theta_l.sum(0) // (p, k)
     }
-
-    /// Compute log q(β) for given β samples.
-    ///
-    /// # Arguments
-    /// * `beta` - β samples, shape (S, L, p, k)
-    ///
-    /// # Returns
-    /// Log probability, shape (S,)
-    pub fn log_prob_beta(&self, beta: &Tensor) -> Result<Tensor> {
-        let dtype = beta.dtype();
-        let device = beta.device();
-        // Create scalar constant directly in f32 to avoid Metal F64 conversion issues
-        let ln_2pi =
-            Tensor::new((2.0 * std::f64::consts::PI).ln() as f32, device)?.to_dtype(dtype)?;
-
-        let std = self.beta_ln_std.exp()?;
-        let diff = beta.broadcast_sub(&self.beta_mean)?;
-        let normalized_sq = diff.sqr()?.broadcast_div(&std.sqr()?)?;
-
-        let two_ln_std = (&self.beta_ln_std * 2.0)?;
-        let log_prob_element = (normalized_sq
-            .broadcast_add(&two_ln_std)?
-            .broadcast_add(&ln_2pi)?
-            * (-0.5))?;
-
-        // Sum over L, p, k dimensions -> (S,)
-        log_prob_element.sum(3)?.sum(2)?.sum(1)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::DType;
     use candle_core::Device;
     use candle_nn::{Optimizer, VarBuilder, VarMap};
 

@@ -1,7 +1,9 @@
 //! Nalgebra-only RSS eigenspace projection for summary-statistics fine-mapping.
 //!
-//! This is the CPU-only equivalent of `crate::candle_util::sgvb::RssSvd`, using
-//! `crate::matrix_util::traits::RandomizedAlgs::rsvd` for the randomized SVD.
+//! The one implementation of the RSS eigendecomposition, shared by the SGVB
+//! and MCMC fitters, using `crate::matrix_util::traits::RandomizedAlgs::rsvd`
+//! for the randomized SVD. SGVB converts the design and projected z-scores to
+//! tensors.
 //!
 //! # Model
 //!
@@ -56,11 +58,6 @@ impl RssEigenBasis {
         })
     }
 
-    /// Squared singular values d²_k — the eigenvalues of R.
-    pub fn singular_values_sq(&self) -> Vec<f32> {
-        self.singular_values.iter().map(|&d| d * d).collect()
-    }
-
     /// Apply a ridge λ, consuming the basis.
     pub fn into_svd(self, lambda: f64) -> RssSvdNal {
         let k = self.singular_values.len();
@@ -77,7 +74,6 @@ impl RssEigenBasis {
             d_reg_inv,
             singular_values: self.singular_values,
             v_mat: self.v_mat,
-            lambda,
         }
     }
 }
@@ -92,7 +88,6 @@ pub struct RssSvdNal {
     singular_values: DVector<f32>,
     /// V, shape (p, K)
     v_mat: DMatrix<f32>,
-    lambda: f64,
 }
 
 impl RssSvdNal {
@@ -128,15 +123,6 @@ impl RssSvdNal {
         &self.x_tilde
     }
 
-    /// Take `X̃` by value, dropping `V` with it.
-    ///
-    /// A caller that keeps only the design would otherwise clone a `(K, p)`
-    /// matrix and immediately drop the original alongside `V`, holding three
-    /// copies of the block at the moment it needs one.
-    pub fn into_x_design(self) -> DMatrix<f32> {
-        self.x_tilde
-    }
-
     pub fn singular_values(&self) -> &DVector<f32> {
         &self.singular_values
     }
@@ -147,10 +133,6 @@ impl RssSvdNal {
 
     pub fn v_mat(&self) -> &DMatrix<f32> {
         &self.v_mat
-    }
-
-    pub fn lambda(&self) -> f64 {
-        self.lambda
     }
 
     pub fn effective_rank(&self) -> usize {
@@ -232,6 +214,23 @@ impl RssSvdNal {
 
         let (_intercepts, slopes) = Self::estimate_ldsc_intercept(&d_sq, &y_raw, t);
         Ok(slopes.iter().map(|&s| (s / n).max(0.0)).collect())
+    }
+
+    /// Project z-scores into the eigenspace (see [`Self::project_zscores`]),
+    /// first rescaling them by the per-trait LDSC intercept when `ldsc` is set.
+    /// Traits whose intercept or slope departs from the null are logged.
+    pub fn project_zscores_ldsc(&self, z: &DMatrix<f32>, ldsc: bool) -> DMatrix<f32> {
+        if !ldsc {
+            return self.project_zscores(z);
+        }
+        let mut z = z.clone();
+        let (intercepts, slopes) = self.ldsc_correct_zscores_inplace(&mut z);
+        for (tt, (a, h)) in intercepts.iter().zip(&slopes).enumerate() {
+            if *a > 1.01 || h.abs() > 0.01 {
+                log::info!("    LDSC trait {tt}: intercept={a:.3}, slope(h)={h:.4}");
+            }
+        }
+        self.project_zscores(&z)
     }
 
     /// Compute LDSC intercept and rescale z-scores in-place if inflated.
@@ -340,6 +339,50 @@ mod tests {
             "correlation with causal direction should be substantial, got {}",
             corr
         );
+    }
+
+    #[test]
+    fn test_regularization_raises_smallest_singular_value() {
+        let x = random_matrix(50, 100, 7);
+        let k = 30;
+        let small = RssSvdNal::from_genotypes(&x, k, 1e-6).unwrap();
+        let large = RssSvdNal::from_genotypes(&x, k, 0.1 / k as f64).unwrap();
+        // D̃ = 1 / d_reg_inv; a larger λ gives a larger smallest D̃
+        let last = k - 1;
+        assert!(1.0 / large.d_reg_inv[last] >= 1.0 / small.d_reg_inv[last]);
+    }
+
+    #[test]
+    fn test_ldsc_intercept_recovery() {
+        // (V'z)_k ~ N(0, h d²_k + a) with true a = 2.0, h = 0.5; OLS of (V'z)²
+        // on d² recovers (a, h) on average over many traits.
+        let (k, num_traits) = (200, 50);
+        let (true_a, true_h) = (2.0f32, 0.5f32);
+        let d_sq: Vec<f32> = (0..k).map(|i| 1.0 + 10.0 * (i as f32 / k as f32)).collect();
+
+        let mut rng = SmallRng::seed_from_u64(42);
+        let y_raw: Vec<Vec<f32>> = d_sq
+            .iter()
+            .map(|&d2| {
+                let sd = (true_h * d2 + true_a).sqrt();
+                (0..num_traits)
+                    .map(|_| {
+                        let v: f64 = StandardNormal.sample(&mut rng);
+                        v as f32 * sd
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let (intercepts, slopes) = RssSvdNal::estimate_ldsc_intercept(&d_sq, &y_raw, num_traits);
+        let mean_a = intercepts.iter().sum::<f32>() / num_traits as f32;
+        let mean_h = slopes.iter().sum::<f32>() / num_traits as f32;
+        assert!((mean_a - true_a).abs() < 1.0, "intercept too far: {mean_a}");
+        assert!((mean_h - true_h).abs() < 0.5, "slope too far: {mean_h}");
+
+        // Per-trait estimates from fewer traits are noisier but clamped at 1
+        let (intercepts_3, _) = RssSvdNal::estimate_ldsc_intercept(&d_sq, &y_raw, 3);
+        assert!(intercepts_3.iter().all(|&a| a >= 1.0));
     }
 
     #[test]

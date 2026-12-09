@@ -7,6 +7,6 @@ mod weighted_gaussian;
 
 pub use gaussian::{FixedGaussianLikelihood, GaussianLikelihood};
 pub use negbinom::{lgamma_approx, NegativeBinomialLikelihood};
-pub use poisson::{OffsetPoissonLikelihood, PoissonLikelihood};
-pub use rss::{RssLikelihood, RssSvd};
+pub use poisson::PoissonLikelihood;
+pub use rss::RssLikelihood;
 pub use weighted_gaussian::WeightedGaussianLikelihood;

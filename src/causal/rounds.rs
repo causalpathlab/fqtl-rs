@@ -9,10 +9,10 @@
 //! confounder `eta_j = sum_{k != j} alpha_k theta_k G_k`. The outcome is never
 //! residualized.
 
-use super::abf::{aggregate, normalize_log_weights, Aggregate};
+use super::abf::{aggregate, Aggregate};
 use super::ipw::{hajek, z_score, Contrast};
 use super::logistic::{crossfit_propensities, Folds};
-use crate::candle_util::sgvb::cavi_susie::compute_pip;
+use crate::stats::{credible_set, mean_sd, normalize_log_weights, pip};
 use anyhow::{ensure, Result};
 use log::info;
 use nalgebra::{DMatrix, DVector};
@@ -241,23 +241,6 @@ fn softmax_alpha(z: &[f64], prior: &[f64]) -> Vec<f64> {
     normalize_log_weights(&lw).unwrap_or_else(|| vec![0.0; z.len()])
 }
 
-/// Smallest set of variants whose alpha sums to at least `coverage`. Variants
-/// with zero alpha (excluded by an earlier round) never enter.
-pub fn credible_set(alpha: &[f64], coverage: f64) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..alpha.len()).filter(|&j| alpha[j] > 0.0).collect();
-    order.sort_by(|&a, &b| alpha[b].total_cmp(&alpha[a]));
-    let mut cum = 0.0;
-    let mut cs = Vec::new();
-    for j in order {
-        cs.push(j);
-        cum += alpha[j];
-        if cum >= coverage {
-            break;
-        }
-    }
-    cs
-}
-
 /// Run NATTO on one outcome `y` (n), dosages `g` (n × p, values 0/1/2) and
 /// measured confounders `w` (n × q; q may be 0).
 ///
@@ -282,8 +265,7 @@ pub fn natto(
             .expect("standard normal")
             .inverse_cdf(1.0 - 0.05 / (2.0 * p as f64))
     });
-    let ybar = y.iter().sum::<f64>() / n as f64;
-    let ysd = (y.iter().map(|v| (v - ybar) * (v - ybar)).sum::<f64>() / n as f64).sqrt();
+    let (_, ysd) = mean_sd(y);
     ensure!(ysd > 0.0, "outcome is constant");
     let w0 = (params.prior_sd_ratio * ysd).powi(2);
 
@@ -383,7 +365,7 @@ pub fn natto(
     let alpha: Vec<Vec<f64>> = effects.iter().map(|e| e.alpha.clone()).collect();
     Ok(NattoResult {
         history,
-        pip: compute_pip(&alpha, p),
+        pip: pip(&alpha, p),
         alpha,
         credible_sets: effects.into_iter().map(|e| e.cs).collect(),
         cutoff,
@@ -503,15 +485,6 @@ mod tests {
         };
         let e0 = pr.without(0, &[1.0, 0.0]);
         assert_eq!(e0, vec![4.0, 0.0]);
-    }
-
-    #[test]
-    fn credible_set_smallest() {
-        let cs = credible_set(&[0.1, 0.7, 0.2], 0.85);
-        assert_eq!(cs, vec![1, 2]);
-        // never pads the set with zero-probability (excluded) variants
-        let cs = credible_set(&[0.0, 0.6, 0.4 - 1e-12], 0.999_999_999_999_9);
-        assert_eq!(cs, vec![1, 2]);
     }
 
     #[test]

@@ -160,14 +160,6 @@ impl GenotypeReader for BedReader {
             allele2,
         })
     }
-
-    fn num_individuals(&mut self) -> Result<usize> {
-        Ok(self.bed.iid_count())
-    }
-
-    fn num_snps(&mut self) -> Result<usize> {
-        Ok(self.bed.sid_count())
-    }
 }
 
 /// Apply mean imputation to missing genotype values (NaN)

@@ -1,4 +1,4 @@
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
 use super::traits::VariationalDistribution;
@@ -37,24 +37,9 @@ impl GaussianVar {
         Ok(Self { mean, ln_std })
     }
 
-    /// Get the variational mean μ.
-    pub fn mean(&self) -> &Tensor {
-        &self.mean
-    }
-
     /// Get the variational standard deviation σ = exp(ln_std).
     pub fn std(&self) -> Result<Tensor> {
         self.ln_std.exp()
-    }
-
-    /// Get the device of the parameters.
-    pub fn device(&self) -> &Device {
-        self.mean.device()
-    }
-
-    /// Get the dtype of the parameters.
-    pub fn dtype(&self) -> DType {
-        self.mean.dtype()
     }
 }
 
@@ -72,6 +57,7 @@ impl VariationalDistribution for GaussianVar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::DType;
     use candle_core::Device;
     use candle_nn::VarMap;
 

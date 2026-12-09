@@ -3,18 +3,15 @@
 //! The [`ComponentPrior`] trait defines how inclusion weights and effect sizes
 //! are parameterized (e.g. softmax-normal for SuSiE, spike-and-slab).
 //!
-//! Two samplers:
-//! - [`mcmc_sparse`]: Blackbox log-likelihood — ESS for both inclusion and effects.
-//! - [`mcmc_sparse_regression`]: Linear regression `y = X*theta + eps` — ESS for
-//!   inclusion, conjugate Gaussian for effects, optional residual variance estimation.
+//! The sampler, [`mcmc_sparse_regression`], fits the linear regression
+//! `y = X*theta + eps`: ESS for inclusion, conjugate Gaussian for effects,
+//! optional residual variance estimation.
 
 mod prior;
 mod regression;
-mod sampler;
 
 pub use prior::{BernoulliNormalPrior, ComponentPrior, SoftmaxNormalPrior};
 pub use regression::{mcmc_sparse_regression, RegressionConfig};
-pub use sampler::mcmc_sparse;
 
 /// One posterior sample.
 pub struct SparseSample {
@@ -22,19 +19,8 @@ pub struct SparseSample {
     pub alphas: Vec<Vec<f32>>,
     /// Scalar effect size per component.
     pub betas: Vec<f32>,
-    /// Residual variance (NaN for blackbox sampler).
+    /// Residual variance.
     pub sigma2_eps: f32,
-    /// Effect size prior variance (NaN when not estimated).
-    pub effect_var: f32,
-}
-
-/// Credible set for one component.
-pub struct CredibleSet {
-    pub component: usize,
-    /// Variable indices, sorted by descending posterior-averaged alpha.
-    pub indices: Vec<usize>,
-    /// Achieved coverage (>= target).
-    pub coverage: f32,
 }
 
 /// Result of MCMC sparse regression.
@@ -44,55 +30,8 @@ pub struct SparseResult {
     pub pip: Vec<f32>,
     /// Posterior mean of combined effect sum_l(alpha_l * beta_l), length p.
     pub posterior_mean_beta: Vec<f32>,
-    /// Posterior mean of residual variance (NaN for blackbox).
+    /// Posterior mean of residual variance.
     pub sigma2_eps_mean: f32,
-    /// Posterior mean of effect size prior variance (NaN when not estimated).
-    pub effect_var_mean: f32,
-}
-
-impl SparseResult {
-    /// Compute credible sets at the given coverage level (e.g. 0.95).
-    pub fn credible_sets(&self, coverage_target: f32) -> Vec<CredibleSet> {
-        let Some(first) = self.samples.first() else {
-            return vec![];
-        };
-        let num_comp = first.alphas.len();
-        let p = first.alphas[0].len();
-        let inv_t = 1.0 / self.samples.len() as f32;
-
-        (0..num_comp)
-            .map(|l| {
-                let mut alpha_bar = vec![0.0f32; p];
-                for sample in &self.samples {
-                    for (ab, &a) in alpha_bar.iter_mut().zip(sample.alphas[l].iter()) {
-                        *ab += a;
-                    }
-                }
-                for ab in &mut alpha_bar {
-                    *ab *= inv_t;
-                }
-
-                let mut order: Vec<usize> = (0..p).collect();
-                order.sort_unstable_by(|&a, &b| alpha_bar[b].total_cmp(&alpha_bar[a]));
-
-                let mut cum = 0.0f32;
-                let mut indices = Vec::new();
-                for &j in &order {
-                    cum += alpha_bar[j];
-                    indices.push(j);
-                    if cum >= coverage_target {
-                        break;
-                    }
-                }
-
-                CredibleSet {
-                    component: l,
-                    indices,
-                    coverage: cum,
-                }
-            })
-            .collect()
-    }
 }
 
 /// PIP_j = (1/T) * sum_t [1 - prod_l(1 - alpha_l^(t)[j])]
@@ -100,12 +39,8 @@ pub(crate) fn compute_pip(samples: &[SparseSample], p: usize) -> Vec<f32> {
     let t = samples.len() as f32;
     let mut pip = vec![0.0f32; p];
     for sample in samples {
-        for j in 0..p {
-            let mut log_excl = 0.0f32;
-            for alpha_l in &sample.alphas {
-                log_excl += (1.0 - alpha_l[j]).max(1e-15).ln();
-            }
-            pip[j] += 1.0 - log_excl.exp();
+        for (acc, v) in pip.iter_mut().zip(crate::stats::pip(&sample.alphas, p)) {
+            *acc += v;
         }
     }
     for v in &mut pip {
@@ -186,51 +121,6 @@ mod tests {
     ////////////////////////////
     // Blackbox sampler tests //
     ////////////////////////////
-
-    #[test]
-    fn test_blackbox_single_signal() {
-        let n = 200;
-        let p = 50;
-        let causal = 17;
-        let beta_true = 2.0f32;
-        let noise_var = 1.0f32;
-
-        let x = random_x(n, p, 42);
-        let noise = random_noise(n, noise_var, 43);
-        let y = x.column(causal) * beta_true + &noise;
-
-        // Blackbox log-likelihood: -0.5 * ||y - X*theta||^2 / sigma2
-        let lnpdf = |theta: &DVector<f32>| -> f32 {
-            let pred = &x * theta;
-            let diff = &y - &pred;
-            -0.5 * diff.dot(&diff) / noise_var
-        };
-
-        let prior = SoftmaxNormalPrior::new(1.0, 10.0);
-        let config = McmcConfig {
-            n_samples: 2_000,
-            warmup: 1_000,
-            thin: 2,
-            seed: 123,
-        };
-
-        let result = mcmc_sparse(&lnpdf, p, &prior, &config, 1);
-
-        let max_pip_idx = result
-            .pip
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0;
-
-        assert_eq!(max_pip_idx, causal, "max PIP should be at causal SNP");
-        assert!(
-            result.pip[causal] > 0.5,
-            "PIP at causal should be > 0.5, got {}",
-            result.pip[causal]
-        );
-    }
 
     //////////////////////////////
     // Regression sampler tests //
@@ -356,87 +246,6 @@ mod tests {
             true_var,
             result.sigma2_eps_mean
         );
-    }
-
-    #[test]
-    fn test_credible_sets() {
-        let n = 200;
-        let p = 50;
-        let causal = 10;
-        let beta_true = 3.0f32;
-        let noise_var = 1.0f32;
-
-        let x = random_x(n, p, 55);
-        let noise = random_noise(n, noise_var, 56);
-        let y = x.column(causal) * beta_true + &noise;
-
-        let prior = SoftmaxNormalPrior::new(1.0, 10.0);
-        let config = McmcConfig {
-            n_samples: 2_000,
-            warmup: 1_000,
-            thin: 2,
-            seed: 66,
-        };
-        let reg = RegressionConfig {
-            estimate_residual_var: false,
-            residual_var: noise_var,
-            estimate_effect_var: false,
-        };
-
-        let result = mcmc_sparse_regression(&x, &y, &prior, &config, 1, &reg);
-        let cs = result.credible_sets(0.95);
-
-        assert_eq!(cs.len(), 1);
-        assert!(
-            cs[0].indices.contains(&causal),
-            "95% CS should contain causal SNP {}, got {:?}",
-            causal,
-            cs[0].indices
-        );
-        assert!(cs[0].coverage >= 0.95);
-    }
-
-    #[test]
-    fn test_softmax_stability() {
-        use super::prior::softmax;
-
-        let v = DVector::from_vec(vec![1.0, 2.0, 3.0]);
-        let s = softmax(&v);
-        let sum: f32 = s.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-6);
-        assert!(s[2] > s[1] && s[1] > s[0]);
-
-        // Large values — should not overflow
-        let v = DVector::from_vec(vec![1000.0, 1001.0, 1002.0]);
-        let s = softmax(&v);
-        let sum: f32 = s.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-6);
-
-        // Uniform
-        let v = DVector::from_vec(vec![0.0; 4]);
-        let s = softmax(&v);
-        for &val in &s {
-            assert!((val - 0.25).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn test_sigmoid_stability() {
-        use super::prior::sigmoid;
-
-        let v = DVector::from_vec(vec![0.0, 1.0, -1.0, 10.0, -10.0]);
-        let s = sigmoid(&v);
-        assert!((s[0] - 0.5).abs() < 1e-6);
-        assert!(s[1] > 0.5 && s[1] < 1.0);
-        assert!(s[2] < 0.5 && s[2] > 0.0);
-        assert!(s[3] > 0.99);
-        assert!(s[4] < 0.01);
-
-        // Large values — should not overflow
-        let v = DVector::from_vec(vec![100.0, -100.0]);
-        let s = sigmoid(&v);
-        assert!((s[0] - 1.0).abs() < 1e-6);
-        assert!(s[1].abs() < 1e-6);
     }
 
     #[test]

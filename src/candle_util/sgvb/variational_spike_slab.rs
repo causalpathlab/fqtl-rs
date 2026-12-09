@@ -1,4 +1,4 @@
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
 use super::traits::{IndependentGateVariational, VariationalDistribution};
@@ -63,14 +63,6 @@ impl SpikeSlabVar {
     pub fn inclusion_prob(&self) -> Result<Tensor> {
         smoothed_sigmoid(&self.inclusion_logits, self.epsilon)
     }
-
-    pub fn device(&self) -> &Device {
-        self.inclusion_logits.device()
-    }
-
-    pub fn dtype(&self) -> DType {
-        self.inclusion_logits.dtype()
-    }
 }
 
 impl VariationalDistribution for SpikeSlabVar {
@@ -94,18 +86,6 @@ impl VariationalDistribution for SpikeSlabVar {
 }
 
 impl IndependentGateVariational for SpikeSlabVar {
-    fn inclusion_prob(&self) -> Result<Tensor> {
-        self.inclusion_prob()
-    }
-
-    fn effect_mean(&self) -> Result<Tensor> {
-        Ok(self.beta_mean.clone())
-    }
-
-    fn effect_std(&self) -> Result<Tensor> {
-        self.beta_ln_std.exp()
-    }
-
     /// KL(Bernoulli(π) || Bernoulli(π₀)) summed over all (p, k).
     /// π₀ = prior_inclusion / p (expected number of inclusions = prior_inclusion * k).
     fn kl_bernoulli(&self, prior_inclusion: f64) -> Result<Tensor> {
