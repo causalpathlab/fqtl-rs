@@ -12,7 +12,7 @@ use crate::engine::sgvb::{
 use crate::linalg::traits::ConvertMatOps;
 use crate::summary_stats::pipeline::BlockFitResult;
 use anyhow::Result;
-use log::info;
+use log::{info, warn};
 use nalgebra::DMatrix;
 use rand::prelude::*;
 use std::collections::VecDeque;
@@ -87,8 +87,17 @@ impl SgvbFitParams {
     }
 }
 
-/// Internal result tuple: (avg_elbo, pip, effect_mean, effect_std).
-pub(crate) type PriorFitResult = (f32, DMatrix<f32>, DMatrix<f32>, DMatrix<f32>);
+/// One prior's fit.
+pub(crate) struct PriorFitResult {
+    /// Trailing-window average ELBO.
+    pub elbo: f32,
+    /// The same, per output column; empty when the columns share parameters
+    /// (BiSuSiE), so the ELBO does not split.
+    pub column_elbos: Vec<f32>,
+    pub pip: DMatrix<f32>,
+    pub effect_mean: DMatrix<f32>,
+    pub effect_std: DMatrix<f32>,
+}
 
 /// Result from fitting a single block with per-prior-var results (SGVB-specific).
 #[derive(Debug)]
@@ -101,28 +110,136 @@ pub struct PerPriorFitResult {
     pub per_prior_effects: Vec<DMatrix<f32>>,
     /// Per-prior-var effect stds, shape (p, k) each.
     pub per_prior_stds: Vec<DMatrix<f32>>,
+    /// Per-prior-var ELBO of each output column (k each); empty when the
+    /// columns share parameters, so the prior is chosen for the whole block.
+    pub per_prior_column_elbos: Vec<Vec<f32>>,
+}
+
+/// Index of the largest finite value (0 if none is finite).
+fn argmax(values: impl Iterator<Item = f32>) -> usize {
+    values
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map_or(0, |(i, _)| i)
 }
 
 impl PerPriorFitResult {
-    /// Pick the best prior by local ELBO argmax.
+    pub(crate) fn from_fits(fits: Vec<PriorFitResult>) -> Self {
+        let mut out = Self {
+            per_prior_elbos: Vec::new(),
+            per_prior_pips: Vec::new(),
+            per_prior_effects: Vec::new(),
+            per_prior_stds: Vec::new(),
+            per_prior_column_elbos: Vec::new(),
+        };
+        for f in fits {
+            out.per_prior_elbos.push(f.elbo);
+            out.per_prior_pips.push(f.pip);
+            out.per_prior_effects.push(f.effect_mean);
+            out.per_prior_stds.push(f.effect_std);
+            out.per_prior_column_elbos.push(f.column_elbos);
+        }
+        out
+    }
+
+    /// The prior chosen for each output column: the argmax of that column's
+    /// ELBO, or of the block ELBO when the ELBO does not split by column.
+    pub fn best_priors(&self) -> Vec<usize> {
+        let k = self.per_prior_pips.first().map_or(0, |m| m.ncols());
+        let by_column = !self.per_prior_column_elbos.is_empty()
+            && self.per_prior_column_elbos.iter().all(|c| c.len() == k);
+        if by_column {
+            (0..k)
+                .map(|t| argmax(self.per_prior_column_elbos.iter().map(|c| c[t])))
+                .collect()
+        } else {
+            vec![argmax(self.per_prior_elbos.iter().copied()); k]
+        }
+    }
+
+    /// Each column's results under its chosen prior ([`Self::best_priors`]).
     pub fn best_result(&self) -> BlockFitResult {
-        let best_idx = self
-            .per_prior_elbos
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        let best = self.best_priors();
+        let pick = |per_prior: &[DMatrix<f32>]| {
+            let mut out = per_prior[0].clone();
+            for (t, &i) in best.iter().enumerate() {
+                out.set_column(t, &per_prior[i].column(t));
+            }
+            out
+        };
+        let avg_elbo = if best.iter().all(|&i| i == best[0]) {
+            self.per_prior_elbos.get(best[0]).copied().unwrap_or(0.0)
+        } else {
+            best.iter()
+                .enumerate()
+                .map(|(t, &i)| self.per_prior_column_elbos[i][t])
+                .sum()
+        };
         BlockFitResult {
-            pip: self.per_prior_pips[best_idx].clone(),
-            effect_mean: self.per_prior_effects[best_idx].clone(),
-            effect_std: self.per_prior_stds[best_idx].clone(),
-            avg_elbo: self.per_prior_elbos[best_idx],
+            pip: pick(&self.per_prior_pips),
+            effect_mean: pick(&self.per_prior_effects),
+            effect_std: pick(&self.per_prior_stds),
+            avg_elbo,
         }
     }
 }
 
-/// Fit a fine-mapping model for a single LD block.
+/// KL of a regression module's coefficients from its prior, per output column (k).
+pub(crate) fn prior_kl_columns<V: VariationalDistribution, P: AnalyticalKL>(
+    m: &RegressionSgvb<V, P>,
+) -> Result<Tensor> {
+    let v = &m.variational;
+    Ok(m.prior.kl_elements(&v.mean()?, &v.var()?)?.sum(0)?)
+}
+
+/// Trailing-window average of each column's ELBO.
+pub(crate) struct ColumnElbos {
+    window: usize,
+    values: VecDeque<Vec<f32>>,
+}
+
+impl ColumnElbos {
+    pub(crate) fn new(window: usize) -> Self {
+        Self {
+            window,
+            values: VecDeque::with_capacity(window),
+        }
+    }
+
+    /// Record one step: the expected log-likelihood minus the KL terms, each a
+    /// (k) tensor.
+    pub(crate) fn push(&mut self, llik: &Tensor, kls: &[Tensor]) -> Result<()> {
+        let mut elbo = llik.clone();
+        for kl in kls {
+            elbo = (elbo - kl)?;
+        }
+        if self.values.len() == self.window {
+            self.values.pop_front();
+        }
+        self.values.push_back(elbo.detach().to_vec1()?);
+        Ok(())
+    }
+
+    pub(crate) fn average(&self) -> Vec<f32> {
+        let Some(first) = self.values.front() else {
+            return Vec::new();
+        };
+        let mut sum = vec![0.0f32; first.len()];
+        for v in &self.values {
+            for (s, x) in sum.iter_mut().zip(v) {
+                *s += x;
+            }
+        }
+        sum.iter().map(|s| s / self.values.len() as f32).collect()
+    }
+}
+
+/// Fit a fine-mapping model for a single LD block: every column of `y_block`
+/// (NaN = missing) at once, each with its own prior from the grid (except
+/// BiSuSiE, whose columns share parameters). A column's missing samples are left
+/// out of its likelihood; a column with fewer than 2 observed values, or a
+/// constant one, gets zero results with a warning.
 pub fn fit_block_sgvb(
     x_block: &DMatrix<f32>,
     y_block: &DMatrix<f32>,
@@ -177,7 +294,31 @@ fn fit_block_inner(
     let k = y_block.ncols();
 
     let x_tensor = x_block.to_tensor(device)?.contiguous()?;
-    let y_tensor = y_block.to_tensor(device)?.contiguous()?;
+    // missing entries: 0 in y and in the mask
+    let unusable: Vec<usize> = (0..k)
+        .filter(|&t| {
+            let obs: Vec<f32> = y_block
+                .column(t)
+                .iter()
+                .copied()
+                .filter(|v| !v.is_nan())
+                .collect();
+            obs.len() < 2 || obs.iter().all(|&v| v == obs[0])
+        })
+        .collect();
+    for &t in &unusable {
+        warn!("SGVB: column {t} has fewer than 2 observed values or is constant; not fitted");
+    }
+    let mask = y_block
+        .iter()
+        .any(|v| v.is_nan())
+        .then(|| y_block.map(|v| if v.is_nan() { 0.0f32 } else { 1.0 }))
+        .map(|m| -> Result<_> { Ok(m.to_tensor(device)?.contiguous()?) })
+        .transpose()?;
+    let y_tensor = y_block
+        .map(|v| if v.is_nan() { 0.0 } else { v })
+        .to_tensor(device)?
+        .contiguous()?;
     let var_tensor = var_block
         .map(|v| -> Result<_> { Ok(v.to_tensor(device)?.contiguous()?) })
         .transpose()?;
@@ -190,6 +331,7 @@ fn fit_block_inner(
     let tensors = BlockTensors {
         x: x_tensor,
         y: y_tensor,
+        mask,
         var: var_tensor,
         conf: conf_tensor,
         p,
@@ -198,27 +340,18 @@ fn fit_block_inner(
         use_minibatch,
     };
 
-    let mut elbos_vec: Vec<f32> = Vec::new();
-    let mut pips_vec: Vec<DMatrix<f32>> = Vec::new();
-    let mut effects_vec: Vec<DMatrix<f32>> = Vec::new();
-    let mut stds_vec: Vec<DMatrix<f32>> = Vec::new();
-
+    let mut fits = Vec::new();
     for (make_prior, label) in make_priors_for_config(config) {
-        let (avg_elbo, pip, eff_mean, eff_std) =
-            fit_with_prior(&tensors, &make_prior, config, device)?;
-        info!("  {}, avg_elbo={:.2}", label, avg_elbo);
-        elbos_vec.push(avg_elbo);
-        pips_vec.push(pip);
-        effects_vec.push(eff_mean);
-        stds_vec.push(eff_std);
+        let mut fit = fit_with_prior(&tensors, &make_prior, config, device)?;
+        info!("  {}, avg_elbo={:.2}", label, fit.elbo);
+        for &t in &unusable {
+            for m in [&mut fit.pip, &mut fit.effect_mean, &mut fit.effect_std] {
+                m.column_mut(t).fill(0.0);
+            }
+        }
+        fits.push(fit);
     }
-
-    Ok(PerPriorFitResult {
-        per_prior_elbos: elbos_vec,
-        per_prior_pips: pips_vec,
-        per_prior_effects: effects_vec,
-        per_prior_stds: stds_vec,
-    })
+    Ok(PerPriorFitResult::from_fits(fits))
 }
 
 pub(crate) enum GeneticModel {
@@ -294,6 +427,20 @@ impl GeneticModel {
         }
     }
 
+    /// The genetic KL terms (effect prior and selection) of each output column,
+    /// shape (k); `None` for BiSuSiE, whose columns share the selection.
+    pub fn kl_columns(&self, prior_alpha: f64) -> Result<Option<Tensor>> {
+        Ok(match self {
+            Self::Susie(m) => {
+                Some((prior_kl_columns(m)? + m.variational.kl_categorical_columns(prior_alpha)?)?)
+            }
+            Self::SpikeSlab(m) => {
+                Some((prior_kl_columns(m)? + m.variational.kl_bernoulli_columns(prior_alpha)?)?)
+            }
+            Self::BiSusie(_) => None,
+        })
+    }
+
     /// Selection KL: categorical for SuSiE, Bernoulli for spike-slab.
     pub fn kl_selection(&self, prior_alpha: f64) -> Result<Tensor> {
         Ok(match self {
@@ -325,6 +472,8 @@ fn extract_flat_results(
 struct BlockTensors {
     pub x: Tensor,
     pub y: Tensor,
+    /// Observed entries of y (n, k), 1 or 0; `None` = all observed.
+    pub mask: Option<Tensor>,
     /// Per-observation variance (n, k). None → unit variance (FixedGaussianLikelihood).
     pub var: Option<Tensor>,
     pub conf: Option<Tensor>,
@@ -361,7 +510,7 @@ pub(crate) fn run_sgvb_loop(
     })
 }
 
-/// Train with a given prior. Returns (avg_elbo, pip, effect_mean, effect_std).
+/// Train with a given prior.
 fn fit_with_prior(
     tensors: &BlockTensors,
     make_prior: &dyn Fn(&VarBuilder) -> Result<PriorKind>,
@@ -403,19 +552,25 @@ fn fit_with_prior(
 
     let mut optimizer = AdamW::new_lr(varmap.all_vars(), config.learning_rate)?;
     let mut rng = StdRng::seed_from_u64(config.seed);
+    let mut column_elbos = ColumnElbos::new(config.elbo_window);
 
     let avg_elbo = run_sgvb_loop(
         &mut optimizer,
         config.num_iterations,
         config.elbo_window,
         || {
-            let (x_batch, y_batch, var_batch, conf_batch) = if tensors.use_minibatch {
+            let (x_batch, y_batch, mask_batch, var_batch, conf_batch) = if tensors.use_minibatch {
                 let indices: Vec<u32> = (0..config.batch_size)
                     .map(|_| rng.random_range(0..tensors.n as u32))
                     .collect();
                 let idx_tensor = Tensor::from_vec(indices, (config.batch_size,), device)?;
                 let xb = tensors.x.index_select(&idx_tensor, 0)?;
                 let yb = tensors.y.index_select(&idx_tensor, 0)?;
+                let mb = tensors
+                    .mask
+                    .as_ref()
+                    .map(|m| m.index_select(&idx_tensor, 0))
+                    .transpose()?;
                 let vb = tensors
                     .var
                     .as_ref()
@@ -426,11 +581,12 @@ fn fit_with_prior(
                     .as_ref()
                     .map(|ct| ct.index_select(&idx_tensor, 0))
                     .transpose()?;
-                (xb, yb, vb, cb)
+                (xb, yb, mb, vb, cb)
             } else {
                 (
                     tensors.x.clone(),
                     tensors.y.clone(),
+                    tensors.mask.clone(),
                     tensors.var.clone(),
                     tensors.conf.clone(),
                 )
@@ -457,7 +613,19 @@ fn fit_with_prior(
                 let likelihood = WeightedGaussianLikelihood::new(y_batch, vb)?;
                 samples_local_reparam_loss(&samples, &likelihood, 1.0)?
             } else {
-                let likelihood = FixedGaussianLikelihood::new(y_batch, 1.0);
+                let mut likelihood = FixedGaussianLikelihood::new(y_batch, 1.0);
+                if let Some(m) = mask_batch {
+                    likelihood = likelihood.with_mask(m);
+                }
+                if let Some(kl_gen) = genetic.kl_columns(config.prior_alpha)? {
+                    let etas: Vec<&Tensor> = samples.iter().map(|s| &s.eta).collect();
+                    let llik = likelihood.log_likelihood_by_column(&etas)?.mean(0)?;
+                    let mut kls = vec![kl_gen];
+                    if let Some(ref cm) = conf_model {
+                        kls.push(prior_kl_columns(cm)?);
+                    }
+                    column_elbos.push(&llik, &kls)?;
+                }
                 samples_local_reparam_loss(&samples, &likelihood, 1.0)?
             };
             let kl_sel = genetic.kl_selection(config.prior_alpha)?;
@@ -466,11 +634,13 @@ fn fit_with_prior(
     )?;
 
     let (pip_tensor, eff_mean_tensor, eff_std_tensor) = genetic.extract_results()?;
-    let pip: DMatrix<f32> = <DMatrix<f32> as ConvertMatOps>::from_tensor(&pip_tensor)?;
-    let eff_mean: DMatrix<f32> = <DMatrix<f32> as ConvertMatOps>::from_tensor(&eff_mean_tensor)?;
-    let eff_std: DMatrix<f32> = <DMatrix<f32> as ConvertMatOps>::from_tensor(&eff_std_tensor)?;
-
-    Ok((avg_elbo, pip, eff_mean, eff_std))
+    Ok(PriorFitResult {
+        elbo: avg_elbo,
+        column_elbos: column_elbos.average(),
+        pip: <DMatrix<f32> as ConvertMatOps>::from_tensor(&pip_tensor)?,
+        effect_mean: <DMatrix<f32> as ConvertMatOps>::from_tensor(&eff_mean_tensor)?,
+        effect_std: <DMatrix<f32> as ConvertMatOps>::from_tensor(&eff_std_tensor)?,
+    })
 }
 
 /// Compute local reparameterization sample with a custom design matrix (for minibatch).
@@ -511,4 +681,76 @@ fn local_reparam_with_design<V: VariationalDistribution, P: AnalyticalKL>(
 
     let kl = model.prior.kl_from_gaussian(&theta_mean, &theta_var)?;
     Ok(LocalReparamSample { eta, kl })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_distr::{Distribution, StandardNormal};
+
+    /// Standardized X (n × p); `y0` = 2·x3 + noise, `y1` = noise.
+    fn data(n: usize, p: usize) -> (DMatrix<f32>, DMatrix<f32>) {
+        let mut rng = StdRng::seed_from_u64(5);
+        let x = DMatrix::from_fn(n, p, |_, _| StandardNormal.sample(&mut rng));
+        let y = DMatrix::from_fn(n, 2, |i, t| {
+            let e: f32 = StandardNormal.sample(&mut rng);
+            if t == 0 {
+                2.0 * x[(i, 3)] + e
+            } else {
+                e
+            }
+        });
+        (x, y)
+    }
+
+    /// Variant `j` has the largest PIP of column `t`, above 0.5.
+    fn assert_top(pip: &DMatrix<f32>, t: usize, j: usize) {
+        let col = pip.column(t);
+        let top = col.iamax();
+        assert!(top == j && col[j] > 0.5, "top {top}, PIP {}", col[j]);
+    }
+
+    fn config() -> SgvbFitParams {
+        SgvbFitParams {
+            num_components: 3,
+            num_iterations: 400,
+            prior_vars: vec![0.001, 1.0],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn column_elbos_add_up_to_the_block_elbo() {
+        let (x, y) = data(200, 20);
+        let res = fit_block_inner(&x, &y, None, None, &config(), &Device::Cpu).unwrap();
+        for (total, cols) in res.per_prior_elbos.iter().zip(&res.per_prior_column_elbos) {
+            let sum: f32 = cols.iter().sum();
+            assert!((sum - total).abs() < 1e-3 * total.abs(), "{sum} vs {total}");
+        }
+    }
+
+    #[test]
+    fn each_column_gets_its_own_prior() {
+        let (x, y) = data(200, 20);
+        let res = fit_block_inner(&x, &y, None, None, &config(), &Device::Cpu).unwrap();
+        assert_eq!(res.best_priors(), vec![1, 0]);
+        let best = res.best_result();
+        assert_eq!(best.pip.column(0), res.per_prior_pips[1].column(0));
+        assert_eq!(best.pip.column(1), res.per_prior_pips[0].column(1));
+        assert_top(&best.pip, 0, 3);
+    }
+
+    #[test]
+    fn missing_values_are_left_out() {
+        let (x, mut y) = data(300, 20);
+        for i in (0..300).step_by(3) {
+            y[(i, 0)] = f32::NAN;
+        }
+        y.column_mut(1).fill(f32::NAN);
+        let res = fit_block_sgvb(&x, &y, None, &config(), &Device::Cpu).unwrap();
+        assert!(res.pip.iter().all(|v| v.is_finite()));
+        assert_top(&res.pip, 0, 3);
+        // an all-missing column is not fitted
+        assert!(res.pip.column(1).iter().all(|&v| v == 0.0));
+    }
 }

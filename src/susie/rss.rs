@@ -2,7 +2,8 @@
 //! high-PIP variants.
 
 use super::sgvb::{
-    run_sgvb_loop, GeneticModel, GeneticModelSpec, PerPriorFitResult, PriorFitResult, SgvbFitParams,
+    prior_kl_columns, run_sgvb_loop, ColumnElbos, GeneticModel, GeneticModelSpec,
+    PerPriorFitResult, PriorFitResult, SgvbFitParams,
 };
 use crate::engine::candle_core::{DType, Device, Tensor};
 use crate::engine::candle_nn::{AdamW, VarBuilder, VarMap};
@@ -101,6 +102,7 @@ pub fn fit_block_rss(
             };
 
         let mut optimizer = AdamW::new_lr(varmap.all_vars(), config.learning_rate)?;
+        let mut column_elbos = ColumnElbos::new(config.elbo_window);
 
         let avg_elbo = run_sgvb_loop(
             &mut optimizer,
@@ -114,6 +116,15 @@ pub fn fit_block_rss(
                     samples.push(im.forward(config.num_sgvb_samples)?);
                 }
 
+                if let Some(kl_gen) = genetic.kl_columns(config.prior_alpha)? {
+                    let etas: Vec<&Tensor> = samples.iter().map(|s| &s.eta).collect();
+                    let llik = rss_lik.log_likelihood_by_column(&etas)?.mean(0)?;
+                    let mut kls = vec![kl_gen];
+                    if let Some(ref im) = intercept_model {
+                        kls.push(prior_kl_columns(im)?);
+                    }
+                    column_elbos.push(&llik, &kls)?;
+                }
                 let loss = samples_local_reparam_loss(&samples, &rss_lik, 1.0)?;
                 let kl_cat = genetic.kl_selection(config.prior_alpha)?;
                 Ok((loss + kl_cat)?)
@@ -121,26 +132,17 @@ pub fn fit_block_rss(
         )?;
 
         let (pip_tensor, eff_mean_tensor, eff_std_tensor) = genetic.extract_results()?;
-        let pip: DMatrix<f32> = <DMatrix<f32> as ConvertMatOps>::from_tensor(&pip_tensor)?;
-        let eff_mean: DMatrix<f32> =
-            <DMatrix<f32> as ConvertMatOps>::from_tensor(&eff_mean_tensor)?;
-        let eff_std: DMatrix<f32> = <DMatrix<f32> as ConvertMatOps>::from_tensor(&eff_std_tensor)?;
-
         info!("  {}, avg_elbo={:.2}", label, avg_elbo);
-        results.push((avg_elbo, pip, eff_mean, eff_std));
+        results.push(PriorFitResult {
+            elbo: avg_elbo,
+            column_elbos: column_elbos.average(),
+            pip: <DMatrix<f32> as ConvertMatOps>::from_tensor(&pip_tensor)?,
+            effect_mean: <DMatrix<f32> as ConvertMatOps>::from_tensor(&eff_mean_tensor)?,
+            effect_std: <DMatrix<f32> as ConvertMatOps>::from_tensor(&eff_std_tensor)?,
+        });
     }
 
-    let elbos: Vec<f32> = results.iter().map(|(e, _, _, _)| *e).collect();
-    let pips: Vec<DMatrix<f32>> = results.iter().map(|(_, p, _, _)| p.clone()).collect();
-    let effects: Vec<DMatrix<f32>> = results.iter().map(|(_, _, e, _)| e.clone()).collect();
-    let stds: Vec<DMatrix<f32>> = results.iter().map(|(_, _, _, s)| s.clone()).collect();
-
-    Ok(PerPriorFitResult {
-        per_prior_elbos: elbos,
-        per_prior_pips: pips,
-        per_prior_effects: effects,
-        per_prior_stds: stds,
-    })
+    Ok(PerPriorFitResult::from_fits(results))
 }
 
 /// Find the elbow/knee point in sorted (descending) candidates.

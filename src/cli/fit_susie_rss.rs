@@ -330,6 +330,7 @@ fn fit_sgvb(
         per_prior_pips: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
         per_prior_effects: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
         per_prior_stds: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
+        per_prior_column_elbos: vec![Vec::new(); num_priors],
     };
     let sorted_results = fit_blocks_with(
         &input.blocks,

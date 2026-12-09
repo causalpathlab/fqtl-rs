@@ -86,8 +86,8 @@ impl Prior for GaussianPrior {
 }
 
 impl AnalyticalKL for GaussianPrior {
-    /// KL(N(μ, σ²) ‖ N(0, τ²)) = Σ [ln(τ/σ) + (σ² + μ²)/(2τ²) − 0.5]
-    fn kl_from_gaussian(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
+    /// KL(N(μ, σ²) ‖ N(0, τ²)) = ln(τ/σ) + (σ² + μ²)/(2τ²) − 0.5 per element
+    fn kl_elements(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
         let dtype = mean.dtype();
 
         let ln_tau_clamped = self
@@ -105,10 +105,7 @@ impl AnalyticalKL for GaussianPrior {
         let quad_term = ((var + mean.sqr()?)?.broadcast_div(&tau_sq)? * 0.5)?;
 
         // KL per element = ln(τ/σ) + (σ² + μ²)/(2τ²) - 0.5
-        let kl_elements = ((log_term + quad_term)? - 0.5)?;
-
-        // Sum over all (p, k) elements
-        kl_elements.sum_all()
+        (log_term + quad_term)? - 0.5
     }
 }
 
@@ -150,8 +147,8 @@ impl Prior for FixedGaussianPrior {
 }
 
 impl AnalyticalKL for FixedGaussianPrior {
-    /// KL(N(μ, σ²) ‖ N(0, τ²)) = Σ [ln(τ/σ) + (σ² + μ²)/(2τ²) − 0.5]
-    fn kl_from_gaussian(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
+    /// KL(N(μ, σ²) ‖ N(0, τ²)) = ln(τ/σ) + (σ² + μ²)/(2τ²) − 0.5 per element
+    fn kl_elements(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
         let ln_tau: f64 = (self.tau as f64).ln();
         let tau_sq: f64 = (self.tau as f64).powi(2);
 
@@ -160,8 +157,7 @@ impl AnalyticalKL for FixedGaussianPrior {
 
         let quad_term = (((var + mean.sqr()?)? / tau_sq)? * 0.5)?;
 
-        let kl_elements = ((log_term? + quad_term)? - 0.5)?;
-        kl_elements.sum_all()
+        (log_term? + quad_term)? - 0.5
     }
 }
 
@@ -286,7 +282,7 @@ impl AnalyticalKL for MixtureGaussianPrior {
     ///
     /// We use the direct form: for each m, compute the Gaussian KL to N(0, τ²_m),
     /// then combine via -logsumexp(-kl + log_w).
-    fn kl_from_gaussian(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
+    fn kl_elements(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
         let dtype = mean.dtype();
         let log_w = candle_nn::ops::log_softmax(&self.weight_logits, 0)?.to_dtype(dtype)?;
         let ln_var = (var + 1e-8)?.log()?;
@@ -305,9 +301,8 @@ impl AnalyticalKL for MixtureGaussianPrior {
             neg_kl_plus_logw.push(kl_m.neg()?.broadcast_add(&log_w_m)?);
         }
 
-        // Stack to (M, p, k), logsumexp over dim 0 -> (p, k), negate and sum
-        let lse = Tensor::stack(&neg_kl_plus_logw, 0)?.log_sum_exp(0)?;
-        lse.neg()?.sum_all()
+        // Stack to (M, p, k), logsumexp over dim 0 -> (p, k), negated
+        Tensor::stack(&neg_kl_plus_logw, 0)?.log_sum_exp(0)?.neg()
     }
 }
 
@@ -330,10 +325,10 @@ impl Prior for PriorKind {
 }
 
 impl AnalyticalKL for PriorKind {
-    fn kl_from_gaussian(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
+    fn kl_elements(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Fixed(p) => p.kl_from_gaussian(mean, var),
-            Self::Mixture(p) => p.kl_from_gaussian(mean, var),
+            Self::Fixed(p) => p.kl_elements(mean, var),
+            Self::Mixture(p) => p.kl_elements(mean, var),
         }
     }
 }

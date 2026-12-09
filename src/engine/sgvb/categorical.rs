@@ -16,6 +16,16 @@ pub fn kl_categorical_uniform(logits: &Tensor, prior_alpha: f64) -> Result<Tenso
     neg_entropy - log_prior * total_distributions
 }
 
+/// [`kl_categorical_uniform`] of each output column: logits (L, p, k) give (k).
+pub fn kl_categorical_uniform_columns(logits: &Tensor, prior_alpha: f64) -> Result<Tensor> {
+    let log_sm = candle_nn::ops::log_softmax(logits, 1)?;
+    let sm = log_sm.exp()?;
+    let d = sm.dim(1)? as f64;
+    let log_prior = (prior_alpha / d).ln();
+    let neg_entropy = sm.broadcast_mul(&log_sm)?.sum(1)?.sum(0)?;
+    neg_entropy - log_prior * sm.dim(0)? as f64
+}
+
 /// Compute posterior inclusion probability from per component selection weights.
 ///
 /// PIP_j = 1 - prod_l (1 - alpha_{l,j})

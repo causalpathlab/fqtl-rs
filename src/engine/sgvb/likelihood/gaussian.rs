@@ -59,6 +59,8 @@ pub struct FixedGaussianLikelihood {
     y: Tensor,
     inv_2var: f64,
     log_2pi_var: f64,
+    /// Observed entries (n, k), 1 or 0; `None` = all observed.
+    mask: Option<Tensor>,
 }
 
 impl FixedGaussianLikelihood {
@@ -67,16 +69,36 @@ impl FixedGaussianLikelihood {
             y,
             inv_2var: 0.5 / variance,
             log_2pi_var: (2.0 * std::f64::consts::PI * variance).ln(),
+            mask: None,
         }
+    }
+
+    /// Leave out the entries where `mask` (n, k) is 0, as if missing.
+    pub fn with_mask(mut self, mask: Tensor) -> Self {
+        self.mask = Some(mask);
+        self
+    }
+
+    /// Log-density of each entry, shape (S, n, k); 0 where masked.
+    fn log_prob(&self, etas: &[&Tensor]) -> Result<Tensor> {
+        let eta = etas[0]; // (S, n, k)
+        let diff_sq = eta.broadcast_sub(&self.y)?.sqr()?;
+        let log_prob = ((diff_sq * (-self.inv_2var))? + (-0.5 * self.log_2pi_var))?;
+        match &self.mask {
+            Some(m) => log_prob.broadcast_mul(m),
+            None => Ok(log_prob),
+        }
+    }
+
+    /// Log-likelihood of each output column, shape (S, k).
+    pub fn log_likelihood_by_column(&self, etas: &[&Tensor]) -> Result<Tensor> {
+        self.log_prob(etas)?.sum(1)
     }
 }
 
 impl BlackBoxLikelihood for FixedGaussianLikelihood {
     fn log_likelihood(&self, etas: &[&Tensor]) -> Result<Tensor> {
-        let eta = etas[0]; // (S, n, k)
-        let diff_sq = eta.broadcast_sub(&self.y)?.sqr()?;
-        let log_prob = ((diff_sq * (-self.inv_2var))? + (-0.5 * self.log_2pi_var))?;
-        log_prob.sum(2)?.sum(1)
+        self.log_prob(etas)?.sum(2)?.sum(1)
     }
 }
 
@@ -102,6 +124,29 @@ mod tests {
         // With perfect fit and var=1, log_lik ≈ -0.5 * 3 * log(2π) ≈ -2.76
         println!("Gaussian log_lik (perfect fit): {}", val);
 
+        Ok(())
+    }
+
+    #[test]
+    fn masked_entries_are_left_out() -> Result<()> {
+        let device = Device::Cpu;
+        // (n, k) = (3, 2); entry (1, 0) is missing
+        let y = Tensor::from_vec(vec![0.5f32, 1.0, 9.0, -1.0, 2.0, 0.0], (3, 2), &device)?;
+        let mask = Tensor::from_vec(vec![1.0f32, 1.0, 0.0, 1.0, 1.0, 1.0], (3, 2), &device)?;
+        let eta = Tensor::from_vec(vec![0.0f32, 0.5, 1.0, -0.5, 1.5, 0.5], (1, 3, 2), &device)?;
+        let masked = FixedGaussianLikelihood::new(y, 1.0)
+            .with_mask(mask)
+            .log_likelihood(&[&eta])?
+            .get(0)?
+            .to_scalar::<f32>()?;
+        // the same terms without the missing entry
+        let obs_y = Tensor::from_vec(vec![0.5f32, 1.0, -1.0, 2.0, 0.0], (1, 5), &device)?;
+        let obs_eta = Tensor::from_vec(vec![0.0f32, 0.5, -0.5, 1.5, 0.5], (1, 1, 5), &device)?;
+        let want = FixedGaussianLikelihood::new(obs_y, 1.0)
+            .log_likelihood(&[&obs_eta])?
+            .get(0)?
+            .to_scalar::<f32>()?;
+        assert!((masked - want).abs() < 1e-5, "{masked} vs {want}");
         Ok(())
     }
 }
