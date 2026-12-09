@@ -22,7 +22,7 @@ use crate::io::results::{write_parameters, write_variant_results, VariantRow};
 use crate::summary_stats::rss::RssSvd;
 use crate::summary_stats::{
     compute_uniform_ld_blocks, estimate_ld_blocks, read_ld_blocks, read_sumstat_zscores_with_n,
-    LdBlock, LdBlockParams,
+    LdBlock, LdBlockParams, SumstatZscores,
 };
 
 // ── Shared result types ─────────────────────────────────────────────────────
@@ -145,7 +145,9 @@ pub trait RssBlockFitter: Sync {
 /// Preprocessed summary statistics data, ready for per-block fitting.
 pub struct SumstatInput {
     pub geno: GenotypeMatrix,
+    /// Shape (variants × traits); NaN = missing.
     pub zscores: DMatrix<f32>,
+    pub trait_names: Vec<Box<str>>,
     pub blocks: Vec<LdBlock>,
     pub median_n: u64,
     pub max_rank: usize,
@@ -164,7 +166,11 @@ pub fn read_sumstat_input(args: &SumstatInputParams) -> Result<SumstatInput> {
     info!("Reference panel: {} individuals x {} SNPs", n, m);
 
     // ── Read summary statistics ──────────────────────────────────────────
-    let (zscores, median_n) = read_sumstat_zscores_with_n(
+    let SumstatZscores {
+        zscores,
+        trait_names,
+        median_n,
+    } = read_sumstat_zscores_with_n(
         &args.sumstat,
         &geno.snp_ids,
         &geno.chromosomes,
@@ -206,6 +212,7 @@ pub fn read_sumstat_input(args: &SumstatInputParams) -> Result<SumstatInput> {
     Ok(SumstatInput {
         geno,
         zscores,
+        trait_names,
         blocks,
         median_n,
         max_rank,
@@ -327,7 +334,12 @@ pub fn estimate_adaptive_prior_vars(
             continue;
         }
         let x_block = block_genotypes(&input.geno, block);
-        let z_block = input.zscores.rows(block.snp_start, block_m).clone_owned();
+        // a missing z-score counts as no association
+        let z_block =
+            input
+                .zscores
+                .rows(block.snp_start, block_m)
+                .map(|z| if z.is_nan() { 0.0 } else { z });
         if let Ok(slopes) =
             RssSvd::estimate_block_h2(&x_block, &z_block, input.max_rank, block_lambda)
         {
@@ -485,14 +497,19 @@ pub fn write_sumstat_output(
 ) -> Result<()> {
     let t = input.zscores.ncols();
 
-    let variant_rows = build_sumstat_variant_rows(block_results, &input.blocks, &input.zscores, t);
+    let variant_rows = build_sumstat_variant_rows(
+        block_results,
+        &input.blocks,
+        &input.zscores,
+        &input.trait_names,
+    );
 
     let num_threads = rayon::current_num_threads().max(1) as u32;
     let tpool = ThreadPool::new(num_threads)?;
 
     write_variant_results(
         &format!("{}.results.bed.gz", output),
-        &["trait_idx"],
+        &["trait"],
         &variant_rows,
         &input.geno,
         &tpool,
@@ -505,6 +522,7 @@ pub fn write_sumstat_output(
         "num_individuals": input.geno.num_individuals(),
         "num_snps": input.geno.num_snps(),
         "num_traits": t,
+        "traits": &input.trait_names,
         "median_n": input.median_n,
         "num_blocks": input.blocks.len(),
         "num_components": run.num_components,
@@ -615,22 +633,29 @@ pub fn filter_individuals(geno: &mut GenotypeMatrix, indices: &[usize]) {
 }
 
 /// Build variant result rows from block-level fine-mapping output.
+/// One row per variant and trait of each block, labelled by trait name. A
+/// trait with no z-score in a block (not measured there, or not assigned to it)
+/// has no rows for that block.
 pub fn build_sumstat_variant_rows(
     sorted_results: &[(usize, BlockFitResult)],
     blocks: &[LdBlock],
     zscores: &DMatrix<f32>,
-    t: usize,
+    trait_names: &[Box<str>],
 ) -> Vec<VariantRow> {
     let mut rows = Vec::new();
     for (block_idx, result) in sorted_results {
         let block = &blocks[*block_idx];
         let block_m = block.num_snps();
+        let z_block = zscores.rows(block.snp_start, block_m);
+        let traits: Vec<usize> = (0..zscores.ncols())
+            .filter(|&k| z_block.column(k).iter().any(|z| !z.is_nan()))
+            .collect();
         for snp_j in 0..block_m {
             let global_snp = block.snp_start + snp_j;
-            for trait_k in 0..t {
+            for &trait_k in &traits {
                 rows.push(VariantRow {
                     snp_idx: global_snp,
-                    labels: vec![Box::from(trait_k.to_string())],
+                    labels: vec![trait_names[trait_k].clone()],
                     pip: result.pip[(snp_j, trait_k)],
                     effect_mean: result.effect_mean[(snp_j, trait_k)],
                     effect_std: result.effect_std[(snp_j, trait_k)],

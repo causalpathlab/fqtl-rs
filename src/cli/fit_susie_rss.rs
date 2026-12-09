@@ -22,8 +22,8 @@ use fqtl_rs::susie::{
 };
 
 use super::common::{
-    num_iterations, DeviceArgs, GenotypeArgs, LdBlockArgs, ModelArg, RunArgs, SeedArgs, SgvbArgs,
-    SusieModelArgs,
+    num_iterations, skipped_json, DeviceArgs, GeneArgs, GenotypeArgs, LdBlockArgs, ModelArg,
+    RunArgs, SeedArgs, SgvbArgs, SusieModelArgs,
 };
 
 /// Inference algorithm for `fit-susie-rss`.
@@ -46,9 +46,11 @@ pub struct FitSusieRssArgs {
         help = "GWAS summary statistics file (.sumstats.bed.gz)",
         long_help = "BGZF-compressed summary statistics file in BED-like format.\n\
                      Required columns: chr, end (or pos), z (or zscore). Optional columns:\n\
-                     start, snp_id, a1/ea, a2/nea, trait_idx, n, beta, se, pvalue.\n\
-                     SNPs are matched to the reference panel by chr+position.\n\
-                     Strand-ambiguous alleles (A/T, C/G) are automatically dropped."
+                     start, snp_id, a1/ea, a2/nea, trait_idx (or trait), n, beta, se, pvalue.\n\
+                     The trait column holds column indices (0, 1, ...) or trait names, such as\n\
+                     gene ids for --genes. SNPs are matched to the reference panel by\n\
+                     chr+position; a SNP without a z-score for a trait is left out of that\n\
+                     trait's fit. Strand-ambiguous alleles (A/T, C/G) are automatically dropped."
     )]
     pub sumstat: Box<str>,
 
@@ -58,6 +60,9 @@ pub struct FitSusieRssArgs {
 
     #[command(flatten)]
     pub ld: LdBlockArgs,
+
+    #[command(flatten)]
+    pub genes: GeneArgs,
 
     #[arg(
         long,
@@ -263,18 +268,20 @@ pub fn run(args: &FitSusieRssArgs) -> Result<()> {
     );
 
     let input_params = args.input_params();
-    let input = read_sumstat_input(&input_params)?;
+    let mut input = read_sumstat_input(&input_params)?;
+    let skipped = assign_traits_to_blocks(args, &mut input)?;
 
     let mut prior_vars = args.model.prior_vars()?;
     if prior_vars.is_empty() {
         prior_vars = estimate_adaptive_prior_vars(&input, run.num_components, run.lambda);
     }
 
-    let (results, extra_params) = match (algo, args.prs) {
+    let (results, mut extra_params) = match (algo, args.prs) {
         (RssAlgorithm::Mcmc, _) => fit_mcmc(args, &input, &run, &prior_vars)?,
         (_, true) => fit_prs(args, algo, &input, &run, &prior_vars, &device)?,
         _ => fit_sgvb(args, &input, &run, prior_vars, &device)?,
     };
+    extra_params["skipped_traits"] = skipped_json(&input.trait_names, &skipped);
 
     write_sumstat_output(
         &input,
@@ -289,6 +296,42 @@ pub fn run(args: &FitSusieRssArgs) -> Result<()> {
 }
 
 type BlockResults = Vec<(usize, BlockFitResult)>;
+
+/// With `--genes`, keep each trait's z-scores only in the LD block holding its
+/// gene's TSS: elsewhere they become missing, so the trait is neither fitted
+/// nor reported there. Returns the traits left out entirely.
+fn assign_traits_to_blocks(
+    args: &FitSusieRssArgs,
+    input: &mut SumstatInput,
+) -> Result<Vec<(usize, String)>> {
+    if args.genes.genes.is_none() {
+        return Ok(Vec::new());
+    }
+    let assigned = args.genes.assign(
+        &input.blocks,
+        &input.geno,
+        &input.trait_names,
+        args.reference.chromosome.as_deref(),
+    )?;
+    let t = input.zscores.ncols();
+    for (block, traits) in input.blocks.iter().zip(&assigned.per_block) {
+        for k in (0..t).filter(|k| !traits.contains(k)) {
+            input
+                .zscores
+                .view_mut((block.snp_start, k), (block.num_snps(), 1))
+                .fill(f32::NAN);
+        }
+    }
+    // variants outside every block belong to no trait
+    let mut in_block = vec![false; input.zscores.nrows()];
+    for b in &input.blocks {
+        in_block[b.snp_start..b.snp_end].fill(true);
+    }
+    for (j, _) in in_block.iter().enumerate().filter(|(_, &b)| !b) {
+        input.zscores.row_mut(j).fill(f32::NAN);
+    }
+    Ok(assigned.skipped)
+}
 
 /// SGVB on the RSS likelihood, one fit per block and prior variance.
 fn fit_sgvb(
@@ -475,9 +518,11 @@ fn fit_prs(
     device: &Device,
 ) -> Result<(BlockResults, serde_json::Value)> {
     let t = input.zscores.ncols();
+    // a missing z-score counts as no association
+    let z0 = input.zscores.map(|z| if z.is_nan() { 0.0 } else { z });
     let yhat = compute_all_polygenic_scores_ridge(
         &input.geno.genotypes,
-        &input.zscores,
+        &z0,
         &input.blocks,
         args.ridge_lambda,
     )?;
