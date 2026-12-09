@@ -272,7 +272,10 @@ fn dosage_matrix(geno: &GenotypeMatrix, keep: &[usize]) -> DMatrix<f64> {
     g
 }
 
-/// Long table: one row per round × variant × {aggregate, cut 1, cut 2}.
+/// Long table: one row per round × variant × {aggregate, cut 1, cut 2}. A cut
+/// row's z is its theta / se; the aggregate row's theta and se are the
+/// ABF-weighted effect and its IJ se, and its z is the joint Wald z of the cuts
+/// (the one used for selection), so it is not theta / se.
 fn write_history(path: &str, res: &NattoResult, geno: &GenotypeMatrix) -> Result<()> {
     let mut round = Vec::new();
     let mut variant: Vec<Box<str>> = Vec::new();
