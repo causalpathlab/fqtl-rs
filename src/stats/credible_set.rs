@@ -1,4 +1,4 @@
-use nalgebra::{DMatrix, DVector};
+use nalgebra::DMatrix;
 use num_traits::float::TotalOrder;
 use num_traits::Float;
 
@@ -64,7 +64,7 @@ pub fn credible_sets(
             let a: Vec<f32> = a.iter().map(|&v| v / mass).collect();
             let cs = credible_set(&a, coverage);
             if let Some((x, min)) = purity_filter {
-                if purity(x, &cs) < min {
+                if !is_pure(x, &cs, min) {
                     return None;
                 }
             }
@@ -76,30 +76,56 @@ pub fn credible_sets(
         .collect()
 }
 
-/// Smallest absolute Pearson correlation between the `members` columns of `x`
-/// (at most the first [`PURITY_MAX_MEMBERS`]); 1 for a single member.
-pub fn purity(x: &DMatrix<f32>, members: &[usize]) -> f32 {
+/// Whether every pair among the `members` columns of `x` (at most the first
+/// [`PURITY_MAX_MEMBERS`]) has absolute Pearson correlation at least `min`;
+/// stops at the first pair below it. A single member is pure.
+fn is_pure(x: &DMatrix<f32>, members: &[usize], min: f32) -> bool {
     let members = &members[..members.len().min(PURITY_MAX_MEMBERS)];
-    let cols: Vec<DVector<f32>> = members
+    if members.len() < 2 {
+        return true;
+    }
+    let mean_norm: Vec<(f32, f32)> = members
         .iter()
         .map(|&j| {
             let c = x.column(j);
-            let centred = c.add_scalar(-c.mean());
-            let norm = centred.norm();
-            if norm > 0.0 {
-                centred / norm
-            } else {
-                centred
-            }
+            let mu = c.mean();
+            (
+                mu,
+                c.iter().map(|&v| (v - mu) * (v - mu)).sum::<f32>().sqrt(),
+            )
         })
         .collect();
-    let mut min = 1.0f32;
-    for a in 0..cols.len() {
-        for b in a + 1..cols.len() {
-            min = min.min(cols[a].dot(&cols[b]).abs());
+    for a in 0..members.len() {
+        let (xa, (ma, na)) = (x.column(members[a]), mean_norm[a]);
+        for b in a + 1..members.len() {
+            let (xb, (mb, nb)) = (x.column(members[b]), mean_norm[b]);
+            let dot: f32 = xa
+                .iter()
+                .zip(xb.iter())
+                .map(|(&u, &v)| (u - ma) * (v - mb))
+                .sum();
+            let denom = na * nb;
+            let r = if denom > 0.0 { dot / denom } else { 0.0 };
+            if r.abs() < min {
+                return false;
+            }
         }
     }
-    min
+    true
+}
+
+/// Per variable (of `p`), the effect of the set holding it, if any: the one
+/// where its weight is largest when sets overlap.
+pub fn set_of_each_variable(sets: &[CredibleSet], p: usize) -> Vec<Option<usize>> {
+    let mut best: Vec<Option<(usize, f32)>> = vec![None; p];
+    for set in sets {
+        for &(j, a) in &set.members {
+            if best[j].is_none_or(|(_, b)| a > b) {
+                best[j] = Some((set.effect, a));
+            }
+        }
+    }
+    best.into_iter().map(|b| b.map(|(l, _)| l)).collect()
 }
 
 #[cfg(test)]
@@ -149,9 +175,10 @@ mod tests {
         assert_eq!(pure.len(), 1);
         assert_eq!(pure[0].effect, 0);
         assert_eq!(pure[0].members, vec![(0, 0.5), (1, 0.48)]);
-        assert!((purity(&x, &[0, 1]) - 1.0).abs() < 1e-6);
-        assert!(purity(&x, &[0, 2]) < 1e-6);
-        assert_eq!(purity(&x, &[2]), 1.0);
+        assert!(is_pure(&x, &[0, 1], 0.999));
+        assert!(!is_pure(&x, &[0, 2], 1e-6));
+        assert!(is_pure(&x, &[2], 1.0));
+        assert_eq!(set_of_each_variable(&pure, 3), vec![Some(0), Some(0), None]);
     }
 
     #[test]

@@ -35,8 +35,16 @@ pub struct CredibleSetRow {
     pub cum_alpha: f32,
 }
 
-fn cs_label(effect: Option<usize>) -> String {
-    effect.map_or_else(|| ".".into(), |l| format!("L{}", l + 1))
+/// A credible-set label: `L{effect + 1}`, or `.` for none.
+struct CsLabel(Option<usize>);
+
+impl std::fmt::Display for CsLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(l) => write!(f, "L{}", l + 1),
+            None => f.write_str("."),
+        }
+    }
 }
 
 /// Write variant-level fine-mapping results to a BED.GZ file.
@@ -81,7 +89,7 @@ pub fn write_variant_results(
             writer,
             "\t{:.6}\t{}\t{:.6}\t{:.6}\t{:.4}",
             row.pip,
-            cs_label(row.cs),
+            CsLabel(row.cs),
             row.posterior_mean,
             row.posterior_se,
             row.z_marginal,
@@ -121,7 +129,7 @@ pub fn write_credible_sets(
             writer,
             "{}\t{}\t{}\t{:.6}\t{:.6}",
             row.block,
-            cs_label(Some(row.effect)),
+            CsLabel(Some(row.effect)),
             geno.snp_ids[row.snp_idx],
             row.alpha,
             row.cum_alpha,

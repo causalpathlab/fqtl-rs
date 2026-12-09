@@ -3,20 +3,19 @@ use clap::Args;
 use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::parquet::{write_table, Column};
 use fqtl_rs::io::plink::BedReader;
-use fqtl_rs::io::results::{write_credible_sets, write_parameters, write_variant_results};
+use fqtl_rs::io::results::write_parameters;
 use fqtl_rs::linalg::dmatrix::subset_columns;
 use fqtl_rs::natto::logistic::LogitParams;
 use fqtl_rs::natto::rounds::{bonferroni_cutoff, NUM_CUTS};
 use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
 use fqtl_rs::stats::CredibleSet;
 use fqtl_rs::summary_stats::pipeline::{
-    credible_set_rows, filter_individuals, read_genotypes, select_ld_blocks, variant_rows,
-    BlockFitResult, BlockTraitFit, GenotypeInputParams,
+    filter_individuals, read_genotypes, select_ld_blocks, write_fine_mapping, BlockFitResult,
+    BlockTraitFit, GenotypeInputParams,
 };
 use fqtl_rs::summary_stats::LdBlock;
 use log::{info, warn};
 use nalgebra::DMatrix;
-use rust_htslib::tpool::ThreadPool;
 use rustc_hash::FxHashMap as HashMap;
 
 use super::common::{
@@ -265,22 +264,13 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
 
     // ── output ──────────────────────────────────────────────────────────
     let out = &args.run.output;
-    let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
-    let results = block_results(&fits, &blocks);
-    write_variant_results(
-        &format!("{out}.results.bed.gz"),
-        &["trait"],
+    write_fine_mapping(
+        out,
+        &block_results(&fits, &blocks),
+        &blocks,
+        names,
         &EXTRA_COLUMNS,
-        &variant_rows(&results, &blocks, names),
         &geno,
-        &tpool,
-    )?;
-    write_credible_sets(
-        &format!("{out}.credible_sets.tsv.gz"),
-        &["trait"],
-        &credible_set_rows(&results, &blocks, names),
-        &geno,
-        &tpool,
     )?;
     write_history(
         &format!("{out}.history.parquet"),
@@ -294,20 +284,6 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
         .iter()
         .map(|f| {
             let block = &blocks[f.block];
-            let cs: Vec<Vec<&str>> = f
-                .res
-                .credible_sets
-                .iter()
-                .map(|s| {
-                    s.iter()
-                        .map(|&j| geno.snp_ids[block.snp_start + j].as_ref())
-                        .collect()
-                })
-                .collect();
-            info!(
-                "natto: trait {}: credible sets {:?}",
-                names[f.trait_idx], cs
-            );
             serde_json::json!({
                 "trait": names[f.trait_idx],
                 "block": f.block,
@@ -400,29 +376,13 @@ const EXTRA_COLUMNS: [&str; 2] = ["theta", "theta_se"];
 /// the posterior moments over the selected effects, the round-1 Wald z, the
 /// credible sets, and the final round's theta and se ([`EXTRA_COLUMNS`]).
 fn block_results(fits: &[TraitFit], blocks: &[LdBlock]) -> Vec<(usize, BlockTraitFit)> {
-    let to_f32 = |rows: &[Vec<f64>]| -> Vec<Vec<f32>> {
-        rows.iter()
-            .map(|r| r.iter().map(|&v| v as f32).collect())
-            .collect()
-    };
     fits.chunk_by(|a, b| a.block == b.block)
         .map(|fs| {
             let m = blocks[fs[0].block].num_snps();
             let col = |v: fn(&NattoResult) -> &[f64]| {
                 DMatrix::from_fn(m, fs.len(), |j, c| v(&fs[c].res)[j] as f32)
             };
-            let mut fit = BlockTraitFit::new(
-                fs.iter().map(|f| f.trait_idx).collect(),
-                BlockFitResult {
-                    pip: col(|r| &r.pip),
-                    posterior_mean: col(|r| &r.posterior_mean),
-                    posterior_se: col(|r| &r.posterior_se),
-                    avg_elbo: f32::NAN,
-                    alpha: fs.iter().map(|f| to_f32(&f.res.alpha)).collect(),
-                },
-                col(|r| &r.first().z_wald),
-            );
-            fit.credible_sets = fs
+            let credible_sets = fs
                 .iter()
                 .map(|f| {
                     let r = &f.res;
@@ -436,7 +396,18 @@ fn block_results(fits: &[TraitFit], blocks: &[LdBlock]) -> Vec<(usize, BlockTrai
                         .collect()
                 })
                 .collect();
-            fit.extra = vec![col(|r| &r.last().theta), col(|r| &r.last().se)];
+            let fit = BlockTraitFit {
+                traits: fs.iter().map(|f| f.trait_idx).collect(),
+                fit: BlockFitResult {
+                    pip: col(|r| &r.pip),
+                    posterior_mean: col(|r| &r.posterior_mean),
+                    posterior_se: col(|r| &r.posterior_se),
+                    avg_elbo: f32::NAN,
+                    credible_sets,
+                },
+                z: col(|r| &r.first().z_wald),
+                extra: vec![col(|r| &r.last().theta), col(|r| &r.last().se)],
+            };
             (fs[0].block, fit)
         })
         .collect()

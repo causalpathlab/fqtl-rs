@@ -158,7 +158,7 @@ fn fit_observed(
         )?;
 
         info!("  {}, avg_elbo={:.2}", label, elbo.total);
-        results.push(PriorFitResult::new(&genetic, elbo, k)?);
+        results.push(PriorFitResult::new(&genetic, elbo, k, x_block)?);
     }
 
     Ok(PerPriorFitResult { fits: results })

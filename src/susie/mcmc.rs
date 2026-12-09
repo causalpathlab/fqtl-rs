@@ -7,6 +7,7 @@ use crate::engine::mcmc::sparse_regression::{
 };
 use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
 use crate::summary_stats::rss::{fittable_groups, RssSvd};
+use crate::susie::susie_credible_sets;
 use anyhow::Result;
 use nalgebra::DMatrix;
 
@@ -100,7 +101,7 @@ impl RssBlockFitter for McmcSampler {
         let mut pip_mat = DMatrix::<f32>::zeros(p, t);
         let mut eff_mean_mat = DMatrix::<f32>::zeros(p, t);
         let mut eff_std_mat = DMatrix::<f32>::zeros(p, t);
-        let mut alpha = vec![Vec::new(); t];
+        let mut credible_sets = vec![Vec::new(); t];
 
         // Traits observing the same variants share one SVD; a trait's missing
         // variants are left out of its fit and get zero results.
@@ -164,7 +165,8 @@ impl RssBlockFitter for McmcSampler {
                     .copy_from_slice(&result.posterior_mean_beta);
                 eff_std.column_mut(c).copy_from_slice(&std_beta);
                 if matches!(cfg.prior_type, McmcPriorType::Susie) {
-                    alpha[tt] = group.scatter_effects(&mean_alphas(&result.samples), p);
+                    let sets = susie_credible_sets(&mean_alphas(&result.samples), &x_obs);
+                    credible_sets[tt] = group.scatter_sets(&sets);
                 }
             }
             group.scatter(&pip, &mut pip_mat);
@@ -177,7 +179,7 @@ impl RssBlockFitter for McmcSampler {
             posterior_mean: eff_mean_mat,
             posterior_se: eff_std_mat,
             avg_elbo: f32::NAN,
-            alpha,
+            credible_sets,
         })
     }
 

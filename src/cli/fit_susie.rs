@@ -6,16 +6,14 @@ use anyhow::{bail, ensure, Result};
 use clap::{Args, ValueEnum};
 use log::{info, warn};
 use nalgebra::DMatrix;
-use rust_htslib::tpool::ThreadPool;
 
-use fqtl_rs::io::results::{write_credible_sets, write_parameters, write_variant_results};
+use fqtl_rs::io::results::write_parameters;
 use fqtl_rs::linalg::dmatrix::{subset_columns, subset_rows};
 use fqtl_rs::linalg::traits::MatOps;
 use fqtl_rs::stats::{is_degenerate, mean_sd, standardize};
 use fqtl_rs::summary_stats::pipeline::{
-    block_genotypes, credible_set_rows, filter_individuals, fit_blocks_with, read_genotypes,
-    report_top_hits, select_ld_blocks, variant_rows, BlockFitResult, BlockTraitFit,
-    GenotypeInputParams,
+    block_genotypes, filter_individuals, fit_blocks_with, read_genotypes, report_top_hits,
+    select_ld_blocks, write_fine_mapping, BlockFitResult, BlockTraitFit, GenotypeInputParams,
 };
 use fqtl_rs::summary_stats::rss::observed_groups;
 use fqtl_rs::summary_stats::LdBlock;
@@ -211,31 +209,14 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
                 };
                 fit_block_sgvb(&x_block, &y_block, None, &config, &device)?
             };
-            let mut res = BlockTraitFit::new(traits.clone(), fit, z);
-            res.set_susie_credible_sets(&x_block);
-            Ok(res)
+            Ok(BlockTraitFit::new(traits.clone(), fit, z))
         },
     )?;
 
     // ── output ──────────────────────────────────────────────────────────
     report_top_hits(&results, &blocks, names, &geno);
     let out = &args.run.output;
-    let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
-    write_variant_results(
-        &format!("{out}.results.bed.gz"),
-        &["trait"],
-        &[],
-        &variant_rows(&results, &blocks, names),
-        &geno,
-        &tpool,
-    )?;
-    write_credible_sets(
-        &format!("{out}.credible_sets.tsv.gz"),
-        &["trait"],
-        &credible_set_rows(&results, &blocks, names),
-        &geno,
-        &tpool,
-    )?;
+    write_fine_mapping(out, &results, &blocks, names, &[], &geno)?;
     write_parameters(
         &format!("{out}.parameters.json"),
         &serde_json::json!({

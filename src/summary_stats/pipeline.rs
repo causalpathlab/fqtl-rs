@@ -22,7 +22,7 @@ use crate::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
 use crate::io::results::{
     write_credible_sets, write_parameters, write_variant_results, CredibleSetRow, VariantRow,
 };
-use crate::stats::{credible_sets, CredibleSet};
+use crate::stats::{set_of_each_variable, CredibleSet};
 use crate::summary_stats::rss::RssSvd;
 use crate::summary_stats::{
     compute_uniform_ld_blocks, estimate_ld_blocks, read_ld_blocks, read_sumstat_zscores_with_n,
@@ -42,10 +42,9 @@ pub struct BlockFitResult {
     pub posterior_se: DMatrix<f32>,
     /// Diagnostic score (ELBO for SGVB, NaN for MCMC).
     pub avg_elbo: f32,
-    /// Per trait column, each single effect's weights over the block's
-    /// variants, `alpha[t][l][j]`; no effects for a model without single
-    /// effects (spike-and-slab) or a column not fitted.
-    pub alpha: Vec<Vec<Vec<f32>>>,
+    /// Per trait column, its credible sets over the block's variants; none for
+    /// a model without single effects (spike-and-slab) or a column not fitted.
+    pub credible_sets: Vec<Vec<CredibleSet>>,
 }
 
 impl BlockFitResult {
@@ -56,7 +55,7 @@ impl BlockFitResult {
             posterior_mean: DMatrix::zeros(p, k),
             posterior_se: DMatrix::zeros(p, k),
             avg_elbo,
-            alpha: vec![Vec::new(); k],
+            credible_sets: vec![Vec::new(); k],
         }
     }
 }
@@ -69,41 +68,19 @@ pub struct BlockTraitFit {
     pub fit: BlockFitResult,
     /// Marginal z-scores, shape (block variants, traits).
     pub z: DMatrix<f32>,
-    /// Per trait, the credible sets reported (variants within the block).
-    pub credible_sets: Vec<Vec<CredibleSet>>,
     /// Method-specific columns, each of shape (block variants, traits).
     pub extra: Vec<DMatrix<f32>>,
 }
 
-/// Coverage of a SuSiE credible set.
-pub const SUSIE_COVERAGE: f32 = 0.95;
-/// A SuSiE credible set whose members' smallest absolute correlation is
-/// below this is not reported (susieR's `min_abs_corr`).
-pub const SUSIE_MIN_PURITY: f32 = 0.5;
-
 impl BlockTraitFit {
-    /// A fit without credible sets or extra columns yet.
+    /// A fit without extra columns.
     pub fn new(traits: Vec<usize>, fit: BlockFitResult, z: DMatrix<f32>) -> Self {
-        let k = traits.len();
         Self {
             traits,
             fit,
             z,
-            credible_sets: vec![Vec::new(); k],
             extra: Vec::new(),
         }
-    }
-
-    /// SuSiE credible sets of each trait from its single effects: at
-    /// [`SUSIE_COVERAGE`], pure to [`SUSIE_MIN_PURITY`] in `x_block` (the
-    /// block's standardized genotypes, or the LD reference's).
-    pub fn set_susie_credible_sets(&mut self, x_block: &DMatrix<f32>) {
-        self.credible_sets = self
-            .fit
-            .alpha
-            .iter()
-            .map(|a| credible_sets(a, SUSIE_COVERAGE, Some((x_block, SUSIE_MIN_PURITY))))
-            .collect();
     }
 
     /// The traits with a z-score in `block` out of a result over every trait.
@@ -118,7 +95,10 @@ impl BlockTraitFit {
                 posterior_mean: pick(&result.posterior_mean),
                 posterior_se: pick(&result.posterior_se),
                 avg_elbo: result.avg_elbo,
-                alpha: traits.iter().map(|&t| result.alpha[t].clone()).collect(),
+                credible_sets: traits
+                    .iter()
+                    .map(|&t| result.credible_sets[t].clone())
+                    .collect(),
             },
             z_block.select_columns(&traits),
         )
@@ -616,30 +596,13 @@ pub fn write_sumstat_output(
 ) -> Result<()> {
     let t = input.zscores.ncols();
 
-    let mut results = observed_results(block_results, &input.blocks, &input.zscores);
-    for (b, res) in &mut results {
-        if res.fit.alpha.iter().any(|a| !a.is_empty()) {
-            res.set_susie_credible_sets(&block_genotypes(&input.geno, &input.blocks[*b]));
-        }
-    }
-
-    let num_threads = rayon::current_num_threads().max(1) as u32;
-    let tpool = ThreadPool::new(num_threads)?;
-
-    write_variant_results(
-        &format!("{}.results.bed.gz", output),
-        &["trait"],
+    write_fine_mapping(
+        output,
+        &observed_results(block_results, &input.blocks, &input.zscores),
+        &input.blocks,
+        &input.trait_names,
         &[],
-        &variant_rows(&results, &input.blocks, &input.trait_names),
         &input.geno,
-        &tpool,
-    )?;
-    write_credible_sets(
-        &format!("{}.credible_sets.tsv.gz", output),
-        &["trait"],
-        &credible_set_rows(&results, &input.blocks, &input.trait_names),
-        &input.geno,
-        &tpool,
     )?;
 
     let mut params = serde_json::json!({
@@ -758,7 +721,7 @@ pub fn filter_individuals(geno: &mut GenotypeMatrix, indices: &[usize]) {
 /// Result rows: one per variant and fitted trait of each block, labelled by
 /// trait name, by position and then trait (the order tabix needs; `results`
 /// are in block order).
-pub fn variant_rows(
+fn variant_rows(
     results: &[(usize, BlockTraitFit)],
     blocks: &[LdBlock],
     trait_names: &[Box<str>],
@@ -766,28 +729,18 @@ pub fn variant_rows(
     let mut rows = Vec::new();
     for (block_idx, res) in results {
         let block = &blocks[*block_idx];
-        // per trait, each variant's set: the one where its alpha is largest
-        let cs: Vec<Vec<Option<(usize, f32)>>> = res
+        let cs: Vec<Vec<Option<usize>>> = res
+            .fit
             .credible_sets
             .iter()
-            .map(|sets| {
-                let mut best: Vec<Option<(usize, f32)>> = vec![None; block.num_snps()];
-                for set in sets {
-                    for &(j, a) in &set.members {
-                        if best[j].is_none_or(|(_, b)| a > b) {
-                            best[j] = Some((set.effect, a));
-                        }
-                    }
-                }
-                best
-            })
+            .map(|sets| set_of_each_variable(sets, block.num_snps()))
             .collect();
         for j in 0..block.num_snps() {
             rows.extend(res.traits.iter().enumerate().map(|(c, &t)| VariantRow {
                 snp_idx: block.snp_start + j,
                 labels: vec![trait_names[t].clone()],
                 pip: res.fit.pip[(j, c)],
-                cs: cs[c][j].map(|(l, _)| l),
+                cs: cs[c][j],
                 posterior_mean: res.fit.posterior_mean[(j, c)],
                 posterior_se: res.fit.posterior_se[(j, c)],
                 z_marginal: res.z[(j, c)],
@@ -798,9 +751,44 @@ pub fn variant_rows(
     rows
 }
 
+/// Write a fine-mapping run's `{out}.results.bed.gz` (with `extra_columns`,
+/// the names of each result's [`BlockTraitFit::extra`]) and
+/// `{out}.credible_sets.tsv.gz`.
+pub fn write_fine_mapping(
+    out: &str,
+    results: &[(usize, BlockTraitFit)],
+    blocks: &[LdBlock],
+    trait_names: &[Box<str>],
+    extra_columns: &[&str],
+    geno: &GenotypeMatrix,
+) -> Result<()> {
+    ensure!(
+        results
+            .iter()
+            .all(|(_, r)| r.extra.len() == extra_columns.len()),
+        "each result needs one matrix per extra column {extra_columns:?}"
+    );
+    let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
+    write_variant_results(
+        &format!("{out}.results.bed.gz"),
+        &["trait"],
+        extra_columns,
+        &variant_rows(results, blocks, trait_names),
+        geno,
+        &tpool,
+    )?;
+    write_credible_sets(
+        &format!("{out}.credible_sets.tsv.gz"),
+        &["trait"],
+        &credible_set_rows(results, blocks, trait_names),
+        geno,
+        &tpool,
+    )
+}
+
 /// Credible-set rows: per block, trait and set, its members by decreasing
 /// alpha.
-pub fn credible_set_rows(
+fn credible_set_rows(
     results: &[(usize, BlockTraitFit)],
     blocks: &[LdBlock],
     trait_names: &[Box<str>],
@@ -808,7 +796,7 @@ pub fn credible_set_rows(
     let mut rows = Vec::new();
     for (block_idx, res) in results {
         let block = &blocks[*block_idx];
-        for (&t, sets) in res.traits.iter().zip(&res.credible_sets) {
+        for (&t, sets) in res.traits.iter().zip(&res.fit.credible_sets) {
             for set in sets {
                 let mut cum = 0.0f32;
                 rows.extend(set.members.iter().map(|&(j, alpha)| {

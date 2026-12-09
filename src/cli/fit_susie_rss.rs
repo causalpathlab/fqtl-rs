@@ -375,7 +375,7 @@ fn fit_sgvb(
         &input.blocks,
         run.num_jobs,
         zeros,
-        |r| r.best_result().avg_elbo,
+        |r| r.best_avg_elbo(),
         |block_idx, block| {
             let x_block = block_genotypes(&input.geno, block);
             let z_block = input
@@ -579,13 +579,14 @@ fn fit_prs(
             }
         };
         // back to every trait's column; the others stay zero
+        let mut fit = fit;
         let mut full = BlockFitResult::zeros(block.num_snps(), t, fit.avg_elbo);
         for (c, &k) in traits.iter().enumerate() {
             full.pip.set_column(k, &fit.pip.column(c));
             full.posterior_mean
                 .set_column(k, &fit.posterior_mean.column(c));
             full.posterior_se.set_column(k, &fit.posterior_se.column(c));
-            full.alpha[k] = fit.alpha[c].clone();
+            full.credible_sets[k] = std::mem::take(&mut fit.credible_sets[c]);
         }
         Ok(full)
     })?;

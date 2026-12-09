@@ -112,12 +112,10 @@ pub struct NattoResult {
     pub alpha: Vec<Vec<f64>>,
     /// Credible set of each effect (variant indices, by decreasing alpha).
     pub credible_sets: Vec<Vec<usize>>,
-    /// `theta[l][j]` and its IJ se from the round that selected effect `l`.
-    pub effect_theta: Vec<Vec<f64>>,
-    pub effect_se: Vec<Vec<f64>>,
     pub pip: Vec<f64>,
     /// Mean and sd of the effect over the alpha mixture of the selected
-    /// effects (see [`mixture_mean_se`]); 0 without a selection.
+    /// effects, each with the theta and IJ se of the round that selected it
+    /// (see [`mixture_mean_se`]); 0 without a selection.
     pub posterior_mean: Vec<f64>,
     pub posterior_se: Vec<f64>,
     pub cutoff: f64,
@@ -823,19 +821,13 @@ fn run(ctx: &Ctx, first: RoundStats) -> NattoResult {
     }
 
     let alpha: Vec<Vec<f64>> = effects.iter().map(|e| e.alpha.clone()).collect();
-    let effect_theta: Vec<Vec<f64>> = effects.iter().map(|e| e.theta.clone()).collect();
-    let effect_se: Vec<Vec<f64>> = effects.iter().map(|e| e.se.clone()).collect();
-    let (posterior_mean, posterior_se) = if alpha.is_empty() {
-        (vec![0.0; p], vec![0.0; p])
-    } else {
-        mixture_mean_se(&alpha, &effect_theta, &effect_se)
-    };
+    let theta: Vec<&[f64]> = effects.iter().map(|e| e.theta.as_slice()).collect();
+    let se: Vec<&[f64]> = effects.iter().map(|e| e.se.as_slice()).collect();
+    let (posterior_mean, posterior_se) = mixture_mean_se(p, &alpha, &theta, &se);
     NattoResult {
         history,
         pip: pip(&alpha, p),
         alpha,
-        effect_theta,
-        effect_se,
         posterior_mean,
         posterior_se,
         credible_sets: effects.into_iter().map(|e| e.cs).collect(),
@@ -1047,11 +1039,10 @@ mod tests {
         let res = fit_natto(&y0, &g, &w, &prm).unwrap();
         assert!(!res.alpha.is_empty());
         // without backfitting, effect l is selected in round l + 1
-        for l in 0..res.alpha.len() {
-            assert_eq!(res.effect_theta[l], res.history[l].theta);
-            assert_eq!(res.effect_se[l], res.history[l].se);
-        }
-        let (m, se) = mixture_mean_se(&res.alpha, &res.effect_theta, &res.effect_se);
+        let rounds = &res.history[..res.alpha.len()];
+        let theta: Vec<&[f64]> = rounds.iter().map(|r| r.theta.as_slice()).collect();
+        let se: Vec<&[f64]> = rounds.iter().map(|r| r.se.as_slice()).collect();
+        let (m, se) = mixture_mean_se(g.ncols(), &res.alpha, &theta, &se);
         assert_eq!(res.posterior_mean, m);
         assert_eq!(res.posterior_se, se);
     }
