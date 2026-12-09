@@ -374,7 +374,7 @@ fn fit_sgvb(
         zeros,
         |r| r.best_result().avg_elbo,
         |block_idx, block| {
-            let x_block = block_genotypes(&input.geno, block);
+            let x_block = block_genotypes(&input.geno, block)?;
             let z_block = input
                 .zscores
                 .rows(block.snp_start, block.num_snps())
@@ -553,7 +553,7 @@ fn fit_prs(
         // only the traits with z-scores in this block (all, without --genes)
         let traits = observed_traits(&input.zscores.rows(block.snp_start, block.num_snps()));
         let y = subset_columns(&yhat, traits.iter().copied())?;
-        let x_block = block_genotypes(&input.geno, block);
+        let x_block = block_genotypes(&input.geno, block)?;
         let fit = match algo {
             RssAlgorithm::Cavi => fit_block_cavi(
                 &x_block,

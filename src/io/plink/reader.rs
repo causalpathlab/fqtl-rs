@@ -353,13 +353,20 @@ impl PlinkBed {
 /// PLINK BED format reader
 pub struct BedReader {
     bed: PlinkBed,
+    impute: bool,
 }
 
 impl BedReader {
-    /// Create a new BED reader from file prefix
+    /// Create a new BED reader from file prefix; it mean-imputes missing calls.
     pub fn new(bed_prefix: &str) -> Result<Self> {
         let bed = PlinkBed::new(bed_prefix)?;
-        Ok(Self { bed })
+        Ok(Self { bed, impute: true })
+    }
+
+    /// Whether missing calls are mean-imputed (the default), or kept as NaN
+    /// for a fit that leaves them out.
+    pub fn impute_missing(&mut self, on: bool) {
+        self.impute = on;
     }
 }
 
@@ -426,11 +433,17 @@ impl GenotypeReader for BedReader {
             val
         };
 
-        // Apply mean imputation for missing values (NaN)
         let (n, m) = (genotypes.nrows(), genotypes.ncols());
         let mut genotypes = genotypes;
-        info!("Applying mean imputation...");
-        impute_missing_with_mean(&mut genotypes);
+        if self.impute {
+            info!("Applying mean imputation...");
+            impute_missing_with_mean(&mut genotypes);
+        } else {
+            let missing = genotypes.iter().filter(|v| v.is_nan()).count();
+            if missing > 0 {
+                info!("{missing} missing genotype calls kept as missing");
+            }
+        }
 
         // Extract metadata
         let individual_ids: Vec<Box<str>> = self
@@ -605,6 +618,15 @@ mod tests {
         assert_eq!((val_sub.nrows(), val_sub.ncols()), (2, 2));
         assert_eq!(val_sub[(0, 0)], 2.0);
         assert_eq!(val_sub[(1, 0)], 1.0);
+
+        // the reader mean-imputes a missing call, unless told to keep it
+        let mut reader = BedReader::new(prefix_str).unwrap();
+        let imputed = reader.read(None, None).unwrap().genotypes;
+        assert_eq!(imputed[(1, 1)], 1.0);
+        reader.impute_missing(false);
+        let kept = reader.read(None, None).unwrap().genotypes;
+        assert!(kept[(1, 1)].is_nan());
+        assert_eq!(kept[(0, 1)], 0.0);
     }
 
     #[test]

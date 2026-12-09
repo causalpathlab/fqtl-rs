@@ -191,34 +191,49 @@ impl Design {
     }
 }
 
+/// Weight of row `i` (1 without weights).
+#[inline]
+fn weight(weights: Option<&[f64]>, i: usize) -> f64 {
+    weights.map_or(1.0, |w| w[i])
+}
+
 /// Penalized Bernoulli log-likelihood and the linear predictor it used.
-fn log_lik(x: &Design, y: &[f64], beta: &DVector<f64>, ridge: f64) -> (f64, DVector<f64>) {
+fn log_lik(
+    x: &Design,
+    y: &[f64],
+    weights: Option<&[f64]>,
+    beta: &DVector<f64>,
+    ridge: f64,
+) -> (f64, DVector<f64>) {
     let eta = x.linear_predictor(beta);
     let ll: f64 = eta
         .iter()
         .zip(y)
-        .map(|(&t, &yi)| {
+        .enumerate()
+        .map(|(i, (&t, &yi))| {
             // y log p + (1 - y) log(1 - p), written stably in eta
             let log1pexp = if t > 0.0 {
                 t + (-t).exp().ln_1p()
             } else {
                 t.exp().ln_1p()
             };
-            yi * t - log1pexp
+            weight(weights, i) * (yi * t - log1pexp)
         })
         .sum();
     let pen: f64 = beta.iter().skip(1).map(|b| b * b).sum();
     (ll - 0.5 * ridge * pen, eta)
 }
 
-/// Fit `y ~ Bernoulli(sigmoid(x beta))`, `y` in {0, 1}, by Newton with step
-/// halving, as `params` say. Column 0 of `x` is the intercept (not
-/// penalized). Newton starts from `start` (its leading
+/// Fit `y ~ Bernoulli(sigmoid(x beta))`, `y` in {0, 1}, each row's
+/// log-likelihood scaled by its weight (`None`: all 1; a row of weight 0 is
+/// left out), by Newton with step halving, as `params` say. Column 0 of `x`
+/// is the intercept (not penalized). Newton starts from `start` (its leading
 /// coefficients; the rest 0), such as the fit on the first columns of `x`, or
 /// else from the intercept-only fit. Returns `beta`.
 pub fn fit_logit(
     x: &Design,
     y: &[f64],
+    weights: Option<&[f64]>,
     params: &LogitParams,
     start: Option<&DVector<f64>>,
 ) -> DVector<f64> {
@@ -237,11 +252,17 @@ pub fn fit_logit(
             beta.rows_mut(0, b.len()).copy_from(b)
         }
         None => {
-            let ybar = (y.iter().sum::<f64>() / n as f64).clamp(1e-4, 1.0 - 1e-4);
+            let ybar = match weights {
+                None => y.iter().sum::<f64>() / n as f64,
+                Some(w) => {
+                    y.iter().zip(w).map(|(yi, wi)| yi * wi).sum::<f64>() / w.iter().sum::<f64>()
+                }
+            }
+            .clamp(1e-4, 1.0 - 1e-4);
             beta[0] = (ybar / (1.0 - ybar)).ln();
         }
     }
-    let (mut ll, mut eta) = log_lik(x, y, &beta, ridge);
+    let (mut ll, mut eta) = log_lik(x, y, weights, &beta, ridge);
 
     let mut pen = DVector::from_element(d, ridge);
     pen[0] = 0.0;
@@ -249,8 +270,19 @@ pub fn fit_logit(
 
     for _ in 0..params.max_iter {
         let p = eta.map(sigmoid);
-        let resid = DVector::from_iterator(n, y.iter().zip(p.iter()).map(|(yi, pi)| yi - pi));
-        let wt = p.map(|pi| (pi * (1.0 - pi)).max(1e-10));
+        let resid = DVector::from_iterator(
+            n,
+            y.iter()
+                .zip(p.iter())
+                .enumerate()
+                .map(|(i, (yi, pi))| weight(weights, i) * (yi - pi)),
+        );
+        let wt = DVector::from_iterator(
+            n,
+            p.iter()
+                .enumerate()
+                .map(|(i, pi)| weight(weights, i) * (pi * (1.0 - pi)).max(1e-10)),
+        );
         let mut hess = x.weighted_gram(&wt, &mut xw);
         let mut grad = x.tr_mul(&resid);
         for a in 0..d {
@@ -270,7 +302,7 @@ pub fn fit_logit(
         let mut improved = false;
         for _ in 0..30 {
             let cand = &beta + &step * t;
-            let (ll_new, eta_new) = log_lik(x, y, &cand, ridge);
+            let (ll_new, eta_new) = log_lik(x, y, weights, &cand, ridge);
             if ll_new.is_finite() && ll_new >= ll - 1e-12 {
                 improved = (ll_new - ll).abs() > params.tol * (1.0 + ll_new.abs());
                 beta = cand;
@@ -475,10 +507,13 @@ pub struct CrossFit {
 /// Cross-fitted propensities `Pr(A_i = 1 | covariates)` of several binary
 /// exposures sharing one set of covariates (the cuts of one variant), on the
 /// fold `designs`; an exposure's folds run in parallel, each fit started from
-/// its `starts` (per fold; see [`fit_logit`]). `None` exposures are skipped
-/// (and return `None`).
+/// its `starts` (per fold; see [`fit_logit`]). `weights` (per sample) scale
+/// the training rows; a sample of weight 0 is left out of the fits (it still
+/// gets a held-out propensity). `None` exposures are skipped (and return
+/// `None`).
 pub fn crossfit_propensities<const K: usize>(
     exposures: [Option<&[bool]>; K],
+    weights: Option<&[f64]>,
     starts: [Option<&[DVector<f64>]>; K],
     designs: &FoldDesigns,
     params: &LogitParams,
@@ -491,8 +526,12 @@ pub fn crossfit_propensities<const K: usize>(
                 .into_par_iter()
                 .map(|f| {
                     let (xtr, xte) = &designs.designs[f];
-                    let ytr: Vec<f64> = folds.train[f].iter().map(|&i| f64::from(a[i])).collect();
-                    let beta = fit_logit(xtr, &ytr, params, starts[c].map(|s| &s[f]));
+                    let train = &folds.train[f];
+                    let ytr: Vec<f64> = train.iter().map(|&i| f64::from(a[i])).collect();
+                    let wtr: Option<Vec<f64>> =
+                        weights.map(|w| train.iter().map(|&i| w[i]).collect());
+                    let beta =
+                        fit_logit(xtr, &ytr, wtr.as_deref(), params, starts[c].map(|s| &s[f]));
                     let pred = xte.linear_predictor(&beta).map(sigmoid).data.into();
                     (pred, beta)
                 })
@@ -537,6 +576,7 @@ mod tests {
         let beta = fit_logit(
             &x,
             &a,
+            None,
             &LogitParams {
                 ridge: 0.0,
                 ..LogitParams::default()
@@ -578,8 +618,8 @@ mod tests {
         let x = design(&w, &etas, &all);
         assert_eq!(x.ncols(), 3 + 3 + 2);
         let dense = Design::from(x.to_dense());
-        let structured = fit_logit(&x, &y, &LogitParams::default(), None);
-        let reference = fit_logit(&dense, &y, &LogitParams::default(), None);
+        let structured = fit_logit(&x, &y, None, &LogitParams::default(), None);
+        let reference = fit_logit(&dense, &y, None, &LogitParams::default(), None);
         // equal up to the f32 Hessian's rounding
         let e = |b: &DVector<f64>| dense.linear_predictor(b).map(sigmoid);
         let diff = (e(&structured) - e(&reference)).amax();
@@ -608,11 +648,45 @@ mod tests {
         let all: Vec<usize> = (0..n).collect();
         let narrow = design(&w, &[], &all);
         let wide = design(&w, &etas, &all);
-        let start = fit_logit(&narrow, &y, &LogitParams::default(), None);
-        let warm = fit_logit(&wide, &y, &LogitParams::default(), Some(&start));
-        let cold = fit_logit(&wide, &y, &LogitParams::default(), None);
+        let start = fit_logit(&narrow, &y, None, &LogitParams::default(), None);
+        let warm = fit_logit(&wide, &y, None, &LogitParams::default(), Some(&start));
+        let cold = fit_logit(&wide, &y, None, &LogitParams::default(), None);
         let e = |b: &DVector<f64>| wide.linear_predictor(b).map(sigmoid);
         let diff = (e(&warm) - e(&cold)).amax();
+        assert!(diff < 1e-6, "max |e| difference {diff:e}");
+    }
+
+    #[test]
+    fn zero_weight_rows_fit_as_left_out() {
+        // a row of weight 0 (a missing genotype call) changes nothing: the fit
+        // equals one on the other rows, with the same codings
+        use rand::SeedableRng;
+        use rand_distr::{Distribution, StandardNormal, Uniform};
+        let n = 900;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(8);
+        let w = DMatrix::from_fn(n, 2, |_, _| StandardNormal.sample(&mut rng));
+        let etas = vec![(0..n).map(|i| (i % 3) as f64 * 0.5).collect::<Vec<f64>>()];
+        let u = Uniform::new(0.0, 1.0).unwrap();
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = [-1.0, 0.3, 1.2][i % 3] + 0.6 * w[(i, 0)] - 0.2 * w[(i, 1)];
+                f64::from(u.sample(&mut rng) < sigmoid(t))
+            })
+            .collect();
+        let all: Vec<usize> = (0..n).collect();
+        let kept: Vec<usize> = (0..n).filter(|i| i % 7 != 3).collect();
+        let weights: Vec<f64> = (0..n).map(|i| f64::from(i % 7 != 3)).collect();
+        let dense = DenseCoding::learn(&w, &kept);
+        let codings = [FactorCoding::learn(kept.iter().map(|&i| etas[0][i]), 8)];
+        let on =
+            |rows: &[usize]| Design::new(Arc::new(dense.build(&w, rows)), &codings, &etas, rows);
+        let y_kept: Vec<f64> = kept.iter().map(|&i| y[i]).collect();
+        let params = LogitParams::default();
+        let weighted = fit_logit(&on(&all), &y, Some(&weights), &params, None);
+        let left_out = fit_logit(&on(&kept), &y_kept, None, &params, None);
+        let x = on(&all);
+        let e = |b: &DVector<f64>| x.linear_predictor(b).map(sigmoid);
+        let diff = (e(&weighted) - e(&left_out)).amax();
         assert!(diff < 1e-6, "max |e| difference {diff:e}");
     }
 

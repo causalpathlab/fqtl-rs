@@ -23,6 +23,7 @@ use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rayon::prelude::*;
 use statrs::distribution::{ContinuousCDF, Normal};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Number of cut points of a 0/1/2 dosage.
@@ -129,8 +130,12 @@ impl NattoResult {
 struct Prediction {
     /// `alpha_k theta_k` per variant.
     coef: Vec<f64>,
-    /// `sum_k coef_k G_k` per sample.
+    /// `sum_k coef_k G_k` per sample, a missing call at its variant's mean.
     total: Vec<f64>,
+    /// Samples (ascending) missing a call at a variant whose term can move
+    /// `total` by the eta coding's precision: their eta is unknown, so later
+    /// rounds leave them out as if they missed every variant's call.
+    undetermined: Vec<usize>,
 }
 
 impl Prediction {
@@ -156,10 +161,25 @@ impl Prediction {
 
 impl Prediction {
     /// `coef = alpha * theta`, `total = g coef`.
-    fn new(g: &DMatrix<f64>, alpha: &[f64], theta: &[f64]) -> Self {
+    fn new(shared: &Shared, alpha: &[f64], theta: &[f64]) -> Self {
         let coef: Vec<f64> = alpha.iter().zip(theta).map(|(a, t)| a * t).collect();
-        let total = (g * DVector::from_column_slice(&coef)).data.into();
-        Self { coef, total }
+        let total = (shared.g.as_ref() * DVector::from_column_slice(&coef))
+            .data
+            .into();
+        // a call (0..2) differs from its mean fill by at most 2
+        let mut undetermined: Vec<usize> = coef
+            .iter()
+            .zip(&shared.missing)
+            .filter(|(c, _)| round6(2.0 * c.abs()) > 0.0)
+            .flat_map(|(_, m)| m.iter().copied())
+            .collect();
+        undetermined.sort_unstable();
+        undetermined.dedup();
+        Self {
+            coef,
+            total,
+            undetermined,
+        }
     }
 }
 
@@ -188,7 +208,13 @@ type Starts = [Option<Vec<DVector<f64>>>; NUM_CUTS];
 /// The outcome-free part of a fit on one set of samples: dosages, confounders,
 /// folds, usable cuts and propensities. Shared by every trait fitted together.
 struct Shared<'a> {
-    g: &'a DMatrix<f64>,
+    /// Dosages, a missing call filled with its variant's observed mean: the
+    /// value eta's predictions use.
+    g: Cow<'a, DMatrix<f64>>,
+    /// Per variant, its samples with a missing call (ascending): left out of
+    /// its own propensity fits and contrasts, and of every variant's once an
+    /// effect's prediction depends on that call.
+    missing: Vec<Vec<usize>>,
     /// The folds' `[1, W]` designs, whose dense blocks every later design shares.
     base: FoldDesigns,
     cut_ok: Vec<[bool; NUM_CUTS]>,
@@ -198,7 +224,8 @@ struct Shared<'a> {
 }
 
 impl<'a> Shared<'a> {
-    fn new(g: &'a DMatrix<f64>, w: &DMatrix<f64>, params: &'a NattoParams) -> Self {
+    /// `g` NaN where a call is missing.
+    fn new(g: &'a DMatrix<f64>, w: &DMatrix<f64>, params: &'a NattoParams) -> Result<Self> {
         let (n, p) = g.shape();
         let cutoff = params.cutoff.unwrap_or_else(|| bonferroni_cutoff(p));
         let mut label: Vec<usize> = (0..n).map(|i| i % params.num_folds).collect();
@@ -207,8 +234,21 @@ impl<'a> Shared<'a> {
         let cut_ok = (0..p)
             .map(|j| usable_cuts(dosages(g, j), &folds, params.min_arm))
             .collect();
-        Self {
+        let missing: Vec<Vec<usize>> = (0..p)
+            .map(|j| {
+                let g_j = dosages(g, j);
+                (0..n).filter(|&i| g_j[i].is_nan()).collect()
+            })
+            .collect();
+        let g = if missing.iter().all(Vec::is_empty) {
+            Cow::Borrowed(g)
+        } else {
+            let masked = Masked::<DMatrix<f64>>::from_nan(g)?;
+            Cow::Owned(masked.fill_columns(&masked.column_means()?)?)
+        };
+        Ok(Self {
             g,
+            missing,
             base: FoldDesigns::new(w, Arc::new(folds)),
             cut_ok,
             cutoff,
@@ -218,11 +258,11 @@ impl<'a> Shared<'a> {
                 max_iter: params.propensity_max_iter,
                 tol: params.propensity_tol,
             },
-        }
+        })
     }
 
     fn col(&self, j: usize) -> &[f64] {
-        dosages(self.g, j)
+        dosages(&self.g, j)
     }
 
     /// Exposure of each usable cut of variant `j`.
@@ -238,17 +278,44 @@ impl<'a> Shared<'a> {
         self.base.with_etas(etas, self.params.max_eta_levels)
     }
 
-    /// Cross-fitted propensity of each cut on `designs`, clipped, with each
-    /// cut's fold coefficients. Fits start from `starts` (per cut, per fold).
+    /// The samples left out of variant `j`'s fits given the selected
+    /// effects' `preds` (ascending): its missing calls, and those whose eta
+    /// is unknown.
+    fn left_out(&self, j: usize, preds: &[&Prediction]) -> Cow<'_, [usize]> {
+        if preds.iter().all(|pr| pr.undetermined.is_empty()) {
+            return Cow::Borrowed(&self.missing[j]);
+        }
+        let mut rows: Vec<usize> = self.missing[j]
+            .iter()
+            .chain(preds.iter().flat_map(|pr| &pr.undetermined))
+            .copied()
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        Cow::Owned(rows)
+    }
+
+    /// Cross-fitted propensity of each cut with exposures `arms` on `designs`,
+    /// clipped, with each cut's fold coefficients; the `left_out` samples are
+    /// weighted 0. Fits start from `starts` (per cut, per fold).
     fn propensities(
         &self,
         arms: &[Option<Vec<bool>>; NUM_CUTS],
         starts: Option<&Starts>,
         designs: &FoldDesigns,
+        left_out: &[usize],
     ) -> [Option<CrossFit>; NUM_CUTS] {
         let clip = self.params.clip;
+        let weights = (!left_out.is_empty()).then(|| {
+            let mut w = vec![1.0; self.g.nrows()];
+            for &i in left_out {
+                w[i] = 0.0;
+            }
+            w
+        });
         crossfit_propensities(
             arms.each_ref().map(|a| a.as_deref()),
+            weights.as_deref(),
             std::array::from_fn(|c| starts.and_then(|s| s[c].as_deref())),
             designs,
             &self.logit,
@@ -316,19 +383,42 @@ impl Outcome {
     /// Both cut contrasts of one variant on the observed samples, and their
     /// aggregate. A cut usable on all samples is left out when either arm has
     /// fewer than `min_arm` observed samples.
+    /// `left_out`: samples (ascending) also left out, such as the variant's
+    /// missing calls.
     fn fit(
         &self,
         arms: &[Option<Vec<bool>>; NUM_CUTS],
         props: &[Option<Vec<f64>>; NUM_CUTS],
+        left_out: &[usize],
     ) -> VariantFit {
+        // the trait's observed samples without the left-out ones
+        let subset: Option<(Vec<usize>, Vec<f64>)> = (!left_out.is_empty()).then(|| {
+            let all: Vec<usize>;
+            let obs = match &self.obs {
+                Some(obs) => obs.as_slice(),
+                None => {
+                    all = (0..self.y.len()).collect();
+                    &all
+                }
+            };
+            obs.iter()
+                .zip(&self.y)
+                .filter(|(i, _)| left_out.binary_search(i).is_err())
+                .map(|(&i, &v)| (i, v))
+                .unzip()
+        });
+        let (obs, y) = match &subset {
+            Some((obs, y)) => (Some(obs), y),
+            None => (self.obs.as_ref(), &self.y),
+        };
         let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
             let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
             // No arm regressions: the Hájek contrast. A cross-fitted linear ridge
             // mu_a(W) was benchmarked and rejected (with a nonlinear W -> Y and an
             // imperfect propensity it inflated null z and doubled false
             // selections); the slot is kept for a non-parametric learner.
-            Some(match &self.obs {
-                None => estimate_aipw(&self.y, a, e, None),
+            Some(match obs {
+                None => estimate_aipw(y, a, e, None),
                 Some(obs) => {
                     let a: Vec<bool> = obs.iter().map(|&i| a[i]).collect();
                     let exposed = a.iter().filter(|&&x| x).count();
@@ -336,7 +426,7 @@ impl Outcome {
                         return None;
                     }
                     let e: Vec<f64> = obs.iter().map(|&i| e[i]).collect();
-                    estimate_aipw(&self.y, &a, &e, None)
+                    estimate_aipw(y, &a, &e, None)
                 }
             })
         });
@@ -398,10 +488,11 @@ impl Ctx<'_> {
                     }
                 };
                 let arms = sh.arms(j);
+                let left_out = sh.left_out(j, preds);
                 let props = sh
-                    .propensities(&arms, self.starts.get(j), designs)
+                    .propensities(&arms, self.starts.get(j), designs, &left_out)
                     .map(|fit| fit.map(|fit| fit.e));
-                self.out.fit(&arms, &props)
+                self.out.fit(&arms, &props, &left_out)
             })
             .collect();
         round_stats(&fits, prior)
@@ -411,7 +502,7 @@ impl Ctx<'_> {
     fn select(&self, stats: &RoundStats, prior: &[f64]) -> Effect {
         let alpha = softmax_alpha(&stats.z_wald, prior);
         let cs = credible_set(&alpha, self.shared.params.coverage);
-        let pred = Prediction::new(self.shared.g, &alpha, &stats.theta);
+        let pred = Prediction::new(self.shared, &alpha, &stats.theta);
         Effect { alpha, cs, pred }
     }
 }
@@ -427,14 +518,19 @@ fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<Sta
             let arms = shared.arms(j);
             let mut coefs: Starts = Default::default();
             let mut props: [Option<Vec<f64>>; NUM_CUTS] = Default::default();
-            let fits = shared.propensities(&arms, None, &shared.base);
+            let fits = shared.propensities(&arms, None, &shared.base, &shared.missing[j]);
             for (c, fit) in fits.into_iter().enumerate() {
                 if let Some(CrossFit { e, coef }) = fit {
                     props[c] = Some(e);
                     coefs[c] = Some(coef);
                 }
             }
-            (outs.iter().map(|o| o.fit(&arms, &props)).collect(), coefs)
+            (
+                outs.iter()
+                    .map(|o| o.fit(&arms, &props, &shared.missing[j]))
+                    .collect(),
+                coefs,
+            )
         })
         .unzip();
     let mut by_trait: Vec<Vec<VariantFit>> = outs.iter().map(|_| Vec::with_capacity(p)).collect();
@@ -448,12 +544,14 @@ fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<Sta
     (stats, starts)
 }
 
-/// Which cuts have at least `min_arm` samples in both arms of every training fold.
+/// Which cuts have at least `min_arm` samples in both arms of every training
+/// fold, counting observed calls only (`g_j` NaN where missing).
 fn usable_cuts(g_j: &[f64], folds: &Folds, min_arm: usize) -> [bool; NUM_CUTS] {
     std::array::from_fn(|c| {
         folds.train.iter().all(|tr| {
+            let observed = tr.iter().filter(|&&i| !g_j[i].is_nan()).count();
             let e = tr.iter().filter(|&&i| exposed(g_j[i], c)).count();
-            e >= min_arm && tr.len() - e >= min_arm
+            e >= min_arm && observed - e >= min_arm
         })
     })
 }
@@ -474,8 +572,8 @@ fn softmax_alpha(z: &[f64], prior: &[f64]) -> Vec<f64> {
 }
 
 /// Run NATTO on one outcome `y` (n; NaN = missing), dosages `g` (n × p, values
-/// 0/1/2) and measured confounders `w` (n × q; q may be 0). The one-trait case
-/// of [`fit_natto_traits`].
+/// 0/1/2; NaN = a missing call) and measured confounders `w` (n × q; q may be
+/// 0). The one-trait case of [`fit_natto_traits`].
 ///
 /// Forward rounds select one effect each, as in Algorithm 1. With
 /// `backfit_sweeps > 0`, each selected effect is then revisited in turn: its
@@ -503,8 +601,11 @@ pub fn fit_natto(
 /// usable cuts and the round-1 propensities (which depend on `W` only). A
 /// trait's missing samples are left out of its contrasts but not of the
 /// propensity fits, which assumes the outcome is missing at random given
-/// `(W, G)`. A trait that cannot be fitted (constant, too few observed values)
-/// gets its own error; the others are unaffected.
+/// `(W, G)`. A sample with a missing call is left out of that variant's own
+/// propensity fits and contrasts (which assumes calls are missing at random
+/// given `W`), and, once a selected effect's prediction depends on that call,
+/// of every variant's fits in the later rounds, since its eta is unknown. A trait that cannot be fitted (constant, too few
+/// observed values) gets its own error; the others are unaffected.
 pub fn fit_natto_traits(
     y: &DMatrix<f64>,
     g: &DMatrix<f64>,
@@ -519,7 +620,7 @@ pub fn fit_natto_traits(
         n
     );
     validate(g, w, params)?;
-    let shared = Shared::new(g, w, params);
+    let shared = Shared::new(g, w, params)?;
     info!(
         "natto: n={}, p={}, traits={}, cutoff |z|={:.3}, cut1 usable {}, cut2 usable {}",
         n,
@@ -707,8 +808,9 @@ fn validate(g: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<
         "covariates have non-finite values"
     );
     ensure!(
-        g.iter().all(|&v| v == 0.0 || v == 1.0 || v == 2.0),
-        "dosages must be 0, 1 or 2"
+        g.iter()
+            .all(|&v| v == 0.0 || v == 1.0 || v == 2.0 || v.is_nan()),
+        "dosages must be 0, 1 or 2 (NaN where missing)"
     );
     ensure!(
         (0.0..0.5).contains(&params.clip),
@@ -774,6 +876,7 @@ mod tests {
         let pr = Prediction {
             coef: vec![0.5, 2.0],
             total: vec![0.5 * 1.0 + 2.0 * 2.0, 0.0],
+            undetermined: vec![],
         };
         let e0 = pr.without(0, &[1.0, 0.0]);
         assert_eq!(e0, vec![4.0, 0.0]);
@@ -792,6 +895,7 @@ mod tests {
             let pr = Prediction {
                 coef: vec![coef],
                 total: total.clone(),
+                undetermined: vec![],
             };
             assert_eq!(pr.own_term_vanishes(0, &g_j), vanishes);
             assert_eq!(designs(pr.without(0, &g_j)) == full, vanishes);
@@ -873,13 +977,13 @@ mod tests {
         let res = fit_natto_traits(&y, &g, &w, &params()).unwrap();
         let first = res[2].as_ref().unwrap().first();
         let prm = params();
-        let shared = Shared::new(&g, &w, &prm);
+        let shared = Shared::new(&g, &w, &prm).unwrap();
         let obs: Vec<usize> = (0..600).filter(|i| i % 4 != 0).collect();
         let y_obs: Vec<f64> = obs.iter().map(|&i| y[(i, 2)]).collect();
         for j in 0..20 {
             let arms = shared.arms(j);
             let props = shared
-                .propensities(&arms, None, &shared.base)
+                .propensities(&arms, None, &shared.base, &[])
                 .map(|fit| fit.map(|fit| fit.e));
             for c in 0..NUM_CUTS {
                 let (Some(a), Some(e)) = (&arms[c], &props[c]) else {
@@ -896,11 +1000,127 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_call_leaves_its_sample_out_of_that_variant_only() {
+        // trait 2 also misses every 4th outcome, sample 300 among them
+        let (y, g, w) = three_traits(600, 20);
+        let missing = [5, 77, 300, 301];
+        let mut gm = g.clone();
+        for &i in &missing {
+            gm[(i, 4)] = f64::NAN;
+        }
+        let prm = params();
+        let full = fit_natto_traits(&y, &g, &w, &prm).unwrap();
+        let masked = fit_natto_traits(&y, &gm, &w, &prm).unwrap();
+        let (fa, fm) = (
+            full[2].as_ref().unwrap().first(),
+            masked[2].as_ref().unwrap().first(),
+        );
+        // round 1 of the other variants is unchanged
+        for j in (0..20).filter(|&j| j != 4) {
+            for c in 0..NUM_CUTS {
+                assert_eq!(fa.theta_cut[c][j].to_bits(), fm.theta_cut[c][j].to_bits());
+            }
+        }
+        // variant 4: propensities fitted without those samples, its contrast
+        // on the samples observed in both the call and the outcome
+        let shared = Shared::new(&gm, &w, &prm).unwrap();
+        let arms = shared.arms(4);
+        let kept: Vec<usize> = (0..600)
+            .filter(|&i| i % 4 != 0 && !missing.contains(&i))
+            .collect();
+        let y_k: Vec<f64> = kept.iter().map(|&i| y[(i, 2)]).collect();
+        let props = shared
+            .propensities(&arms, None, &shared.base, &missing)
+            .map(|fit| fit.map(|fit| fit.e));
+        let mut estimated = 0;
+        for c in 0..NUM_CUTS {
+            let (Some(a), Some(e)) = (&arms[c], &props[c]) else {
+                continue;
+            };
+            let a_k: Vec<bool> = kept.iter().map(|&i| a[i]).collect();
+            let e_k: Vec<f64> = kept.iter().map(|&i| e[i]).collect();
+            let want = estimate_aipw(&y_k, &a_k, &e_k, None);
+            assert_eq!(fm.theta_cut[c][4], want.theta, "cut {c}");
+            assert_ne!(fm.theta_cut[c][4], fa.theta_cut[c][4], "cut {c}");
+            estimated += 1;
+        }
+        assert!(estimated > 0);
+        // weighted 0 is left out: the propensities equal a fit whose weights
+        // drop those samples
+        let weights: Vec<f64> = (0..600).map(|i| f64::from(!missing.contains(&i))).collect();
+        let direct = crossfit_propensities(
+            arms.each_ref().map(|a| a.as_deref()),
+            Some(&weights),
+            [None, None],
+            &shared.base,
+            &shared.logit,
+        );
+        for c in 0..NUM_CUTS {
+            if let (Some(d), Some(e)) = (&direct[c], &props[c]) {
+                let clipped: Vec<f64> =
+                    d.e.iter()
+                        .map(|v| v.clamp(prm.clip, 1.0 - prm.clip))
+                        .collect();
+                assert_eq!(&clipped, e);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sample_whose_eta_misses_a_call_is_left_out_of_later_rounds() {
+        let (y, g, w) = three_traits(600, 20);
+        let s = [10, 11, 250, 599];
+        let mut gm = g.clone();
+        for &i in &s {
+            gm[(i, 3)] = f64::NAN;
+        }
+        let prm = params();
+        let shared = Shared::new(&gm, &w, &prm).unwrap();
+        let ym = Masked::<DMatrix<f64>>::from_nan(&y).unwrap();
+        let out = Outcome::new(&ym, 0, &prm).unwrap();
+        let ctx = Ctx {
+            shared: &shared,
+            starts: &[],
+            out: &out,
+            trait_idx: None,
+        };
+        // an effect at variant 3: eta is unknown where its call is missing
+        let mut alpha = vec![0.0; 20];
+        alpha[3] = 1.0;
+        let pred = Prediction::new(&shared, &alpha, &[0.5; 20]);
+        assert_eq!(pred.undetermined, s);
+        let stats = ctx.round(&[&pred], &[0.05; 20]);
+        // variant 0 is fitted as if those samples missed its own call
+        let j = 0;
+        let designs = shared.designs(&[pred.without(j, shared.col(j))]);
+        let arms = shared.arms(j);
+        let props = |left_out: &[usize]| {
+            shared
+                .propensities(&arms, None, &designs, left_out)
+                .map(|fit| fit.map(|fit| fit.e))
+        };
+        let (want, kept_all) = (
+            out.fit(&arms, &props(&s), &s),
+            out.fit(&arms, &props(&[]), &[]),
+        );
+        let mut estimated = 0;
+        for c in 0..NUM_CUTS {
+            let Some((theta, _)) = want.cuts[c] else {
+                continue;
+            };
+            assert_eq!(stats.theta_cut[c][j].to_bits(), theta.to_bits(), "cut {c}");
+            assert_ne!(theta, kept_all.cuts[c].unwrap().0, "cut {c}");
+            estimated += 1;
+        }
+        assert!(estimated > 0);
+    }
+
+    #[test]
     fn a_cut_with_a_thin_observed_arm_is_left_out() {
         let (mut y, g, w) = three_traits(600, 20);
         // variant 0's usable cut with the fewest exposed samples
         let prm = params();
-        let shared = Shared::new(&g, &w, &prm);
+        let shared = Shared::new(&g, &w, &prm).unwrap();
         let c = (0..NUM_CUTS).rev().find(|&c| shared.cut_ok[0][c]).unwrap();
         // trait 2 is missing at every exposed sample of that cut
         for i in 0..600 {
