@@ -22,8 +22,8 @@
 //!   `n_causal` blocks, mode additive `b G`, dominant `b 1[G>=1]` or
 //!   recessive `b 1[G=2]`.
 
-use crate::causal::rounds::exposed;
 use crate::io::genotype::GenotypeMatrix;
+use crate::natto::rounds::exposed;
 use crate::stats::{is_degenerate, mean_sd, standardize};
 use anyhow::{ensure, Result};
 use nalgebra::DMatrix;

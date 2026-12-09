@@ -1,14 +1,14 @@
 use anyhow::Result;
 use clap::{Args, ValueEnum};
-use fqtl_rs::candle_util::candle_core::{DType, Device, Tensor};
-use fqtl_rs::candle_util::candle_nn::{Optimizer, VarBuilder, VarMap};
+use fqtl_rs::engine::candle_core::{DType, Device, Tensor};
+use fqtl_rs::engine::candle_nn::{Optimizer, VarBuilder, VarMap};
 use fqtl_rs::linalg::traits::IoOps;
 use log::info;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use fqtl_rs::candle_util::sgvb::{
+use fqtl_rs::engine::sgvb::{
     composite_local_reparam_loss, local_reparam_loss, samples_local_reparam_loss, CompositeModel,
     GaussianLikelihood, GaussianPrior, GaussianRegressionSGVB, NegativeBinomialLikelihood,
     PoissonLikelihood, RegressionSGVB, SGVBConfig, SusieVar, VariationalOutput,
@@ -293,7 +293,7 @@ fn run_gaussian_gaussian(ctx: RegressionContext) -> Result<()> {
     let likelihood = GaussianLikelihood::new(y);
 
     // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer = fqtl_rs::candle_util::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
+    let mut optimizer = fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
 
     info!("Mean module: {} features", p);
     info!("Variance module: {} features", p_var);
@@ -369,7 +369,7 @@ fn run_gaussian_susie(ctx: RegressionContext) -> Result<()> {
     let likelihood = GaussianLikelihood::new(y);
 
     // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer = fqtl_rs::candle_util::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
+    let mut optimizer = fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
 
     info!(
         "Mean module: {} features, Susie(L={})",
@@ -437,7 +437,7 @@ fn run_poisson_gaussian(ctx: RegressionContext) -> Result<()> {
     let likelihood = PoissonLikelihood::new(y);
 
     // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer = fqtl_rs::candle_util::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
+    let mut optimizer = fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
 
     train(
         args.iters,
@@ -485,7 +485,7 @@ fn run_poisson_susie(ctx: RegressionContext) -> Result<()> {
     let likelihood = PoissonLikelihood::new(y);
 
     // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer = fqtl_rs::candle_util::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
+    let mut optimizer = fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
 
     train(
         args.iters,
@@ -544,7 +544,7 @@ fn run_negbin_gaussian(ctx: RegressionContext) -> Result<()> {
     let likelihood = NegativeBinomialLikelihood::new(y);
 
     // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer = fqtl_rs::candle_util::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
+    let mut optimizer = fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
 
     info!("Mean module: {} features", p);
     info!("Dispersion module: {} features", p_var);
@@ -620,7 +620,7 @@ fn run_negbin_susie(ctx: RegressionContext) -> Result<()> {
     let likelihood = NegativeBinomialLikelihood::new(y);
 
     // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer = fqtl_rs::candle_util::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
+    let mut optimizer = fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.lr)?;
 
     info!(
         "Mean module: {} features, Susie(L={})",

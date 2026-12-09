@@ -11,15 +11,16 @@
 //! Run: cargo test -p fqtl-rs --test prs_susie_recovery -- --nocapture
 
 use anyhow::Result;
-use fqtl_rs::candle_util::candle_core::Device;
-use fqtl_rs::candle_util::sgvb::cavi_susie::{cavi_susie, CaviSusieParams};
+use fqtl_rs::engine::candle_core::Device;
 use fqtl_rs::linalg::traits::{ConvertMatOps, MatOps, SampleOps};
-use fqtl_rs::sgvb::{fit_block, fit_block_rss, BlockFitResult, FitConfig, ModelType, RssParams};
 use fqtl_rs::simulation::sample_cell_type_genetic_effects;
+use fqtl_rs::summary_stats::pipeline::{BlockFitResult, RssParams};
 use fqtl_rs::summary_stats::polygenic_score::{
     compute_all_polygenic_scores_ridge, compute_block_polygenic_scores_ridge,
 };
 use fqtl_rs::summary_stats::LdBlock;
+use fqtl_rs::susie::cavi::{cavi_susie, CaviSusieParams};
+use fqtl_rs::susie::{fit_block, fit_block_rss, FitConfig, ModelType};
 use nalgebra::DMatrix;
 use rand::prelude::*;
 use rand_distr::Normal;
@@ -165,8 +166,7 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
     let device = Device::Cpu;
     let x_block_tensor = x_block.to_tensor(&device)?;
     let yhat_col: Vec<f32> = (0..n).map(|i| yhat[(i, 0)]).collect();
-    let yhat_tensor =
-        fqtl_rs::candle_util::candle_core::Tensor::from_slice(&yhat_col, (n,), &device)?;
+    let yhat_tensor = fqtl_rs::engine::candle_core::Tensor::from_slice(&yhat_col, (n,), &device)?;
 
     let params = CaviSusieParams {
         num_components: 10,
@@ -208,7 +208,7 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
     let y_block_mat = DMatrix::from_fn(n, 1, |i, _| yhat[(i, 0)]);
     let sgvb_config = FitConfig {
         model_type: ModelType::Susie,
-        prior_type: fqtl_rs::sgvb::PriorType::Single,
+        prior_type: fqtl_rs::susie::PriorType::Single,
         num_components: 10,
         num_sgvb_samples: 20,
         learning_rate: 0.01,
@@ -412,8 +412,7 @@ fn test_prs_susie_n_less_than_p() -> Result<()> {
     // ── CAVI ────────────────────────────────────────────────────────────
     let x_block_tensor = x_block.to_tensor(&device)?;
     let yhat_col: Vec<f32> = (0..n).map(|i| yhat[(i, 0)]).collect();
-    let yhat_tensor =
-        fqtl_rs::candle_util::candle_core::Tensor::from_slice(&yhat_col, (n,), &device)?;
+    let yhat_tensor = fqtl_rs::engine::candle_core::Tensor::from_slice(&yhat_col, (n,), &device)?;
 
     let cavi_params = CaviSusieParams {
         num_components: 10,
@@ -439,7 +438,7 @@ fn test_prs_susie_n_less_than_p() -> Result<()> {
     let y_block_mat = DMatrix::from_fn(n, 1, |i, _| yhat[(i, 0)]);
     let sgvb_config = FitConfig {
         model_type: ModelType::Susie,
-        prior_type: fqtl_rs::sgvb::PriorType::Single,
+        prior_type: fqtl_rs::susie::PriorType::Single,
         num_components: 10,
         num_sgvb_samples: 20,
         learning_rate: 0.01,
@@ -595,8 +594,7 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
     // ── CAVI (no polygenic correction) ──────────────────────────────────
     let x_block_tensor = x_block.to_tensor(&device)?;
     let yhat_col: Vec<f32> = (0..n).map(|i| yhat[(i, 0)]).collect();
-    let yhat_tensor =
-        fqtl_rs::candle_util::candle_core::Tensor::from_slice(&yhat_col, (n,), &device)?;
+    let yhat_tensor = fqtl_rs::engine::candle_core::Tensor::from_slice(&yhat_col, (n,), &device)?;
 
     let cavi_params = CaviSusieParams {
         num_components: 10,
@@ -622,7 +620,7 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
     let y_block_mat = DMatrix::from_fn(n, 1, |i, _| yhat[(i, 0)]);
     let sgvb_config = FitConfig {
         model_type: ModelType::Susie,
-        prior_type: fqtl_rs::sgvb::PriorType::Single,
+        prior_type: fqtl_rs::susie::PriorType::Single,
         num_components: 10,
         num_sgvb_samples: 20,
         learning_rate: 0.01,
@@ -733,8 +731,8 @@ fn run_rss_cavi(
     prior_variance: f64,
     device: &Device,
 ) -> Result<Vec<f32>> {
-    use fqtl_rs::candle_util::sgvb::cavi_susie::{cavi_susie, CaviSusieParams};
-    use fqtl_rs::summary_stats::rss_svd::RssSvdNal;
+    use fqtl_rs::summary_stats::rss::RssSvdNal;
+    use fqtl_rs::susie::cavi::{cavi_susie, CaviSusieParams};
 
     let n = x_block.nrows();
     let lambda = 0.1 / n as f64;
@@ -747,7 +745,7 @@ fn run_rss_cavi(
     let x_tensor = x_tilde.to_tensor(device)?;
     let y_col: Vec<f32> = (0..y_tilde.nrows()).map(|i| y_tilde[(i, 0)]).collect();
     let y_tensor =
-        fqtl_rs::candle_util::candle_core::Tensor::from_slice(&y_col, (y_tilde.nrows(),), device)?;
+        fqtl_rs::engine::candle_core::Tensor::from_slice(&y_col, (y_tilde.nrows(),), device)?;
 
     let params = CaviSusieParams {
         num_components,
@@ -776,7 +774,7 @@ fn run_rss_sgvb(
     let n = x_block.nrows();
     let config = FitConfig {
         model_type: ModelType::Susie,
-        prior_type: fqtl_rs::sgvb::PriorType::Single,
+        prior_type: fqtl_rs::susie::PriorType::Single,
         num_components,
         num_sgvb_samples: 20,
         learning_rate: 0.01,

@@ -6,10 +6,11 @@
 //! Run: cargo test -p fqtl-rs --test num_components_fp -- --nocapture
 
 use anyhow::Result;
-use fqtl_rs::candle_util::candle_core::{DType, Device, Tensor};
-use fqtl_rs::candle_util::sgvb::cavi_susie::{cavi_susie, CaviSusieParams};
+use fqtl_rs::engine::candle_core::{DType, Device, Tensor};
 use fqtl_rs::linalg::traits::MatOps;
-use fqtl_rs::sgvb::{fit_block, BlockFitResult, FitConfig, ModelType};
+use fqtl_rs::summary_stats::pipeline::BlockFitResult;
+use fqtl_rs::susie::cavi::{cavi_susie, CaviSusieParams};
+use fqtl_rs::susie::{fit_block, FitConfig, ModelType};
 use nalgebra::DMatrix;
 use rand::prelude::*;
 use rand_distr::Normal;
@@ -183,7 +184,7 @@ fn test_sgvb_fp_vs_num_components() -> Result<()> {
     for &l in &l_values {
         let config = FitConfig {
             model_type: ModelType::Susie,
-            prior_type: fqtl_rs::sgvb::PriorType::Single,
+            prior_type: fqtl_rs::susie::PriorType::Single,
             num_components: l,
             num_sgvb_samples: 20,
             learning_rate: 0.01,

@@ -6,14 +6,15 @@ use log::info;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 
-use fqtl_rs::sgvb::cavi_fit::fit_block_cavi;
-use fqtl_rs::sgvb::{fit_block, BlockFitResult, ComputeDevice, FitConfig, ModelType, PriorType};
-use fqtl_rs::summary_stats::common::{
+use fqtl_rs::summary_stats::pipeline::BlockFitResult;
+use fqtl_rs::summary_stats::pipeline::{
     estimate_adaptive_prior_vars, parse_prior_vars, prepare_sumstat_input, report_top_hits,
     write_sumstat_output, CommonSumstatArgs,
 };
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
 use fqtl_rs::summary_stats::LdBlock;
+use fqtl_rs::susie::prs::fit_block_cavi;
+use fqtl_rs::susie::{fit_block, ComputeDevice, FitConfig, ModelType, PriorType};
 
 /// SuSiE inference method for the fine-mapping step.
 #[derive(ValueEnum, Clone, Debug, PartialEq)]

@@ -6,16 +6,16 @@ use log::info;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 
-use fqtl_rs::sgvb::refinement::{refine_high_pip_variants, RefinementInput, RefinementParams};
-use fqtl_rs::sgvb::{
-    fit_block_rss, BlockFitResult, BlockFitResultDetailed, ComputeDevice, FitConfig, ModelType,
-    PriorType, RssParams,
-};
-use fqtl_rs::summary_stats::common::{
+use fqtl_rs::summary_stats::pipeline::{
     estimate_adaptive_prior_vars, parse_prior_vars, prepare_sumstat_input, write_sumstat_output,
     CommonSumstatArgs,
 };
+use fqtl_rs::summary_stats::pipeline::{BlockFitResult, RssParams};
 use fqtl_rs::summary_stats::LdBlock;
+use fqtl_rs::susie::rss::{refine_high_pip_variants, RefinementInput, RefinementParams};
+use fqtl_rs::susie::{
+    fit_block_rss, BlockFitResultDetailed, ComputeDevice, FitConfig, ModelType, PriorType,
+};
 
 #[derive(Args, Debug, Clone)]
 pub struct FitSumstatSgvbArgs {
@@ -292,7 +292,7 @@ pub fn fit_sumstat_sgvb(args: &FitSumstatSgvbArgs) -> Result<()> {
             .collect()
     };
 
-    fqtl_rs::summary_stats::common::report_top_hits(
+    fqtl_rs::summary_stats::pipeline::report_top_hits(
         &globally_averaged,
         &input.blocks,
         &input.zscores,

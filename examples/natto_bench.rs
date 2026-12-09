@@ -1,13 +1,13 @@
 //! Benchmark: NATTO vs CAVI SuSiE under confounding. Writes a long TSV of
 //! per-variant PIPs. Usage: cargo run --release --example natto_bench -- OUT.tsv [REPS]
 
-use fqtl_rs::candle_util::candle_core::{Device, Tensor};
-use fqtl_rs::candle_util::sgvb::cavi_susie::{cavi_susie, CaviSusieParams};
-use fqtl_rs::causal::{genotype_pcs, natto, NattoParams};
+use fqtl_rs::engine::candle_core::{Device, Tensor};
 use fqtl_rs::linalg::traits::MatOps;
+use fqtl_rs::natto::{genotype_pcs, natto, NattoParams};
 use fqtl_rs::simulation::dosage_confounded::{
     simulate_dosage_confounded, DosageSimParams, NoiseModel,
 };
+use fqtl_rs::susie::cavi::{cavi_susie, CaviSusieParams};
 use nalgebra::{DMatrix, DVector};
 use std::io::Write;
 

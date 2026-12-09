@@ -3,11 +3,11 @@ use clap::Args;
 use fqtl_rs::io::text::mkdir_parent;
 use log::info;
 
-use fqtl_rs::mcmc::{McmcFitConfig, McmcPriorType, McmcSampler};
-use fqtl_rs::summary_stats::common::{
+use fqtl_rs::summary_stats::pipeline::{
     estimate_adaptive_prior_vars, parse_prior_vars, prepare_sumstat_input, run_blocks_and_write,
     CommonSumstatArgs,
 };
+use fqtl_rs::susie::{McmcFitConfig, McmcPriorType, McmcSampler};
 
 #[derive(Args, Debug, Clone)]
 pub struct FitSumstatMcmcArgs {

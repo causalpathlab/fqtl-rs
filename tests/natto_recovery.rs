@@ -6,7 +6,7 @@
 //!
 //! Run: cargo test --release --test natto_recovery -- --nocapture
 
-use fqtl_rs::causal::{natto, NattoParams};
+use fqtl_rs::natto::{natto, NattoParams};
 use fqtl_rs::simulation::dosage_confounded::{simulate_dosage_confounded, DosageSimParams};
 
 #[test]

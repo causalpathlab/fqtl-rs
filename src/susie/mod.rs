@@ -1,0 +1,16 @@
+//! Sum of single effects (SuSiE) fine-mapping.
+//!
+//! - `cavi`: coordinate-ascent SuSiE on individual-level data.
+//! - `sgvb`: SGVB fit on individual-level data, and the model settings shared with `rss`.
+//! - `rss`: SGVB fit on summary statistics, plus high-PIP refinement.
+//! - `mcmc`: MCMC fit on summary statistics.
+//! - `prs`: per-block CAVI fit used by the ridge-PRS route.
+pub mod cavi;
+pub mod mcmc;
+pub mod prs;
+pub mod rss;
+pub mod sgvb;
+
+pub use mcmc::{McmcFitConfig, McmcPriorType, McmcSampler};
+pub use rss::fit_block_rss;
+pub use sgvb::{fit_block, BlockFitResultDetailed, ComputeDevice, FitConfig, ModelType, PriorType};
