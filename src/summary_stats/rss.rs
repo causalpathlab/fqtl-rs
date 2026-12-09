@@ -59,7 +59,7 @@ impl RssEigenBasis {
     }
 
     /// Apply a ridge λ, consuming the basis.
-    pub fn into_svd(self, lambda: f64) -> RssSvdNal {
+    pub fn into_svd(self, lambda: f64) -> RssSvd {
         let k = self.singular_values.len();
         let lambda_f = lambda as f32;
         let d = &self.singular_values;
@@ -69,7 +69,7 @@ impl RssEigenBasis {
         // X̃ = D̃ V' → (K, p), reading V transposed without allocating V'
         let x_tilde = DMatrix::from_fn(k, self.v_mat.nrows(), |i, j| d_reg[i] * self.v_mat[(j, i)]);
 
-        RssSvdNal {
+        RssSvd {
             x_tilde,
             d_reg_inv,
             singular_values: self.singular_values,
@@ -79,7 +79,7 @@ impl RssEigenBasis {
 }
 
 /// Precomputed SVD of the reference genotype matrix for RSS likelihood (nalgebra).
-pub struct RssSvdNal {
+pub struct RssSvd {
     /// X̃ = D̃ V', shape (K, p)
     x_tilde: DMatrix<f32>,
     /// 1/D̃, length K
@@ -90,7 +90,7 @@ pub struct RssSvdNal {
     v_mat: DMatrix<f32>,
 }
 
-impl RssSvdNal {
+impl RssSvd {
     /// Compute the SVD of a standardized genotype matrix and apply the ridge λ.
     ///
     /// Equivalent to [`RssEigenBasis::from_genotypes`] followed by
@@ -291,7 +291,7 @@ mod tests {
         let x = random_matrix(n, p, 42);
         let z = random_matrix(p, t, 43);
 
-        let svd = RssSvdNal::from_genotypes(&x, max_rank, lambda).unwrap();
+        let svd = RssSvd::from_genotypes(&x, max_rank, lambda).unwrap();
 
         assert_eq!(svd.effective_rank(), max_rank);
         assert_eq!(svd.x_design().nrows(), max_rank);
@@ -326,7 +326,7 @@ mod tests {
         let n_sqrt = (n as f32).sqrt();
         let z = DMatrix::from_fn(p, 1, |j, _| x.column(j).dot(&y) / n_sqrt);
 
-        let svd = RssSvdNal::from_genotypes(&x, n, 0.1).unwrap();
+        let svd = RssSvd::from_genotypes(&x, n, 0.1).unwrap();
         let y_tilde = svd.project_zscores(&z);
 
         // The projected z-scores at the causal SNP direction should be large
@@ -345,8 +345,8 @@ mod tests {
     fn test_regularization_raises_smallest_singular_value() {
         let x = random_matrix(50, 100, 7);
         let k = 30;
-        let small = RssSvdNal::from_genotypes(&x, k, 1e-6).unwrap();
-        let large = RssSvdNal::from_genotypes(&x, k, 0.1 / k as f64).unwrap();
+        let small = RssSvd::from_genotypes(&x, k, 1e-6).unwrap();
+        let large = RssSvd::from_genotypes(&x, k, 0.1 / k as f64).unwrap();
         // D̃ = 1 / d_reg_inv; a larger λ gives a larger smallest D̃
         let last = k - 1;
         assert!(1.0 / large.d_reg_inv[last] >= 1.0 / small.d_reg_inv[last]);
@@ -374,14 +374,14 @@ mod tests {
             })
             .collect();
 
-        let (intercepts, slopes) = RssSvdNal::estimate_ldsc_intercept(&d_sq, &y_raw, num_traits);
+        let (intercepts, slopes) = RssSvd::estimate_ldsc_intercept(&d_sq, &y_raw, num_traits);
         let mean_a = intercepts.iter().sum::<f32>() / num_traits as f32;
         let mean_h = slopes.iter().sum::<f32>() / num_traits as f32;
         assert!((mean_a - true_a).abs() < 1.0, "intercept too far: {mean_a}");
         assert!((mean_h - true_h).abs() < 0.5, "slope too far: {mean_h}");
 
         // Per-trait estimates from fewer traits are noisier but clamped at 1
-        let (intercepts_3, _) = RssSvdNal::estimate_ldsc_intercept(&d_sq, &y_raw, 3);
+        let (intercepts_3, _) = RssSvd::estimate_ldsc_intercept(&d_sq, &y_raw, 3);
         assert!(intercepts_3.iter().all(|&a| a >= 1.0));
     }
 
@@ -390,7 +390,7 @@ mod tests {
         let d_sq = vec![1.0, 2.0, 3.0, 4.0, 5.0];
         // Under null: E[(V'z)^2_k] ≈ 1 (no signal)
         let y_raw: Vec<Vec<f32>> = d_sq.iter().map(|_| vec![1.0]).collect();
-        let (intercepts, slopes) = RssSvdNal::estimate_ldsc_intercept(&d_sq, &y_raw, 1);
+        let (intercepts, slopes) = RssSvd::estimate_ldsc_intercept(&d_sq, &y_raw, 1);
         assert_eq!(intercepts.len(), 1);
         assert!(intercepts[0] >= 1.0); // clamped
         assert!(slopes[0].abs() < 0.5);

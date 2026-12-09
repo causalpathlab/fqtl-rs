@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn test_sparse_recovery() -> Result<()> {
         use crate::engine::sgvb::traits::BlackBoxLikelihood;
-        use crate::engine::sgvb::{FixedGaussianPrior, RegressionSGVB, SGVBConfig};
+        use crate::engine::sgvb::{FixedGaussianPrior, RegressionSgvb, SgvbParams};
 
         let device = Device::Cpu;
         let dtype = DType::F32;
@@ -193,8 +193,8 @@ mod tests {
 
         let ss = SpikeSlabVar::new(vb.pp("ss"), p, k, 0.01)?;
         let prior = FixedGaussianPrior::new(1.0);
-        let config = SGVBConfig::new(30);
-        let model = RegressionSGVB::from_variational(ss, x, prior, config);
+        let config = SgvbParams::new(30);
+        let model = RegressionSgvb::from_variational(ss, x, prior, config);
 
         struct GaussianLik {
             y: Tensor,

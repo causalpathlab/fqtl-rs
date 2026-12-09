@@ -1,7 +1,7 @@
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
-use super::loss::{antithetic_epsilon, SGVBConfig};
+use super::loss::{antithetic_epsilon, SgvbParams};
 use super::traits::{
     AnalyticalKL, LocalReparamModel, LocalReparamSample, Prior, VariationalDistribution,
 };
@@ -12,7 +12,7 @@ use super::variational_gaussian::GaussianVar;
 /// This is a generic wrapper that works with any variational distribution:
 /// - V: VariationalDistribution for the regression coefficients
 /// - P: Prior distribution for coefficients
-pub struct RegressionSGVB<V, P> {
+pub struct RegressionSgvb<V, P> {
     /// Variational distribution for coefficients θ
     pub variational: V,
     /// Prior distribution p(θ)
@@ -20,10 +20,10 @@ pub struct RegressionSGVB<V, P> {
     /// Design matrix X: (n, p)
     pub x_design: Tensor,
     /// SGVB configuration
-    pub config: SGVBConfig,
+    pub config: SgvbParams,
 }
 
-impl<V: VariationalDistribution, P: Prior> RegressionSGVB<V, P> {
+impl<V: VariationalDistribution, P: Prior> RegressionSgvb<V, P> {
     /// Create a new linear model with a given variational distribution.
     ///
     /// # Arguments
@@ -35,7 +35,7 @@ impl<V: VariationalDistribution, P: Prior> RegressionSGVB<V, P> {
         variational: V,
         x_design: Tensor,
         prior: P,
-        config: SGVBConfig,
+        config: SgvbParams,
     ) -> Self {
         Self {
             variational,
@@ -62,7 +62,7 @@ impl<V: VariationalDistribution, P: Prior> RegressionSGVB<V, P> {
     }
 }
 
-impl<V: VariationalDistribution, P: Prior + AnalyticalKL> RegressionSGVB<V, P> {
+impl<V: VariationalDistribution, P: Prior + AnalyticalKL> RegressionSgvb<V, P> {
     /// Sample in n-space using the local reparameterization trick.
     ///
     /// Instead of sampling θ (p-dimensional) and computing η = Xθ,
@@ -104,7 +104,7 @@ impl<V: VariationalDistribution, P: Prior + AnalyticalKL> RegressionSGVB<V, P> {
 }
 
 impl<V: VariationalDistribution, P: Prior + AnalyticalKL> LocalReparamModel
-    for RegressionSGVB<V, P>
+    for RegressionSgvb<V, P>
 {
     fn forward(&self, num_samples: usize) -> Result<LocalReparamSample> {
         self.forward(num_samples)
@@ -112,9 +112,9 @@ impl<V: VariationalDistribution, P: Prior + AnalyticalKL> LocalReparamModel
 }
 
 /// Linear regression SGVB model with Gaussian variational distribution.
-pub type GaussianRegressionSGVB<P> = RegressionSGVB<GaussianVar, P>;
+pub type GaussianRegressionSgvb<P> = RegressionSgvb<GaussianVar, P>;
 
-impl<P: Prior> GaussianRegressionSGVB<P> {
+impl<P: Prior> GaussianRegressionSgvb<P> {
     /// Create a new linear regression SGVB model with Gaussian variational distribution.
     ///
     /// # Arguments
@@ -128,7 +128,7 @@ impl<P: Prior> GaussianRegressionSGVB<P> {
         x_design: Tensor,
         k: usize,
         prior: P,
-        config: SGVBConfig,
+        config: SgvbParams,
     ) -> Result<Self> {
         let p = x_design.dim(1)?;
         let variational = GaussianVar::new(vb, p, k)?;
@@ -191,9 +191,9 @@ mod tests {
         let vb = VarBuilder::from_varmap(&varmap, dtype, &device);
 
         let prior = GaussianPrior::new(vb.pp("prior"), 1.0)?;
-        let config = SGVBConfig::default();
+        let config = SgvbParams::default();
 
-        let model = GaussianRegressionSGVB::new(vb.pp("model"), x, k, prior, config)?;
+        let model = GaussianRegressionSgvb::new(vb.pp("model"), x, k, prior, config)?;
 
         // Check shapes
         assert_eq!(model.coef_mean()?.dims(), &[p, k]);
@@ -225,9 +225,9 @@ mod tests {
 
         let likelihood = TestGaussianLikelihood::new(y, 0.5);
         let prior = GaussianPrior::new(vb.pp("prior"), 1.0)?;
-        let config = SGVBConfig::new(50);
+        let config = SgvbParams::new(50);
 
-        let model = GaussianRegressionSGVB::new(vb.pp("model"), x, k, prior, config)?;
+        let model = GaussianRegressionSgvb::new(vb.pp("model"), x, k, prior, config)?;
 
         let mut optimizer = candle_nn::AdamW::new_lr(varmap.all_vars(), 0.01)?;
 
@@ -293,9 +293,9 @@ mod tests {
 
         let susie = SusieVar::new(vb.pp("susie"), l, p, k)?;
         let prior = GaussianPrior::new(vb.pp("prior"), 1.0)?;
-        let config = SGVBConfig::default();
+        let config = SgvbParams::default();
 
-        let model = RegressionSGVB::from_variational(susie, x, prior, config);
+        let model = RegressionSgvb::from_variational(susie, x, prior, config);
 
         // Check shapes
         assert_eq!(model.coef_mean()?.dims(), &[p, k]);
@@ -335,9 +335,9 @@ mod tests {
         let likelihood = TestGaussianLikelihood::new(y, 0.5);
         let susie = SusieVar::new(vb.pp("susie"), l, p, k)?;
         let prior = GaussianPrior::new(vb.pp("prior"), 1.0)?;
-        let config = SGVBConfig::new(50);
+        let config = SgvbParams::new(50);
 
-        let model = RegressionSGVB::from_variational(susie, x, prior, config);
+        let model = RegressionSgvb::from_variational(susie, x, prior, config);
 
         let mut optimizer = candle_nn::AdamW::new_lr(varmap.all_vars(), 0.05)?;
 

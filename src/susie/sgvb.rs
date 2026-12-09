@@ -5,8 +5,8 @@ use crate::engine::candle_core::{DType, Device, Tensor};
 use crate::engine::candle_nn::{AdamW, Optimizer, VarBuilder, VarMap};
 use crate::engine::sgvb::{
     samples_local_reparam_loss, AnalyticalKL, BiSusieVar, FixedGaussianLikelihood,
-    FixedGaussianPrior, GaussianRegressionSGVB, IndependentGateVariational, LocalReparamSample,
-    MixtureGaussianPrior, PriorKind, RegressionSGVB, SGVBConfig, SpikeSlabVar, SusieVar,
+    FixedGaussianPrior, GaussianRegressionSgvb, IndependentGateVariational, LocalReparamSample,
+    MixtureGaussianPrior, PriorKind, RegressionSgvb, SgvbParams, SpikeSlabVar, SusieVar,
     VariationalDistribution, WeightedGaussianLikelihood,
 };
 use crate::linalg::traits::ConvertMatOps;
@@ -81,7 +81,7 @@ impl std::str::FromStr for ModelType {
 
 /// Configuration for SGVB fine-mapping.
 #[derive(Debug, Clone)]
-pub struct FitConfig {
+pub struct SgvbFitParams {
     pub model_type: ModelType,
     pub prior_type: PriorType,
     pub num_components: usize,
@@ -93,7 +93,7 @@ pub struct FitConfig {
     pub elbo_window: usize,
     pub seed: u64,
     /// Infinitesimal prior variance σ²_inf for polygenic background.
-    /// When > 0, a dense `GaussianRegressionSGVB` with prior variance
+    /// When > 0, a dense `GaussianRegressionSgvb` with prior variance
     /// σ²_inf / p is fitted alongside the sparse SuSiE term.
     pub sigma2_inf: f32,
     /// Prior concentration for SuSiE alpha (PIP prior).
@@ -102,7 +102,7 @@ pub struct FitConfig {
     pub prior_alpha: f64,
 }
 
-impl Default for FitConfig {
+impl Default for SgvbFitParams {
     fn default() -> Self {
         Self {
             model_type: ModelType::Susie,
@@ -121,7 +121,7 @@ impl Default for FitConfig {
     }
 }
 
-impl FitConfig {
+impl SgvbFitParams {
     /// Number of result slots: prior_vars.len() for grid search, 1 for ash.
     pub fn num_prior_results(&self) -> usize {
         match self.prior_type {
@@ -172,15 +172,15 @@ fn select_best_prior(detailed: &BlockFitResultDetailed) -> BlockFitResult {
 }
 
 pub(crate) enum GeneticModel {
-    Susie(RegressionSGVB<SusieVar, PriorKind>),
-    BiSusie(RegressionSGVB<BiSusieVar, PriorKind>),
-    SpikeSlab(RegressionSGVB<SpikeSlabVar, PriorKind>),
+    Susie(RegressionSgvb<SusieVar, PriorKind>),
+    BiSusie(RegressionSgvb<BiSusieVar, PriorKind>),
+    SpikeSlab(RegressionSgvb<SpikeSlabVar, PriorKind>),
 }
 
 pub(crate) struct GeneticModelSpec<'a> {
     pub vb: &'a VarBuilder<'a>,
     pub x_design: Tensor,
-    pub sgvb_config: SGVBConfig,
+    pub sgvb_config: SgvbParams,
     pub model_type: ModelType,
     pub num_components: usize,
     pub p: usize,
@@ -199,7 +199,7 @@ impl GeneticModel {
                     spec.p,
                     spec.k,
                 )?;
-                Self::Susie(RegressionSGVB::from_variational(
+                Self::Susie(RegressionSgvb::from_variational(
                     var_dist,
                     spec.x_design,
                     prior,
@@ -213,7 +213,7 @@ impl GeneticModel {
                     spec.p,
                     spec.k,
                 )?;
-                Self::BiSusie(RegressionSGVB::from_variational(
+                Self::BiSusie(RegressionSgvb::from_variational(
                     var_dist,
                     spec.x_design,
                     prior,
@@ -222,7 +222,7 @@ impl GeneticModel {
             }
             ModelType::SpikeSlab => {
                 let var_dist = SpikeSlabVar::new(spec.vb.pp("ss"), spec.p, spec.k, 0.01)?;
-                Self::SpikeSlab(RegressionSGVB::from_variational(
+                Self::SpikeSlab(RegressionSgvb::from_variational(
                     var_dist,
                     spec.x_design,
                     prior,
@@ -315,21 +315,21 @@ pub(crate) fn run_sgvb_loop(
 pub(crate) fn fit_with_prior(
     tensors: &BlockTensors,
     make_prior: &dyn Fn(&VarBuilder) -> Result<PriorKind>,
-    config: &FitConfig,
+    config: &SgvbFitParams,
     device: &Device,
 ) -> Result<PriorFitResult> {
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, device);
 
-    let sgvb_config = SGVBConfig {
+    let sgvb_config = SgvbParams {
         num_samples: config.num_sgvb_samples,
         kl_weight: 1.0,
     };
 
-    let conf_model: Option<GaussianRegressionSGVB<FixedGaussianPrior>> =
+    let conf_model: Option<GaussianRegressionSgvb<FixedGaussianPrior>> =
         if let Some(ref ct) = tensors.conf {
             let conf_prior = FixedGaussianPrior::new(1.0);
-            Some(GaussianRegressionSGVB::new(
+            Some(GaussianRegressionSgvb::new(
                 vb.pp("conf"),
                 ct.clone(),
                 tensors.k,
@@ -425,7 +425,7 @@ pub(crate) fn fit_with_prior(
 
 /// Compute local reparameterization sample with a custom design matrix (for minibatch).
 pub(crate) fn local_reparam_with_design<V: VariationalDistribution, P: AnalyticalKL>(
-    model: &RegressionSGVB<V, P>,
+    model: &RegressionSgvb<V, P>,
     num_samples: usize,
     x_batch: &Tensor,
 ) -> Result<LocalReparamSample> {
@@ -466,11 +466,11 @@ pub(crate) fn local_reparam_with_design<V: VariationalDistribution, P: Analytica
 // Re-export shared types that were moved to summary_stats::pipeline
 
 /// Fit a fine-mapping model for a single LD block.
-pub fn fit_block(
+pub fn fit_block_sgvb(
     x_block: &DMatrix<f32>,
     y_block: &DMatrix<f32>,
     confounders: Option<&DMatrix<f32>>,
-    config: &FitConfig,
+    config: &SgvbFitParams,
     device: &Device,
 ) -> Result<BlockFitResult> {
     let detailed = fit_block_inner(x_block, y_block, None, confounders, config, device)?;
@@ -481,7 +481,7 @@ type PriorFactory = Box<dyn Fn(&VarBuilder) -> anyhow::Result<PriorKind>>;
 
 /// Build prior-construction closures from config: one per grid point for Single,
 /// one mixture for Ash.
-pub(crate) fn make_priors_for_config(config: &FitConfig) -> Vec<(PriorFactory, String)> {
+pub(crate) fn make_priors_for_config(config: &SgvbFitParams) -> Vec<(PriorFactory, String)> {
     match config.prior_type {
         PriorType::Single => config
             .prior_vars
@@ -512,7 +512,7 @@ fn fit_block_inner(
     y_block: &DMatrix<f32>,
     var_block: Option<&DMatrix<f32>>,
     confounders: Option<&DMatrix<f32>>,
-    config: &FitConfig,
+    config: &SgvbFitParams,
     device: &Device,
 ) -> Result<BlockFitResultDetailed> {
     let n = x_block.nrows();

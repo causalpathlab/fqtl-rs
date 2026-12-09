@@ -21,8 +21,8 @@ pub use likelihood::{
     lgamma_approx, FixedGaussianLikelihood, GaussianLikelihood, NegativeBinomialLikelihood,
     PoissonLikelihood, RssLikelihood, WeightedGaussianLikelihood,
 };
-pub use loss::{antithetic_epsilon, generic_local_reparam_loss, local_reparam_loss, SGVBConfig};
-pub use regression_linear::{GaussianRegressionSGVB, RegressionSGVB};
+pub use loss::{antithetic_epsilon, generic_local_reparam_loss, local_reparam_loss, SgvbParams};
+pub use regression_linear::{GaussianRegressionSgvb, RegressionSgvb};
 pub use traits::{
     AnalyticalKL, BlackBoxLikelihood, IndependentGateVariational, LocalReparamModel,
     LocalReparamSample, Prior, VariationalDistribution,

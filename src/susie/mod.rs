@@ -11,6 +11,8 @@ pub mod prs;
 pub mod rss;
 pub mod sgvb;
 
-pub use mcmc::{McmcFitConfig, McmcPriorType, McmcSampler};
+pub use mcmc::{McmcFitParams, McmcPriorType, McmcSampler};
 pub use rss::fit_block_rss;
-pub use sgvb::{fit_block, BlockFitResultDetailed, ComputeDevice, FitConfig, ModelType, PriorType};
+pub use sgvb::{
+    fit_block_sgvb, BlockFitResultDetailed, ComputeDevice, ModelType, PriorType, SgvbFitParams,
+};

@@ -59,7 +59,7 @@ pub fn read_lines(input_file_path: &str) -> anyhow::Result<Vec<Box<str>>> {
     Ok(lines)
 }
 
-pub struct ReadLinesOut<T: Send> {
+pub struct ReadLinesResult<T: Send> {
     pub lines: Vec<Vec<T>>,
     pub header: Vec<Box<str>>,
 }
@@ -76,7 +76,7 @@ pub fn read_lines_of_words_generic<T>(
     hdr_line: i64,
     parse_header_fn: impl Fn(&str) -> Vec<Box<str>> + Sync,
     parse_fn: impl Fn(&str) -> Vec<T> + Sync,
-) -> anyhow::Result<ReadLinesOut<T>>
+) -> anyhow::Result<ReadLinesResult<T>>
 where
     T: Send,
 {
@@ -126,7 +126,7 @@ where
     }
 
     let lines = lines.into_iter().map(|(_, x)| x).collect();
-    Ok(ReadLinesOut { lines, header })
+    Ok(ReadLinesResult { lines, header })
 }
 
 ///
@@ -140,7 +140,7 @@ pub fn read_lines_of_types<T>(
     input_file: &str,
     delim: impl Into<Delimiter>,
     hdr_line: i64,
-) -> anyhow::Result<ReadLinesOut<T>>
+) -> anyhow::Result<ReadLinesResult<T>>
 where
     T: Send + std::str::FromStr + std::fmt::Display,
     <T as std::str::FromStr>::Err: std::fmt::Debug,
@@ -178,7 +178,7 @@ where
 pub fn read_lines_of_words(
     input_file: &str,
     hdr_line: i64,
-) -> anyhow::Result<ReadLinesOut<Box<str>>> {
+) -> anyhow::Result<ReadLinesResult<Box<str>>> {
     let parse_fn = |line: &str| -> Vec<Box<str>> {
         line.split_whitespace()
             .map(|x| x.to_owned().into_boxed_str())
@@ -217,7 +217,7 @@ pub fn read_lines_of_words_delim(
     input_file: &str,
     delim: impl Into<Delimiter>,
     hdr_line: i64,
-) -> anyhow::Result<ReadLinesOut<Box<str>>> {
+) -> anyhow::Result<ReadLinesResult<Box<str>>> {
     let delim = delim.into(); // Convert the input delimiter into the Delimiter enum
 
     // Outer quotes come off here, once, rather than at each consumer.

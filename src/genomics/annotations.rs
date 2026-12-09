@@ -11,7 +11,7 @@ pub fn parse_ensembl_id(ensembl_name: &str) -> Option<&str> {
 }
 
 /// read gff records including multiple annotations per gene
-pub fn read_gff_record_vec(file_path: &str) -> anyhow::Result<Vec<GffRecord>> {
+pub fn read_gff_records(file_path: &str) -> anyhow::Result<Vec<GffRecord>> {
     let lines_of_words = read_lines_of_words_delim(file_path, &['\t'], -1)?.lines;
 
     Ok(lines_of_words
@@ -267,55 +267,6 @@ pub fn parse_gff(words: Vec<Box<str>>) -> Option<GffRecord> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A real GENCODE v46 CDS attribute column, verbatim. `transcript_id` used
-    /// to fall through the catch-all arm and be lost; every per-transcript
-    /// model depends on it surviving, and on the version suffix being stripped
-    /// the same way `gene_id` strips it.
-    #[test]
-    fn transcript_id_survives_parsing() {
-        let attrs = "gene_id \"ENSG00000186092.7\"; transcript_id \"ENST00000641515.2\"; \
-                     gene_type \"protein_coding\"; gene_name \"OR4F5\"; \
-                     transcript_type \"protein_coding\"; transcript_name \"OR4F5-201\"; \
-                     exon_number 2;";
-        let words: Vec<Box<str>> = [
-            "chr1", "HAVANA", "CDS", "65565", "65573", ".", "+", "0", attrs,
-        ]
-        .iter()
-        .map(|s| Box::from(*s))
-        .collect();
-
-        let rec = parse_gff(words).expect("a well-formed CDS line parses");
-        assert_eq!(
-            rec.transcript_id,
-            TranscriptId::Ensembl("ENST00000641515".into())
-        );
-        // …and the fields that were already parsed are untouched.
-        assert_eq!(rec.gene_id, GeneId::Ensembl("ENSG00000186092".into()));
-        assert_eq!(rec.gene_type, GeneType::CodingGene);
-        assert_eq!(rec.feature_type, FeatureType::CDS);
-    }
-
-    /// A `gene` row carries no transcript, and must not borrow one.
-    #[test]
-    fn a_gene_row_has_no_transcript_id() {
-        let attrs = "gene_id \"ENSG00000186092.7\"; gene_type \"protein_coding\"; \
-                     gene_name \"OR4F5\";";
-        let words: Vec<Box<str>> = [
-            "chr1", "HAVANA", "gene", "65419", "71585", ".", "+", ".", attrs,
-        ]
-        .iter()
-        .map(|s| Box::from(*s))
-        .collect();
-
-        let rec = parse_gff(words).expect("a well-formed gene line parses");
-        assert_eq!(rec.transcript_id, TranscriptId::Missing);
-    }
-}
-
 /// Convert GffRecord to Gene (calculate TSS from start/end based on strand)
 fn gff_record_to_gene(rec: &GffRecord) -> Gene {
     let tss = match rec.strand {
@@ -338,7 +289,7 @@ fn gff_record_to_gene(rec: &GffRecord) -> Gene {
 }
 
 /// Load gene annotations from GTF/GFF file using faba's parser
-pub fn load_gtf(
+pub fn read_gtf(
     gtf_path: &str,
     chromosome_filter: Option<&str>,
     start_filter: Option<u64>,
@@ -348,7 +299,7 @@ pub fn load_gtf(
     info!("Loading gene annotations from GTF: {}", gtf_path);
 
     // Use faba's parser to read GFF records
-    let all_records = read_gff_record_vec(gtf_path)?;
+    let all_records = read_gff_records(gtf_path)?;
 
     // Filter to "gene" features only
     let gene_records: Vec<&GffRecord> = all_records
@@ -408,7 +359,7 @@ pub fn load_gtf(
 ///
 /// Expected columns: `chr start end gene_id [gene_name [strand]]`.
 /// TSS is inferred from start/end based on strand (default: Forward -> start).
-pub fn load_bed_annotations(
+pub fn read_bed_annotations(
     bed_path: &str,
     chromosome_filter: Option<&str>,
     cis_window: u64,
@@ -472,4 +423,53 @@ pub fn load_bed_annotations(
     info!("Loaded {} genes from BED (after filtering)", genes.len());
 
     Ok(GeneAnnotations { genes, cis_window })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real GENCODE v46 CDS attribute column, verbatim. `transcript_id` used
+    /// to fall through the catch-all arm and be lost; every per-transcript
+    /// model depends on it surviving, and on the version suffix being stripped
+    /// the same way `gene_id` strips it.
+    #[test]
+    fn transcript_id_survives_parsing() {
+        let attrs = "gene_id \"ENSG00000186092.7\"; transcript_id \"ENST00000641515.2\"; \
+                     gene_type \"protein_coding\"; gene_name \"OR4F5\"; \
+                     transcript_type \"protein_coding\"; transcript_name \"OR4F5-201\"; \
+                     exon_number 2;";
+        let words: Vec<Box<str>> = [
+            "chr1", "HAVANA", "CDS", "65565", "65573", ".", "+", "0", attrs,
+        ]
+        .iter()
+        .map(|s| Box::from(*s))
+        .collect();
+
+        let rec = parse_gff(words).expect("a well-formed CDS line parses");
+        assert_eq!(
+            rec.transcript_id,
+            TranscriptId::Ensembl("ENST00000641515".into())
+        );
+        // …and the fields that were already parsed are untouched.
+        assert_eq!(rec.gene_id, GeneId::Ensembl("ENSG00000186092".into()));
+        assert_eq!(rec.gene_type, GeneType::CodingGene);
+        assert_eq!(rec.feature_type, FeatureType::CDS);
+    }
+
+    /// A `gene` row carries no transcript, and must not borrow one.
+    #[test]
+    fn a_gene_row_has_no_transcript_id() {
+        let attrs = "gene_id \"ENSG00000186092.7\"; gene_type \"protein_coding\"; \
+                     gene_name \"OR4F5\";";
+        let words: Vec<Box<str>> = [
+            "chr1", "HAVANA", "gene", "65419", "71585", ".", "+", ".", attrs,
+        ]
+        .iter()
+        .map(|s| Box::from(*s))
+        .collect();
+
+        let rec = parse_gff(words).expect("a well-formed gene line parses");
+        assert_eq!(rec.transcript_id, TranscriptId::Missing);
+    }
 }

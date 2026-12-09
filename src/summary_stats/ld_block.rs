@@ -163,7 +163,7 @@ pub fn estimate_ld_blocks(
 }
 
 /// Load LD blocks from a BED-like file (chr, start, end).
-pub fn load_ld_blocks_from_file(
+pub fn read_ld_blocks(
     path: &str,
     snp_positions: &[u64],
     snp_chromosomes: &[Box<str>],
@@ -234,7 +234,7 @@ pub fn load_ld_blocks_from_file(
 }
 
 /// Create uniform-size blocks (fallback when no estimation needed).
-pub fn create_uniform_blocks(
+pub fn compute_uniform_ld_blocks(
     num_snps: usize,
     block_size: usize,
     positions: &[u64],
@@ -384,7 +384,7 @@ mod tests {
     fn test_create_uniform_blocks() {
         let positions: Vec<u64> = (0..100).map(|i| i * 1000).collect();
         let chromosomes: Vec<Box<str>> = vec![Box::from("chr1"); 100];
-        let blocks = create_uniform_blocks(100, 25, &positions, &chromosomes);
+        let blocks = compute_uniform_ld_blocks(100, 25, &positions, &chromosomes);
 
         assert_eq!(blocks.len(), 4);
         assert_eq!(blocks[0].snp_start, 0);
@@ -399,7 +399,7 @@ mod tests {
         let mut chromosomes: Vec<Box<str>> = vec![Box::from("chr1"); 60];
         chromosomes.extend(vec![Box::from("chr2"); 40]);
 
-        let blocks = create_uniform_blocks(100, 50, &positions, &chromosomes);
+        let blocks = compute_uniform_ld_blocks(100, 50, &positions, &chromosomes);
 
         // Should not span chromosomes
         for block in &blocks {

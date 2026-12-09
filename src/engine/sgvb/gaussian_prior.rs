@@ -313,7 +313,7 @@ impl AnalyticalKL for MixtureGaussianPrior {
 
 /// Dispatch enum wrapping either a fixed single-Gaussian or mixture-of-Gaussians prior.
 ///
-/// Implements `Prior + AnalyticalKL` by delegation, so `RegressionSGVB<V, PriorKind>`
+/// Implements `Prior + AnalyticalKL` by delegation, so `RegressionSgvb<V, PriorKind>`
 /// works without duplicating model variants.
 pub enum PriorKind {
     Fixed(FixedGaussianPrior),

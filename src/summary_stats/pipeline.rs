@@ -20,10 +20,10 @@ use crate::io::plink::BedReader;
 
 use crate::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
 use crate::io::results::{write_parameters, write_variant_results, VariantRow};
-use crate::summary_stats::rss::RssSvdNal;
+use crate::summary_stats::rss::RssSvd;
 use crate::summary_stats::{
-    create_uniform_blocks, estimate_ld_blocks, load_ld_blocks_from_file,
-    read_sumstat_zscores_with_n, LdBlock, LdBlockParams,
+    compute_uniform_ld_blocks, estimate_ld_blocks, read_ld_blocks, read_sumstat_zscores_with_n,
+    LdBlock, LdBlockParams,
 };
 
 // ── Shared result types ─────────────────────────────────────────────────────
@@ -323,7 +323,7 @@ pub struct SumstatInput {
 // ── Shared pipeline functions ───────────────────────────────────────────────
 
 /// Read genotypes, summary statistics, apply PVE adjustment, estimate LD blocks.
-pub fn prepare_sumstat_input(args: &CommonSumstatArgs) -> Result<SumstatInput> {
+pub fn read_sumstat_input(args: &CommonSumstatArgs) -> Result<SumstatInput> {
     // ── Read reference panel genotypes ────────────────────────────────────
     let region = GenomicRegion::new(
         Some(args.chromosome.clone()),
@@ -415,7 +415,7 @@ pub fn prepare_sumstat_input(args: &CommonSumstatArgs) -> Result<SumstatInput> {
     // ── Determine LD blocks ──────────────────────────────────────────────
     let blocks: Vec<LdBlock> = if let Some(ref block_file) = args.ld_block_file {
         info!("Loading LD blocks from {}", block_file);
-        load_ld_blocks_from_file(block_file, &geno.positions, &geno.chromosomes)?
+        read_ld_blocks(block_file, &geno.positions, &geno.chromosomes)?
     } else if m > args.min_block_snps * 2 {
         info!("Estimating LD blocks via Nystrom + rSVD");
         estimate_ld_blocks(
@@ -432,7 +432,7 @@ pub fn prepare_sumstat_input(args: &CommonSumstatArgs) -> Result<SumstatInput> {
         )?
     } else {
         info!("Too few SNPs for block estimation, using single block");
-        create_uniform_blocks(m, m, &geno.positions, &geno.chromosomes)
+        compute_uniform_ld_blocks(m, m, &geno.positions, &geno.chromosomes)
     };
 
     info!("Using {} LD blocks", blocks.len());
@@ -460,7 +460,7 @@ pub fn parse_prior_vars(prior_var_str: &str) -> Result<Vec<f32>> {
 
 /// Estimate adaptive prior variance grid from LDSC h² across LD blocks.
 ///
-/// Uses the nalgebra-based RSS SVD (`RssSvdNal`) for h² estimation,
+/// Uses the nalgebra-based RSS SVD (`RssSvd`) for h² estimation,
 /// so this works for both SGVB and MCMC paths without candle dependency.
 pub fn estimate_adaptive_prior_vars(
     input: &SumstatInput,
@@ -485,7 +485,7 @@ pub fn estimate_adaptive_prior_vars(
         x_block.scale_columns_inplace();
         let z_block = input.zscores.rows(block.snp_start, block_m).clone_owned();
         if let Ok(slopes) =
-            RssSvdNal::estimate_block_h2(&x_block, &z_block, input.max_rank, block_lambda)
+            RssSvd::estimate_block_h2(&x_block, &z_block, input.max_rank, block_lambda)
         {
             for (tt, &s) in slopes.iter().enumerate() {
                 h2_sum[tt] += s;

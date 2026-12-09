@@ -19,8 +19,8 @@ use fqtl_rs::summary_stats::polygenic_score::{
     compute_all_polygenic_scores_ridge, compute_block_polygenic_scores_ridge,
 };
 use fqtl_rs::summary_stats::LdBlock;
-use fqtl_rs::susie::cavi::{cavi_susie, CaviSusieParams};
-use fqtl_rs::susie::{fit_block, fit_block_rss, FitConfig, ModelType};
+use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviSusieParams};
+use fqtl_rs::susie::{fit_block_rss, fit_block_sgvb, ModelType, SgvbFitParams};
 use nalgebra::DMatrix;
 use rand::prelude::*;
 use rand_distr::Normal;
@@ -177,7 +177,7 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
         prior_weights: None,
     };
 
-    let cavi_result = cavi_susie(&x_block_tensor, &yhat_tensor, &params)?;
+    let cavi_result = fit_susie_cavi(&x_block_tensor, &yhat_tensor, &params)?;
     let pip_cavi: Vec<f32> = cavi_result.pip.iter().map(|&v| v as f32).collect();
 
     println!(
@@ -206,7 +206,7 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
 
     // ── SGVB SuSiE on same block ────────────────────────────────────────
     let y_block_mat = DMatrix::from_fn(n, 1, |i, _| yhat[(i, 0)]);
-    let sgvb_config = FitConfig {
+    let sgvb_config = SgvbFitParams {
         model_type: ModelType::Susie,
         prior_type: fqtl_rs::susie::PriorType::Single,
         num_components: 10,
@@ -221,7 +221,7 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
         prior_alpha: 1.0,
     };
     let sgvb_result: BlockFitResult =
-        fit_block(&x_block, &y_block_mat, None, &sgvb_config, &device)?;
+        fit_block_sgvb(&x_block, &y_block_mat, None, &sgvb_config, &device)?;
     let pip_sgvb: Vec<f32> = (0..block_m).map(|j| sgvb_result.pip[(j, 0)]).collect();
 
     println!("\n  SGVB SuSiE top PIPs:");
@@ -422,7 +422,7 @@ fn test_prs_susie_n_less_than_p() -> Result<()> {
         estimate_residual_variance: true,
         prior_weights: None,
     };
-    let cavi_result = cavi_susie(&x_block_tensor, &yhat_tensor, &cavi_params)?;
+    let cavi_result = fit_susie_cavi(&x_block_tensor, &yhat_tensor, &cavi_params)?;
     let pip_cavi: Vec<f32> = cavi_result.pip.iter().map(|&v| v as f32).collect();
 
     println!("\n  CAVI top PIPs (n<p):");
@@ -436,7 +436,7 @@ fn test_prs_susie_n_less_than_p() -> Result<()> {
 
     // ── SGVB ────────────────────────────────────────────────────────────
     let y_block_mat = DMatrix::from_fn(n, 1, |i, _| yhat[(i, 0)]);
-    let sgvb_config = FitConfig {
+    let sgvb_config = SgvbFitParams {
         model_type: ModelType::Susie,
         prior_type: fqtl_rs::susie::PriorType::Single,
         num_components: 10,
@@ -451,7 +451,7 @@ fn test_prs_susie_n_less_than_p() -> Result<()> {
         prior_alpha: 1.0,
     };
     let sgvb_result: BlockFitResult =
-        fit_block(&x_block, &y_block_mat, None, &sgvb_config, &device)?;
+        fit_block_sgvb(&x_block, &y_block_mat, None, &sgvb_config, &device)?;
     let pip_sgvb: Vec<f32> = (0..block_m).map(|j| sgvb_result.pip[(j, 0)]).collect();
 
     println!("\n  SGVB top PIPs (n<p):");
@@ -604,7 +604,7 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
         estimate_residual_variance: true,
         prior_weights: None,
     };
-    let cavi_result = cavi_susie(&x_block_tensor, &yhat_tensor, &cavi_params)?;
+    let cavi_result = fit_susie_cavi(&x_block_tensor, &yhat_tensor, &cavi_params)?;
     let pip_cavi: Vec<f32> = cavi_result.pip.iter().map(|&v| v as f32).collect();
 
     println!("\n  CAVI top PIPs (with polygenic background):");
@@ -618,7 +618,7 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
 
     // ── SGVB (no sigma2_inf) ────────────────────────────────────────────
     let y_block_mat = DMatrix::from_fn(n, 1, |i, _| yhat[(i, 0)]);
-    let sgvb_config = FitConfig {
+    let sgvb_config = SgvbFitParams {
         model_type: ModelType::Susie,
         prior_type: fqtl_rs::susie::PriorType::Single,
         num_components: 10,
@@ -633,7 +633,7 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
         prior_alpha: 1.0,
     };
     let sgvb_result: BlockFitResult =
-        fit_block(&x_block, &y_block_mat, None, &sgvb_config, &device)?;
+        fit_block_sgvb(&x_block, &y_block_mat, None, &sgvb_config, &device)?;
     let pip_sgvb: Vec<f32> = (0..block_m).map(|j| sgvb_result.pip[(j, 0)]).collect();
 
     println!("\n  SGVB top PIPs (no sigma2_inf):");
@@ -646,13 +646,13 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
         .count();
 
     // ── SGVB (with sigma2_inf for polygenic correction) ─────────────────
-    let sgvb_config_inf = FitConfig {
+    let sgvb_config_inf = SgvbFitParams {
         sigma2_inf: 1.0,
         seed: 124,
         ..sgvb_config.clone()
     };
     let sgvb_inf_result: BlockFitResult =
-        fit_block(&x_block, &y_block_mat, None, &sgvb_config_inf, &device)?;
+        fit_block_sgvb(&x_block, &y_block_mat, None, &sgvb_config_inf, &device)?;
     let pip_sgvb_inf: Vec<f32> = (0..block_m).map(|j| sgvb_inf_result.pip[(j, 0)]).collect();
 
     println!("\n  SGVB top PIPs (with sigma2_inf=1.0):");
@@ -731,13 +731,13 @@ fn run_rss_cavi(
     prior_variance: f64,
     device: &Device,
 ) -> Result<Vec<f32>> {
-    use fqtl_rs::summary_stats::rss::RssSvdNal;
-    use fqtl_rs::susie::cavi::{cavi_susie, CaviSusieParams};
+    use fqtl_rs::summary_stats::rss::RssSvd;
+    use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviSusieParams};
 
     let n = x_block.nrows();
     let lambda = 0.1 / n as f64;
 
-    let svd = RssSvdNal::from_genotypes(x_block, n, lambda)?;
+    let svd = RssSvd::from_genotypes(x_block, n, lambda)?;
     let y_tilde = svd.project_zscores(z_block); // (K, T)
     let x_tilde = svd.x_design(); // (K, p)
 
@@ -756,7 +756,7 @@ fn run_rss_cavi(
         prior_weights: None,
     };
 
-    let result = cavi_susie(&x_tensor, &y_tensor, &params)?;
+    let result = fit_susie_cavi(&x_tensor, &y_tensor, &params)?;
     Ok(result.pip.iter().map(|&v| v as f32).collect())
 }
 
@@ -772,7 +772,7 @@ fn run_rss_sgvb(
 ) -> Result<Vec<f32>> {
     let p = x_block.ncols();
     let n = x_block.nrows();
-    let config = FitConfig {
+    let config = SgvbFitParams {
         model_type: ModelType::Susie,
         prior_type: fqtl_rs::susie::PriorType::Single,
         num_components,

@@ -34,7 +34,7 @@ struct GateParams {
 /// to prevent vanishing gradients at saturation.
 ///
 /// Each output dimension k has its own independent feature selection.
-/// This can be used with RegressionSGVB for Susie regression.
+/// This can be used with RegressionSgvb for Susie regression.
 pub struct SusieVar {
     /// Selection logits, shape (L, p_logits, k) where p_logits = p + has_null as usize.
     /// When `has_null`, position p is the null (no-effect) absorber.
@@ -384,7 +384,7 @@ mod tests {
     #[test]
     fn test_susie_with_linear_model() -> Result<()> {
         use crate::engine::sgvb::traits::BlackBoxLikelihood;
-        use crate::engine::sgvb::{local_reparam_loss, GaussianPrior, RegressionSGVB, SGVBConfig};
+        use crate::engine::sgvb::{local_reparam_loss, GaussianPrior, RegressionSgvb, SgvbParams};
         use candle_core::Tensor;
 
         let device = Device::Cpu;
@@ -407,10 +407,10 @@ mod tests {
 
         // Create prior and config
         let prior = GaussianPrior::new(vb.pp("prior"), 1.0)?;
-        let config = SGVBConfig::default();
+        let config = SgvbParams::default();
 
-        // Combine into generic RegressionSGVB
-        let model = RegressionSGVB::from_variational(susie, x, prior, config);
+        // Combine into generic RegressionSgvb
+        let model = RegressionSgvb::from_variational(susie, x, prior, config);
 
         // Simple Gaussian likelihood
         struct GaussianLik {
@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn test_gated_gradient_flow() -> Result<()> {
         use crate::engine::sgvb::traits::BlackBoxLikelihood;
-        use crate::engine::sgvb::{local_reparam_loss, GaussianPrior, RegressionSGVB, SGVBConfig};
+        use crate::engine::sgvb::{local_reparam_loss, GaussianPrior, RegressionSgvb, SgvbParams};
         use candle_core::Tensor;
 
         let device = Device::Cpu;
@@ -558,9 +558,9 @@ mod tests {
 
         let susie = SusieVar::new_gated(vb.pp("susie"), l, p, k, 0.01)?;
         let prior = GaussianPrior::new(vb.pp("prior"), 1.0)?;
-        let config = SGVBConfig::default();
+        let config = SgvbParams::default();
 
-        let model = RegressionSGVB::from_variational(susie, x, prior, config);
+        let model = RegressionSgvb::from_variational(susie, x, prior, config);
 
         struct GaussianLik {
             y: Tensor,
@@ -598,7 +598,7 @@ mod tests {
     fn test_gated_sparse_recovery() -> Result<()> {
         use crate::engine::sgvb::traits::BlackBoxLikelihood;
         use crate::engine::sgvb::{
-            local_reparam_loss, FixedGaussianPrior, RegressionSGVB, SGVBConfig,
+            local_reparam_loss, FixedGaussianPrior, RegressionSgvb, SgvbParams,
         };
         use candle_core::Tensor;
 
@@ -620,9 +620,9 @@ mod tests {
 
         let susie = SusieVar::new_gated(vb.pp("susie"), l, p, k, 0.01)?;
         let prior = FixedGaussianPrior::new(0.5);
-        let config = SGVBConfig::new(30);
+        let config = SgvbParams::new(30);
 
-        let model = RegressionSGVB::from_variational(susie, x, prior, config);
+        let model = RegressionSgvb::from_variational(susie, x, prior, config);
 
         struct GaussianLik {
             y: Tensor,

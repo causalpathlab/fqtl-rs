@@ -8,7 +8,7 @@
 
 use candle_core::{Result, Tensor};
 
-use super::regression_linear::RegressionSGVB;
+use super::regression_linear::RegressionSgvb;
 use super::traits::{
     AnalyticalKL, BlackBoxLikelihood, LocalReparamSample, Prior, VariationalDistribution,
 };
@@ -18,12 +18,12 @@ use super::traits::{
 /// Each module produces its own eta from potentially different
 /// design matrices and variational distributions.
 pub struct CompositeModel<V, P> {
-    pub modules: Vec<RegressionSGVB<V, P>>,
+    pub modules: Vec<RegressionSgvb<V, P>>,
 }
 
 impl<V: VariationalDistribution, P: Prior> CompositeModel<V, P> {
     /// Create a composite model from a vector of modules.
-    pub fn new(modules: Vec<RegressionSGVB<V, P>>) -> Self {
+    pub fn new(modules: Vec<RegressionSgvb<V, P>>) -> Self {
         assert!(
             !modules.is_empty(),
             "CompositeModel requires at least one module"
@@ -89,7 +89,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::sgvb::{GaussianPrior, GaussianRegressionSGVB, SGVBConfig};
+    use crate::engine::sgvb::{GaussianPrior, GaussianRegressionSgvb, SgvbParams};
     use candle_core::{DType, Device, Tensor};
     use candle_nn::{Optimizer, VarBuilder, VarMap};
 
@@ -147,12 +147,12 @@ mod tests {
 
         let prior_mean = GaussianPrior::new(vb.pp("prior_mean"), 1.0)?;
         let prior_var = GaussianPrior::new(vb.pp("prior_var"), 1.0)?;
-        let config = SGVBConfig::default();
+        let config = SgvbParams::default();
 
         let model_mean =
-            GaussianRegressionSGVB::new(vb.pp("mean"), x_mean, k, prior_mean, config.clone())?;
+            GaussianRegressionSgvb::new(vb.pp("mean"), x_mean, k, prior_mean, config.clone())?;
         let model_var =
-            GaussianRegressionSGVB::new(vb.pp("var"), x_var, k, prior_var, config.clone())?;
+            GaussianRegressionSgvb::new(vb.pp("var"), x_var, k, prior_var, config.clone())?;
 
         let composite = CompositeModel::new(vec![model_mean, model_var]);
 
@@ -200,12 +200,12 @@ mod tests {
 
         let prior_mean = GaussianPrior::new(vb.pp("prior_mean"), 1.0)?;
         let prior_var = GaussianPrior::new(vb.pp("prior_var"), 1.0)?;
-        let config = SGVBConfig::new(30);
+        let config = SgvbParams::new(30);
 
         let model_mean =
-            GaussianRegressionSGVB::new(vb.pp("mean"), x_mean, k, prior_mean, config.clone())?;
+            GaussianRegressionSgvb::new(vb.pp("mean"), x_mean, k, prior_mean, config.clone())?;
         let model_var =
-            GaussianRegressionSGVB::new(vb.pp("var"), x_var, k, prior_var, config.clone())?;
+            GaussianRegressionSgvb::new(vb.pp("var"), x_var, k, prior_var, config.clone())?;
 
         let composite = CompositeModel::new(vec![model_mean, model_var]);
         let likelihood = TestGaussianLikelihood::new(y);

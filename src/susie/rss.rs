@@ -2,19 +2,19 @@
 //! high-PIP variants.
 
 use super::sgvb::{
-    run_sgvb_loop, BlockFitResultDetailed, FitConfig, GeneticModel, GeneticModelSpec,
-    PriorFitResult,
+    run_sgvb_loop, BlockFitResultDetailed, GeneticModel, GeneticModelSpec, PriorFitResult,
+    SgvbFitParams,
 };
 use crate::engine::candle_core::{DType, Device, Tensor};
 use crate::engine::candle_nn::{AdamW, VarBuilder, VarMap};
 use crate::engine::sgvb::{
-    samples_local_reparam_loss, FixedGaussianPrior, GaussianRegressionSGVB, RssLikelihood,
-    SGVBConfig,
+    samples_local_reparam_loss, FixedGaussianPrior, GaussianRegressionSgvb, RssLikelihood,
+    SgvbParams,
 };
 use crate::linalg::dmatrix::{subset_columns, subset_rows};
 use crate::linalg::traits::{ConvertMatOps, MatOps};
 use crate::summary_stats::pipeline::{BlockFitResult, RssParams};
-use crate::summary_stats::rss::RssSvdNal;
+use crate::summary_stats::rss::RssSvd;
 use crate::summary_stats::LdBlock;
 use anyhow::Result;
 use log::info;
@@ -32,14 +32,14 @@ use rustc_hash::FxHashMap;
 pub fn fit_block_rss(
     x_block: &DMatrix<f32>,
     z_block: &DMatrix<f32>,
-    config: &FitConfig,
+    config: &SgvbFitParams,
     rss: &RssParams,
     device: &Device,
 ) -> Result<BlockFitResultDetailed> {
     let p = x_block.ncols();
     let k = z_block.ncols();
 
-    let svd = RssSvdNal::from_genotypes(x_block, rss.max_rank, rss.lambda)?;
+    let svd = RssSvd::from_genotypes(x_block, rss.max_rank, rss.lambda)?;
     let x_design = svd.x_design().to_tensor(device)?.contiguous()?;
     let kk = svd.effective_rank();
 
@@ -71,7 +71,7 @@ pub fn fit_block_rss(
         let varmap = VarMap::new();
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, device);
 
-        let sgvb_config = SGVBConfig {
+        let sgvb_config = SgvbParams {
             num_samples: config.num_sgvb_samples,
             kl_weight: 1.0,
         };
@@ -87,10 +87,10 @@ pub fn fit_block_rss(
             prior: make_prior(&vb)?,
         })?;
 
-        let intercept_model: Option<GaussianRegressionSGVB<FixedGaussianPrior>> =
+        let intercept_model: Option<GaussianRegressionSgvb<FixedGaussianPrior>> =
             if let Some(ref int_design) = intercept_design {
                 let int_prior = FixedGaussianPrior::new(config.sigma2_inf);
-                Some(GaussianRegressionSGVB::new(
+                Some(GaussianRegressionSgvb::new(
                     vb.pp("intercept"),
                     int_design.clone(),
                     k,
@@ -207,7 +207,7 @@ pub struct RefinementInput<'a> {
 pub fn refine_high_pip_variants(
     mut globally_averaged: Vec<(usize, BlockFitResult)>,
     input: &RefinementInput<'_>,
-    fit_config: &FitConfig,
+    fit_config: &SgvbFitParams,
     params: &RefinementParams,
     device: &Device,
 ) -> Result<Vec<(usize, BlockFitResult)>> {

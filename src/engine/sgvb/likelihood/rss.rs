@@ -44,13 +44,13 @@
 //!
 //! ```ignore
 //! // Compute SVD once from genotypes (nalgebra), reuse it for each z-score set
-//! let svd = RssSvdNal::from_genotypes(&x, max_rank, lambda)?;
+//! let svd = RssSvd::from_genotypes(&x, max_rank, lambda)?;
 //! let y_tilde = svd.project_zscores(&z).to_tensor(&device)?.contiguous()?;
 //! let rss = RssLikelihood::from_projected(y_tilde);
 //!
-//! // Use svd.x_design() as the design matrix in RegressionSGVB
+//! // Use svd.x_design() as the design matrix in RegressionSgvb
 //! let x_design = svd.x_design().to_tensor(&device)?.contiguous()?;
-//! let model = RegressionSGVB::from_variational(susie, x_design, prior, config);
+//! let model = RegressionSgvb::from_variational(susie, x_design, prior, config);
 //! let loss = local_reparam_loss(&model, &rss, num_samples, kl_weight)?;
 //! ```
 
@@ -61,7 +61,7 @@ use crate::engine::sgvb::BlackBoxLikelihood;
 /// RSS likelihood via eigenspace projection.
 ///
 /// Constructed from z-scores projected by
-/// [`RssSvdNal::project_zscores`](crate::summary_stats::rss::RssSvdNal::project_zscores).
+/// [`RssSvd::project_zscores`](crate::summary_stats::rss::RssSvd::project_zscores).
 /// Implements [`BlackBoxLikelihood`] for use with SGVB models.
 ///
 /// References:
@@ -115,7 +115,7 @@ impl BlackBoxLikelihood for RssLikelihood {
 mod tests {
     use super::*;
     use crate::linalg::traits::{ConvertMatOps, SampleOps};
-    use crate::summary_stats::rss::RssSvdNal;
+    use crate::summary_stats::rss::RssSvd;
     use candle_core::{DType, Device};
     use nalgebra::DMatrix;
 
@@ -127,7 +127,7 @@ mod tests {
         lambda: f64,
         device: &Device,
     ) -> anyhow::Result<(Tensor, RssLikelihood)> {
-        let svd = RssSvdNal::from_genotypes(x, k, lambda)?;
+        let svd = RssSvd::from_genotypes(x, k, lambda)?;
         let x_design = svd.x_design().to_tensor(device)?.contiguous()?;
         let y_tilde = svd.project_zscores(z).to_tensor(device)?.contiguous()?;
         Ok((x_design, RssLikelihood::from_projected(y_tilde)))
@@ -157,7 +157,7 @@ mod tests {
     #[test]
     fn test_rss_susie_recovery() -> anyhow::Result<()> {
         use crate::engine::sgvb::{
-            local_reparam_loss, GaussianPrior, RegressionSGVB, SGVBConfig, SusieVar,
+            local_reparam_loss, GaussianPrior, RegressionSgvb, SgvbParams, SusieVar,
         };
         use candle_nn::{Optimizer, VarBuilder, VarMap};
 
@@ -175,8 +175,8 @@ mod tests {
         let vb = VarBuilder::from_varmap(&varmap, dtype, &device);
         let susie = SusieVar::new(vb.pp("susie"), l, p, t)?;
         let prior = GaussianPrior::new(vb.pp("prior"), 1.0)?;
-        let config = SGVBConfig::new(50);
-        let model = RegressionSGVB::from_variational(susie, x_design, prior, config);
+        let config = SgvbParams::new(50);
+        let model = RegressionSgvb::from_variational(susie, x_design, prior, config);
 
         let mut optimizer = candle_nn::AdamW::new_lr(varmap.all_vars(), 0.01)?;
         for _ in 0..300 {

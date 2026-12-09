@@ -7,14 +7,14 @@ use nalgebra::DMatrix;
 use rayon::prelude::*;
 
 use fqtl_rs::summary_stats::pipeline::{
-    estimate_adaptive_prior_vars, parse_prior_vars, prepare_sumstat_input, write_sumstat_output,
+    estimate_adaptive_prior_vars, parse_prior_vars, read_sumstat_input, write_sumstat_output,
     CommonSumstatArgs,
 };
 use fqtl_rs::summary_stats::pipeline::{BlockFitResult, RssParams};
 use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::susie::rss::{refine_high_pip_variants, RefinementInput, RefinementParams};
 use fqtl_rs::susie::{
-    fit_block_rss, BlockFitResultDetailed, ComputeDevice, FitConfig, ModelType, PriorType,
+    fit_block_rss, BlockFitResultDetailed, ComputeDevice, ModelType, PriorType, SgvbFitParams,
 };
 
 #[derive(Args, Debug, Clone)]
@@ -147,7 +147,7 @@ pub fn fit_sumstat_sgvb(args: &FitSumstatSgvbArgs) -> Result<()> {
     info!("Compute device: {:?}, jobs: {}", args.device, num_jobs);
 
     // ── Step 1-3: Shared pipeline ────────────────────────────────────────
-    let input = prepare_sumstat_input(&args.common)?;
+    let input = read_sumstat_input(&args.common)?;
     let t = input.zscores.ncols();
 
     // ── Step 4: Build SGVB fit config ────────────────────────────────────
@@ -160,7 +160,7 @@ pub fn fit_sumstat_sgvb(args: &FitSumstatSgvbArgs) -> Result<()> {
             estimate_adaptive_prior_vars(&input, args.common.num_components, args.common.lambda);
     }
 
-    let fit_config = FitConfig {
+    let fit_config = SgvbFitParams {
         model_type,
         prior_type,
         num_components: args.common.num_components,

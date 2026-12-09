@@ -7,5 +7,5 @@ pub mod traits;
 
 pub use elliptical_slice::elliptical_slice_step;
 pub use model::McmcModel;
-pub use runner::{run_mcmc, McmcConfig};
+pub use runner::{run_mcmc, McmcParams};
 pub use traits::EssParam;

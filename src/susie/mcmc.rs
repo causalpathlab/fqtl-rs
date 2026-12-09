@@ -1,11 +1,11 @@
 //! SuSiE-style sparse regression on summary statistics fit by MCMC.
 
-use crate::engine::mcmc::sampler::McmcConfig;
+use crate::engine::mcmc::sampler::McmcParams;
 use crate::engine::mcmc::sparse_regression::{
-    mcmc_sparse_regression, BernoulliNormalPrior, RegressionConfig, SoftmaxNormalPrior,
+    fit_sparse_regression_mcmc, BernoulliNormalPrior, SoftmaxNormalPrior, SparseRegressionParams,
 };
 use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
-use crate::summary_stats::rss::RssSvdNal;
+use crate::summary_stats::rss::RssSvd;
 use anyhow::Result;
 use nalgebra::DMatrix;
 
@@ -19,12 +19,12 @@ pub enum McmcPriorType {
 
 /// Configuration for MCMC block fitting.
 #[derive(Debug, Clone)]
-pub struct McmcFitConfig {
+pub struct McmcFitParams {
     pub prior_type: McmcPriorType,
     pub num_components: usize,
     pub prior_var: f32,
     pub logit_var: f32,
-    pub n_samples: usize,
+    pub num_samples: usize,
     pub warmup: usize,
     pub thin: usize,
     pub estimate_effect_var: bool,
@@ -32,11 +32,11 @@ pub struct McmcFitConfig {
 
 /// MCMC-based per-block fitter using mcmc-util's ESS sparse regression.
 pub struct McmcSampler {
-    pub config: McmcFitConfig,
+    pub config: McmcFitParams,
 }
 
 impl McmcSampler {
-    pub fn new(config: McmcFitConfig) -> Self {
+    pub fn new(config: McmcFitParams) -> Self {
         Self { config }
     }
 }
@@ -54,13 +54,13 @@ impl RssBlockFitter for McmcSampler {
         let cfg = &self.config;
 
         // RSS SVD projection into eigenspace
-        let svd = RssSvdNal::from_genotypes(x_block, rss_params.max_rank, rss_params.lambda)?;
+        let svd = RssSvd::from_genotypes(x_block, rss_params.max_rank, rss_params.lambda)?;
 
         // LDSC intercept correction, then projection into the eigenspace
         let y_tilde = svd.project_zscores_ldsc(z_block, rss_params.ldsc_intercept);
         let x_tilde = svd.x_design();
 
-        let reg = RegressionConfig {
+        let reg = SparseRegressionParams {
             estimate_residual_var: false,
             residual_var: 1.0, // fixed for RSS eigenspace
             estimate_effect_var: cfg.estimate_effect_var,
@@ -74,8 +74,8 @@ impl RssBlockFitter for McmcSampler {
         for tt in 0..t {
             let y_t = y_tilde.column(tt).into_owned();
 
-            let mcmc_config = McmcConfig {
-                n_samples: cfg.n_samples,
+            let mcmc_config = McmcParams {
+                num_samples: cfg.num_samples,
                 warmup: cfg.warmup,
                 thin: cfg.thin,
                 seed: seed.wrapping_add(tt as u64),
@@ -84,7 +84,7 @@ impl RssBlockFitter for McmcSampler {
             let result = match cfg.prior_type {
                 McmcPriorType::Susie => {
                     let prior = SoftmaxNormalPrior::new(cfg.logit_var, cfg.prior_var);
-                    mcmc_sparse_regression(
+                    fit_sparse_regression_mcmc(
                         x_tilde,
                         &y_t,
                         &prior,
@@ -95,7 +95,7 @@ impl RssBlockFitter for McmcSampler {
                 }
                 McmcPriorType::SpikeSlab => {
                     let prior = BernoulliNormalPrior::new(cfg.logit_var, cfg.prior_var);
-                    mcmc_sparse_regression(
+                    fit_sparse_regression_mcmc(
                         x_tilde,
                         &y_t,
                         &prior,

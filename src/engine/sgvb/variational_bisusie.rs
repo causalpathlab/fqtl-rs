@@ -208,7 +208,7 @@ mod tests {
     #[test]
     fn test_bisusie_with_linear_model() -> Result<()> {
         use crate::engine::sgvb::traits::BlackBoxLikelihood;
-        use crate::engine::sgvb::{local_reparam_loss, GaussianPrior, RegressionSGVB, SGVBConfig};
+        use crate::engine::sgvb::{local_reparam_loss, GaussianPrior, RegressionSgvb, SgvbParams};
 
         let device = Device::Cpu;
         let dtype = DType::F32;
@@ -226,9 +226,9 @@ mod tests {
 
         let bisusie = BiSusieVar::new(vb.pp("bisusie"), l, p, k)?;
         let prior = GaussianPrior::new(vb.pp("prior"), 1.0)?;
-        let config = SGVBConfig::default();
+        let config = SgvbParams::default();
 
-        let model = RegressionSGVB::from_variational(bisusie, x, prior, config);
+        let model = RegressionSgvb::from_variational(bisusie, x, prior, config);
 
         struct GaussianLik {
             y: Tensor,

@@ -251,7 +251,7 @@ fn softmax_alpha(z: &[f64], prior: &[f64]) -> Vec<f64> {
 /// for causal variants found later can be replaced (or dropped, if nothing
 /// clears the cutoff). Sweeps stop when no credible set changes. A final round
 /// with all effects gives the reported estimates.
-pub fn natto(
+pub fn fit_natto(
     y: &[f64],
     g: &DMatrix<f64>,
     w: &DMatrix<f64>,

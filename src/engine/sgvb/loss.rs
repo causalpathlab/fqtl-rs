@@ -1,20 +1,20 @@
 use candle_core::{DType, Result, Tensor};
 
-use super::regression_linear::RegressionSGVB;
+use super::regression_linear::RegressionSgvb;
 use super::traits::{
     AnalyticalKL, BlackBoxLikelihood, LocalReparamModel, Prior, VariationalDistribution,
 };
 
 /// Configuration for SGVB estimator.
 #[derive(Debug, Clone)]
-pub struct SGVBConfig {
+pub struct SgvbParams {
     /// Number of Monte Carlo samples S for gradient estimation
     pub num_samples: usize,
     /// KL divergence weight β for annealing (0 = no KL, 1 = full ELBO)
     pub kl_weight: f64,
 }
 
-impl Default for SGVBConfig {
+impl Default for SgvbParams {
     fn default() -> Self {
         Self {
             num_samples: 10,
@@ -23,7 +23,7 @@ impl Default for SGVBConfig {
     }
 }
 
-impl SGVBConfig {
+impl SgvbParams {
     /// Create a new SGVB configuration.
     pub fn new(num_samples: usize) -> Self {
         Self {
@@ -94,7 +94,7 @@ pub fn generic_local_reparam_loss<M: LocalReparamModel, L: BlackBoxLikelihood>(
 ///
 /// Delegates to `generic_local_reparam_loss` via the `LocalReparamModel` trait.
 pub fn local_reparam_loss<V, P, L>(
-    model: &RegressionSGVB<V, P>,
+    model: &RegressionSgvb<V, P>,
     likelihood: &L,
     num_samples: usize,
     kl_weight: f64,
@@ -110,7 +110,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::sgvb::{GaussianPrior, GaussianRegressionSGVB};
+    use crate::engine::sgvb::{GaussianPrior, GaussianRegressionSgvb};
     use candle_core::{DType, Device, Tensor};
     use candle_nn::{Optimizer, VarBuilder, VarMap};
 
@@ -168,8 +168,8 @@ mod tests {
 
         let likelihood = GaussianLikelihood::new(y, 0.5);
         let prior = GaussianPrior::new(vb.pp("prior"), 1.0)?;
-        let config = SGVBConfig::new(50);
-        let model = GaussianRegressionSGVB::new(vb.pp("model"), x, k, prior, config)?;
+        let config = SgvbParams::new(50);
+        let model = GaussianRegressionSgvb::new(vb.pp("model"), x, k, prior, config)?;
 
         let mut optimizer = candle_nn::AdamW::new_lr(varmap.all_vars(), 0.01)?;
 

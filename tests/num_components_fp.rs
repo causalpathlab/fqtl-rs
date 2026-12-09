@@ -9,8 +9,8 @@ use anyhow::Result;
 use fqtl_rs::engine::candle_core::{DType, Device, Tensor};
 use fqtl_rs::linalg::traits::MatOps;
 use fqtl_rs::summary_stats::pipeline::BlockFitResult;
-use fqtl_rs::susie::cavi::{cavi_susie, CaviSusieParams};
-use fqtl_rs::susie::{fit_block, FitConfig, ModelType};
+use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviSusieParams};
+use fqtl_rs::susie::{fit_block_sgvb, ModelType, SgvbFitParams};
 use nalgebra::DMatrix;
 use rand::prelude::*;
 use rand_distr::Normal;
@@ -132,7 +132,7 @@ fn test_cavi_fp_vs_num_components() -> Result<()> {
             prior_weights: None,
         };
 
-        let result = cavi_susie(&x_t, &y_t, &params)?;
+        let result = fit_susie_cavi(&x_t, &y_t, &params)?;
         let pip_f32: Vec<f32> = result.pip.iter().map(|&v| v as f32).collect();
         let (tp, fp, top5) = count_discoveries(&pip_f32, &causal_set, threshold);
         results.push(SimResult { l, tp, fp, top5 });
@@ -182,7 +182,7 @@ fn test_sgvb_fp_vs_num_components() -> Result<()> {
     let mut results = Vec::new();
 
     for &l in &l_values {
-        let config = FitConfig {
+        let config = SgvbFitParams {
             model_type: ModelType::Susie,
             prior_type: fqtl_rs::susie::PriorType::Single,
             num_components: l,
@@ -197,7 +197,7 @@ fn test_sgvb_fp_vs_num_components() -> Result<()> {
             prior_alpha: 1.0,
         };
 
-        let result: BlockFitResult = fit_block(&x, &y, None, &config, &device)?;
+        let result: BlockFitResult = fit_block_sgvb(&x, &y, None, &config, &device)?;
         let pip: Vec<f32> = (0..p).map(|j| result.pip[(j, 0)]).collect();
         let (tp, fp, top5) = count_discoveries(&pip, &causal_set, threshold);
         results.push(SimResult { l, tp, fp, top5 });

@@ -2,13 +2,13 @@ use nalgebra::{DMatrix, DVector, DVectorView};
 use rand::rngs::SmallRng;
 use rand_distr::{Distribution, Normal};
 
-use crate::engine::mcmc::sampler::{elliptical_slice_step, McmcConfig, McmcModel};
+use crate::engine::mcmc::sampler::{elliptical_slice_step, McmcModel, McmcParams};
 
 use super::prior::ComponentPrior;
 use super::{compute_pip, compute_posterior_mean_beta, SparseResult, SparseSample};
 
 /// Additional configuration for regression sampler.
-pub struct RegressionConfig {
+pub struct SparseRegressionParams {
     /// Whether to Gibbs-sample the residual variance.
     pub estimate_residual_var: bool,
     /// Initial (or fixed) residual variance.
@@ -26,7 +26,7 @@ pub(crate) struct RegressionModel<'a, P: ComponentPrior> {
     y: &'a DVector<f32>,
     prior: P,
     num_components: usize,
-    reg: &'a RegressionConfig,
+    reg: &'a SparseRegressionParams,
 }
 
 /// Internal Gibbs state for regression sampler.
@@ -175,13 +175,13 @@ where
 }
 
 /// Convenience wrapper around [`RegressionModel`] + [`run_mcmc`].
-pub fn mcmc_sparse_regression<P>(
+pub fn fit_sparse_regression_mcmc<P>(
     x: &DMatrix<f32>,
     y: &DVector<f32>,
     prior: &P,
-    config: &McmcConfig,
+    config: &McmcParams,
     num_components: usize,
-    reg: &RegressionConfig,
+    reg: &SparseRegressionParams,
 ) -> SparseResult
 where
     P: ComponentPrior<Inclusion = DVector<f32>>,

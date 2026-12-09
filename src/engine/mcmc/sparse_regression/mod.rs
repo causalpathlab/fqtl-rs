@@ -3,7 +3,7 @@
 //! The [`ComponentPrior`] trait defines how inclusion weights and effect sizes
 //! are parameterized (e.g. softmax-normal for SuSiE, spike-and-slab).
 //!
-//! The sampler, [`mcmc_sparse_regression`], fits the linear regression
+//! The sampler, [`fit_sparse_regression_mcmc`], fits the linear regression
 //! `y = X*theta + eps`: ESS for inclusion, conjugate Gaussian for effects,
 //! optional residual variance estimation.
 
@@ -11,7 +11,7 @@ mod prior;
 mod regression;
 
 pub use prior::{BernoulliNormalPrior, ComponentPrior, SoftmaxNormalPrior};
-pub use regression::{mcmc_sparse_regression, RegressionConfig};
+pub use regression::{fit_sparse_regression_mcmc, SparseRegressionParams};
 
 /// One posterior sample.
 pub struct SparseSample {
@@ -93,7 +93,7 @@ pub fn compute_posterior_std_beta(samples: &[SparseSample], p: usize) -> Vec<f32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::mcmc::sampler::McmcConfig;
+    use crate::engine::mcmc::sampler::McmcParams;
     use nalgebra::{DMatrix, DVector};
     use rand::rngs::SmallRng;
     use rand::SeedableRng;
@@ -139,19 +139,19 @@ mod tests {
         let y = x.column(causal) * beta_true + &noise;
 
         let prior = SoftmaxNormalPrior::new(1.0, 10.0);
-        let config = McmcConfig {
-            n_samples: 2_000,
+        let config = McmcParams {
+            num_samples: 2_000,
             warmup: 1_000,
             thin: 2,
             seed: 123,
         };
-        let reg = RegressionConfig {
+        let reg = SparseRegressionParams {
             estimate_residual_var: false,
             residual_var: noise_var,
             estimate_effect_var: false,
         };
 
-        let result = mcmc_sparse_regression(&x, &y, &prior, &config, 1, &reg);
+        let result = fit_sparse_regression_mcmc(&x, &y, &prior, &config, 1, &reg);
 
         let max_pip_idx = result
             .pip
@@ -188,19 +188,19 @@ mod tests {
         }
 
         let prior = SoftmaxNormalPrior::new(1.0, 10.0);
-        let config = McmcConfig {
-            n_samples: 3_000,
+        let config = McmcParams {
+            num_samples: 3_000,
             warmup: 2_000,
             thin: 2,
             seed: 456,
         };
-        let reg = RegressionConfig {
+        let reg = SparseRegressionParams {
             estimate_residual_var: false,
             residual_var: noise_var,
             estimate_effect_var: false,
         };
 
-        let result = mcmc_sparse_regression(&x, &y, &prior, &config, 5, &reg);
+        let result = fit_sparse_regression_mcmc(&x, &y, &prior, &config, 5, &reg);
 
         // Top 5 PIPs should include all causal SNPs
         let mut pip_order: Vec<(usize, f32)> = result.pip.iter().cloned().enumerate().collect();
@@ -226,19 +226,19 @@ mod tests {
         let y = random_noise(n, true_var, 78);
 
         let prior = SoftmaxNormalPrior::new(0.01, 0.01);
-        let config = McmcConfig {
-            n_samples: 2_000,
+        let config = McmcParams {
+            num_samples: 2_000,
             warmup: 1_000,
             thin: 2,
             seed: 88,
         };
-        let reg = RegressionConfig {
+        let reg = SparseRegressionParams {
             estimate_residual_var: true,
             residual_var: 1.0, // start far from truth
             estimate_effect_var: false,
         };
 
-        let result = mcmc_sparse_regression(&x, &y, &prior, &config, 1, &reg);
+        let result = fit_sparse_regression_mcmc(&x, &y, &prior, &config, 1, &reg);
 
         assert!(
             (result.sigma2_eps_mean - true_var).abs() < 1.0,
@@ -261,19 +261,19 @@ mod tests {
         let y = x.column(causal) * beta_true + &noise;
 
         let prior = BernoulliNormalPrior::new(1.0, 10.0);
-        let config = McmcConfig {
-            n_samples: 2_000,
+        let config = McmcParams {
+            num_samples: 2_000,
             warmup: 1_000,
             thin: 2,
             seed: 123,
         };
-        let reg = RegressionConfig {
+        let reg = SparseRegressionParams {
             estimate_residual_var: false,
             residual_var: noise_var,
             estimate_effect_var: false,
         };
 
-        let result = mcmc_sparse_regression(&x, &y, &prior, &config, 1, &reg);
+        let result = fit_sparse_regression_mcmc(&x, &y, &prior, &config, 1, &reg);
 
         let max_pip_idx = result
             .pip

@@ -84,7 +84,7 @@ impl CaviSusieResult {
 ///
 /// # Returns
 /// CaviSusieResult with fitted variational parameters
-pub fn cavi_susie(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<CaviSusieResult> {
+pub fn fit_susie_cavi(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<CaviSusieResult> {
     let dev = x.device();
     let x = x.to_dtype(DType::F64)?;
     let y_tensor = if y.dims().len() == 2 && y.dim(1)? == 1 {

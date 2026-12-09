@@ -12,7 +12,7 @@ use nalgebra::DMatrix;
 
 /// Top `k` principal-component scores (n × k, `U D`) of the standardized
 /// dosage matrix `g` (n × m), by randomized SVD.
-pub fn genotype_pcs(g: &DMatrix<f64>, k: usize) -> Result<DMatrix<f64>> {
+pub fn compute_genotype_pcs(g: &DMatrix<f64>, k: usize) -> Result<DMatrix<f64>> {
     ensure!(
         k >= 1 && k < g.nrows().min(g.ncols()),
         "need 1 <= num_pcs < min(n, m) = {}",
@@ -42,7 +42,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let pcs = genotype_pcs(&sim.background, 2).unwrap();
+        let pcs = compute_genotype_pcs(&sim.background, 2).unwrap();
         // regress each ancestry column on the 2 PCs: high R^2
         let x = {
             let mut x = DMatrix::from_element(pcs.nrows(), 3, 1.0);

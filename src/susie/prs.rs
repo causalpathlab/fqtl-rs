@@ -4,7 +4,7 @@
 
 use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
-use crate::susie::cavi::{cavi_susie, CaviSusieParams};
+use crate::susie::cavi::{fit_susie_cavi, CaviSusieParams};
 use anyhow::Result;
 use nalgebra::DMatrix;
 
@@ -57,7 +57,7 @@ pub fn fit_block_cavi(
             &device,
         )?;
 
-        let result = cavi_susie(&x_tensor, &y_tensor, &params)?;
+        let result = fit_susie_cavi(&x_tensor, &y_tensor, &params)?;
         let beta = result.beta_mean();
 
         for j in 0..p {

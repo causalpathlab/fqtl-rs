@@ -4,10 +4,10 @@ use fqtl_rs::io::text::mkdir_parent;
 use log::info;
 
 use fqtl_rs::summary_stats::pipeline::{
-    estimate_adaptive_prior_vars, parse_prior_vars, prepare_sumstat_input, run_blocks_and_write,
+    estimate_adaptive_prior_vars, parse_prior_vars, read_sumstat_input, run_blocks_and_write,
     CommonSumstatArgs,
 };
-use fqtl_rs::susie::{McmcFitConfig, McmcPriorType, McmcSampler};
+use fqtl_rs::susie::{McmcFitParams, McmcPriorType, McmcSampler};
 
 #[derive(Args, Debug, Clone)]
 pub struct FitSumstatMcmcArgs {
@@ -97,7 +97,7 @@ pub fn fit_sumstat_mcmc(args: &FitSumstatMcmcArgs) -> Result<()> {
     mkdir_parent(&args.common.output)?;
     info!("Starting fit-sumstat-mcmc");
 
-    let input = prepare_sumstat_input(&args.common)?;
+    let input = read_sumstat_input(&args.common)?;
 
     // Determine prior variance
     let mut prior_vars = parse_prior_vars(&args.common.prior_var)?;
@@ -124,12 +124,12 @@ pub fn fit_sumstat_mcmc(args: &FitSumstatMcmcArgs) -> Result<()> {
         args.thin,
     );
 
-    let fitter = McmcSampler::new(McmcFitConfig {
+    let fitter = McmcSampler::new(McmcFitParams {
         prior_type,
         num_components: args.common.num_components,
         prior_var,
         logit_var: args.logit_var,
-        n_samples: args.n_samples,
+        num_samples: args.n_samples,
         warmup: args.warmup,
         thin: args.thin,
         estimate_effect_var: args.estimate_prior_var,

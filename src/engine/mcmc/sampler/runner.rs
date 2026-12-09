@@ -4,9 +4,9 @@ use rand::SeedableRng;
 use super::model::McmcModel;
 
 /// Configuration for the MCMC runner.
-pub struct McmcConfig {
+pub struct McmcParams {
     /// Number of posterior samples to collect.
-    pub n_samples: usize,
+    pub num_samples: usize,
     /// Warmup (burn-in) iterations.
     pub warmup: usize,
     /// Thinning interval.
@@ -16,11 +16,11 @@ pub struct McmcConfig {
 }
 
 /// Run a single MCMC chain.
-pub fn run_mcmc<M: McmcModel>(model: &M, config: &McmcConfig) -> M::Result {
-    let total = config.warmup + config.n_samples * config.thin;
+pub fn run_mcmc<M: McmcModel>(model: &M, config: &McmcParams) -> M::Result {
+    let total = config.warmup + config.num_samples * config.thin;
     let mut rng = SmallRng::seed_from_u64(config.seed);
     let mut state = model.init(&mut rng);
-    let mut samples = Vec::with_capacity(config.n_samples);
+    let mut samples = Vec::with_capacity(config.num_samples);
 
     for iter in 0..total {
         model.sweep(&mut state, &mut rng);

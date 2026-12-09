@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use fqtl_rs::engine::sgvb::{
     composite_local_reparam_loss, local_reparam_loss, samples_local_reparam_loss, CompositeModel,
-    GaussianLikelihood, GaussianPrior, GaussianRegressionSGVB, NegativeBinomialLikelihood,
-    PoissonLikelihood, RegressionSGVB, SGVBConfig, SusieVar, VariationalOutput,
+    GaussianLikelihood, GaussianPrior, GaussianRegressionSgvb, NegativeBinomialLikelihood,
+    PoissonLikelihood, RegressionSgvb, SgvbParams, SusieVar, VariationalOutput,
 };
 
 //
@@ -255,7 +255,7 @@ struct RegressionContext<'a> {
     y: Tensor,
     vb: VarBuilder<'a>,
     varmap: &'a VarMap,
-    config: SGVBConfig,
+    config: SgvbParams,
     feature_names: Option<&'a [Box<str>]>,
     output_names: Option<&'a [Box<str>]>,
 }
@@ -275,14 +275,14 @@ fn run_gaussian_gaussian(ctx: RegressionContext) -> Result<()> {
     let x_var = load_x_var(&args.x_var, n, DType::F32, x.device(), args.with_row_names)?;
     let p_var = x_var.dim(1)?;
 
-    let model_mean = GaussianRegressionSGVB::new(
+    let model_mean = GaussianRegressionSgvb::new(
         vb.pp("mean"),
         x,
         k,
         GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
         config.clone(),
     )?;
-    let model_var = GaussianRegressionSGVB::new(
+    let model_var = GaussianRegressionSgvb::new(
         vb.pp("var"),
         x_var,
         k,
@@ -353,13 +353,13 @@ fn run_gaussian_susie(ctx: RegressionContext) -> Result<()> {
     let p_var = x_var.dim(1)?;
 
     let susie = SusieVar::new(vb.pp("susie_mean"), args.susie_layers, p, k)?;
-    let model_mean = RegressionSGVB::from_variational(
+    let model_mean = RegressionSgvb::from_variational(
         susie,
         x,
         GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
         config.clone(),
     );
-    let model_var = GaussianRegressionSGVB::new(
+    let model_var = GaussianRegressionSgvb::new(
         vb.pp("var"),
         x_var,
         k,
@@ -427,7 +427,7 @@ fn run_poisson_gaussian(ctx: RegressionContext) -> Result<()> {
         output_names,
     } = ctx;
     let k = y.dim(1)?;
-    let model = GaussianRegressionSGVB::new(
+    let model = GaussianRegressionSgvb::new(
         vb.pp("model"),
         x,
         k,
@@ -476,7 +476,7 @@ fn run_poisson_susie(ctx: RegressionContext) -> Result<()> {
     } = ctx;
     let (p, k) = (x.dim(1)?, y.dim(1)?);
     let susie = SusieVar::new(vb.pp("susie"), args.susie_layers, p, k)?;
-    let model = RegressionSGVB::from_variational(
+    let model = RegressionSgvb::from_variational(
         susie,
         x,
         GaussianPrior::new(vb.pp("prior"), 1.0)?,
@@ -526,14 +526,14 @@ fn run_negbin_gaussian(ctx: RegressionContext) -> Result<()> {
     let x_var = load_x_var(&args.x_var, n, DType::F32, x.device(), args.with_row_names)?;
     let p_var = x_var.dim(1)?;
 
-    let model_mean = GaussianRegressionSGVB::new(
+    let model_mean = GaussianRegressionSgvb::new(
         vb.pp("mean"),
         x,
         k,
         GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
         config.clone(),
     )?;
-    let model_disp = GaussianRegressionSGVB::new(
+    let model_disp = GaussianRegressionSgvb::new(
         vb.pp("disp"),
         x_var,
         k,
@@ -604,13 +604,13 @@ fn run_negbin_susie(ctx: RegressionContext) -> Result<()> {
     let p_var = x_var.dim(1)?;
 
     let susie = SusieVar::new(vb.pp("susie_mean"), args.susie_layers, p, k)?;
-    let model_mean = RegressionSGVB::from_variational(
+    let model_mean = RegressionSgvb::from_variational(
         susie,
         x,
         GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
         config.clone(),
     );
-    let model_disp = GaussianRegressionSGVB::new(
+    let model_disp = GaussianRegressionSgvb::new(
         vb.pp("disp"),
         x_var,
         k,
@@ -723,7 +723,7 @@ pub fn fit_regression(args: &FitRegressionArgs) -> Result<()> {
 
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-    let config = SGVBConfig::new(args.samples);
+    let config = SgvbParams::new(args.samples);
 
     info!(
         "Likelihood: {}",
