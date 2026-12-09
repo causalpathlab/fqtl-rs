@@ -123,13 +123,13 @@ pub struct FitNattoArgs {
         help_heading = "NATTO",
         help = "Newton iterations a propensity fit takes at most"
     )]
-    pub propensity_max_iter: usize,
+    pub propensity_num_iterations: usize,
 
     #[arg(
         long,
-        default_value_t = 1e-8,
+        default_value_t = 1e-10,
         help_heading = "NATTO",
-        help = "Propensity fits stop once a Newton step changes the penalized log-likelihood by at most this, relative to it"
+        help = "Propensity fits stop once a Newton step changes the penalized log-likelihood by at most this times 1 + |log-likelihood|"
     )]
     pub propensity_tol: f64,
 
@@ -210,7 +210,7 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
         prior_sd_ratio: args.prior_sd_ratio,
         min_arm: args.min_arm,
         max_eta_levels: args.max_eta_levels,
-        propensity_max_iter: args.propensity_max_iter,
+        propensity_max_iter: args.propensity_num_iterations,
         propensity_tol: args.propensity_tol,
         seed: args.rng.seed,
         backfit_sweeps: args.backfit_sweeps,

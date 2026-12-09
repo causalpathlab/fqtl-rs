@@ -13,8 +13,9 @@ use rayon::prelude::*;
 use crate::stats::sigmoid;
 
 /// How a propensity is fitted: the ridge on every coefficient but the
-/// intercept, and Newton's iteration limit and stopping tolerance (on the
-/// relative change of the penalized log-likelihood).
+/// intercept, and Newton's iteration limit and stopping tolerance: a fit
+/// stops once a step changes the penalized log-likelihood by at most `tol`
+/// times `1 + |log-likelihood|`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LogitParams {
     pub ridge: f64,
@@ -27,7 +28,7 @@ impl Default for LogitParams {
         Self {
             ridge: 1e-4,
             max_iter: 100,
-            tol: 1e-8,
+            tol: 1e-10,
         }
     }
 }
@@ -207,7 +208,14 @@ pub fn fit_logit(
 
     let mut beta = DVector::zeros(d);
     match start {
-        Some(b) => beta.rows_mut(0, b.len()).copy_from(b),
+        Some(b) => {
+            assert!(
+                b.len() <= d,
+                "a start of {} coefficients for {d} columns",
+                b.len()
+            );
+            beta.rows_mut(0, b.len()).copy_from(b)
+        }
         None => {
             let ybar = (y.iter().sum::<f64>() / n as f64).clamp(1e-4, 1.0 - 1e-4);
             beta[0] = (ybar / (1.0 - ybar)).ln();
@@ -423,7 +431,7 @@ impl FoldDesigns {
     pub fn new(w: &DMatrix<f64>, etas: &[Vec<f64>], folds: &Folds, max_levels: usize) -> Self {
         let folds = folds
             .train
-            .iter()
+            .par_iter()
             .zip(&folds.test)
             .map(|(train, test)| {
                 let builder = DesignBuilder::learn(w, etas, train, max_levels);
@@ -452,6 +460,7 @@ pub fn crossfit_propensities<const K: usize>(
     folds: &Folds,
     params: &LogitParams,
 ) -> [Option<CrossFit>; K] {
+    assert_eq!(designs.folds.len(), folds.len(), "designs of other folds");
     let n: usize = folds.test.iter().map(Vec::len).sum();
     std::array::from_fn(|c| {
         exposures[c].map(|a| {

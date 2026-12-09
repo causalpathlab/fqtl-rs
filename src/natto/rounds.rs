@@ -48,7 +48,10 @@ pub struct NattoParams {
     /// Newton iterations a propensity fit takes at most.
     pub propensity_max_iter: usize,
     /// A propensity fit stops once a Newton step changes the penalized
-    /// log-likelihood by at most this, relative to it.
+    /// log-likelihood by at most this times `1 + |log-likelihood|`. Later
+    /// rounds' designs have near-flat directions (sparse eta levels), where
+    /// 1e-8 stopped up to 0.1 in z short of the optimum; 1e-10 is within
+    /// about 1e-3 with the f32 Hessian.
     pub propensity_tol: f64,
     pub seed: u64,
     /// Backfitting sweeps after the forward rounds (0 = off, Algorithm 1).
@@ -68,7 +71,7 @@ impl Default for NattoParams {
             max_eta_levels: 8,
             ridge: 1e-4,
             propensity_max_iter: 100,
-            propensity_tol: 1e-8,
+            propensity_tol: 1e-10,
             seed: 42,
             backfit_sweeps: 0,
         }
@@ -372,19 +375,28 @@ impl Ctx<'_> {
     /// predictions, built once.
     fn round(&self, preds: &[&Prediction], prior: &[f64]) -> RoundStats {
         let sh = self.shared;
-        let totals: Vec<Vec<f64>> = preds.iter().map(|pr| pr.total.clone()).collect();
-        let full = sh.designs(&totals);
-        let fits: Vec<VariantFit> = (0..sh.g.ncols())
+        let p = sh.g.ncols();
+        let vanishes: Vec<bool> = (0..p)
+            .into_par_iter()
+            .map(|j| preds.iter().all(|pr| pr.own_term_vanishes(j, sh.col(j))))
+            .collect();
+        let full = vanishes.iter().any(|&v| v).then(|| {
+            let totals: Vec<Vec<f64>> = preds.iter().map(|pr| pr.total.clone()).collect();
+            sh.designs(&totals)
+        });
+        let fits: Vec<VariantFit> = (0..p)
             .into_par_iter()
             .map(|j| {
-                let g_j = sh.col(j);
                 let own;
-                let designs = if preds.iter().all(|pr| pr.own_term_vanishes(j, g_j)) {
-                    &full
-                } else {
-                    let etas: Vec<Vec<f64>> = preds.iter().map(|pr| pr.without(j, g_j)).collect();
-                    own = sh.designs(&etas);
-                    &own
+                let designs = match &full {
+                    Some(full) if vanishes[j] => full,
+                    _ => {
+                        let g_j = sh.col(j);
+                        let etas: Vec<Vec<f64>> =
+                            preds.iter().map(|pr| pr.without(j, g_j)).collect();
+                        own = sh.designs(&etas);
+                        &own
+                    }
                 };
                 let arms = sh.arms(j);
                 let (props, _) = sh.propensities(&arms, sh.starts.get(j), designs);
@@ -711,8 +723,8 @@ fn validate(g: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<
         "propensity_max_iter must be at least 1"
     );
     ensure!(
-        params.propensity_tol > 0.0,
-        "propensity_tol must be positive"
+        params.propensity_tol.is_finite() && params.propensity_tol > 0.0,
+        "propensity_tol must be positive and finite"
     );
     Ok(())
 }
