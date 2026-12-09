@@ -213,7 +213,7 @@ pub fn cavi_susie(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<Ca
         elbo_trace.push(elbo);
 
         if iter % 10 == 0 || iter == params.max_iter - 1 {
-            let pip = compute_pip(&alpha, p);
+            let pip = crate::stats::pip(&alpha, p);
             let mut top: Vec<(usize, f64)> = pip.iter().enumerate().map(|(j, &v)| (j, v)).collect();
             top.sort_by(|a, b| b.1.total_cmp(&a.1));
             let top_str: Vec<String> = top
@@ -241,7 +241,7 @@ pub fn cavi_susie(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<Ca
         prev_elbo = elbo;
     }
 
-    let pip = compute_pip(&alpha, p);
+    let pip = crate::stats::pip(&alpha, p);
     let intercept = y_mean;
 
     Ok(CaviSusieResult {
@@ -253,19 +253,6 @@ pub fn cavi_susie(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<Ca
         intercept,
         elbo_trace,
     })
-}
-
-/// Compute PIP = 1 - Π_l(1 - α_l) for each feature.
-pub(crate) fn compute_pip(alpha: &[Vec<f64>], p: usize) -> Vec<f64> {
-    let mut pip = vec![0.0f64; p];
-    for j in 0..p {
-        let mut log_one_minus = 0.0f64;
-        for al in alpha {
-            log_one_minus += (1.0 - al[j]).max(1e-15).ln();
-        }
-        pip[j] = 1.0 - log_one_minus.exp();
-    }
-    pip
 }
 
 /// Compute ELBO for CAVI SuSiE.

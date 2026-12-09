@@ -10,18 +10,10 @@
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
 
+use crate::stats::sigmoid;
+
 const MAX_ITER: usize = 100;
 const TOL: f64 = 1e-8;
-
-#[inline]
-pub(crate) fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
 
 /// Penalized Bernoulli log-likelihood and the linear predictor it used.
 fn log_lik(x: &DMatrix<f64>, y: &[f64], beta: &DVector<f64>, ridge: f64) -> (f64, DVector<f64>) {

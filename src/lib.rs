@@ -8,5 +8,6 @@ pub mod mcmc;
 pub mod mcmc_util;
 pub mod sgvb;
 pub mod simulation;
+pub mod stats;
 pub mod summary_stats;
 pub mod util;

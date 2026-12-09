@@ -58,39 +58,12 @@ impl ComponentPrior for SoftmaxNormalPrior {
     }
 
     fn to_alpha(&self, raw: &DVector<f32>) -> Vec<f32> {
-        softmax(raw)
+        crate::stats::normalize_log_weights(raw.as_slice()).expect("finite logits")
     }
 
     fn effect_var(&self) -> f32 {
         self.effect_var
     }
-}
-
-/// Numerically stable softmax: exp(x - max(x)) / sum(exp(x - max(x))).
-pub(crate) fn softmax(v: &DVector<f32>) -> Vec<f32> {
-    let max_v = v.max();
-    let mut out: Vec<f32> = v.iter().map(|&x| (x - max_v).exp()).collect();
-    let sum: f32 = out.iter().sum();
-    let inv = 1.0 / sum;
-    for x in &mut out {
-        *x *= inv;
-    }
-    out
-}
-
-/// Element-wise sigmoid: 1 / (1 + exp(-x)).
-pub(crate) fn sigmoid(v: &DVector<f32>) -> Vec<f32> {
-    v.iter()
-        .map(|&x| {
-            if x >= 0.0 {
-                let e = (-x).exp();
-                1.0 / (1.0 + e)
-            } else {
-                let e = x.exp();
-                e / (1.0 + e)
-            }
-        })
-        .collect()
 }
 
 /// Spike-and-slab prior: logits ~ N(0, logit_var * I), alpha = sigmoid(logits).
@@ -129,7 +102,7 @@ impl ComponentPrior for BernoulliNormalPrior {
     }
 
     fn to_alpha(&self, raw: &DVector<f32>) -> Vec<f32> {
-        sigmoid(raw)
+        raw.iter().map(|&x| crate::stats::sigmoid(x)).collect()
     }
 
     fn effect_var(&self) -> f32 {

@@ -2,23 +2,13 @@
 //! approximate Bayes factor (Wakefield) weights.
 
 use super::ipw::{ij_var, z_score, Contrast};
+use crate::stats::normalize_log_weights;
 
 /// `log ABF` of effect vs no effect for estimate `theta` with variance `v`,
 /// under a `N(0, w0)` prior on the effect.
 pub fn log_abf(theta: f64, v: f64, w0: f64) -> f64 {
     let z2 = theta * theta / v;
     0.5 * (v / (v + w0)).ln() + 0.5 * z2 * w0 / (v + w0)
-}
-
-/// Normalize log-weights: `exp(lw - max) / sum`. All `-inf` gives `None`.
-pub fn normalize_log_weights(lw: &[f64]) -> Option<Vec<f64>> {
-    let mx = lw.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    if !mx.is_finite() {
-        return None;
-    }
-    let raw: Vec<f64> = lw.iter().map(|l| (l - mx).exp()).collect();
-    let tot: f64 = raw.iter().sum();
-    Some(raw.iter().map(|r| r / tot).collect())
 }
 
 /// Aggregate of one variant's cut effects.

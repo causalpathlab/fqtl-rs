@@ -77,7 +77,7 @@ pub fn hajek(y: &[f64], a: &[bool], e: &[f64]) -> Contrast {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::causal::logistic::sigmoid;
+    use crate::stats::sigmoid;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
     use rand_distr::{Distribution, StandardNormal};

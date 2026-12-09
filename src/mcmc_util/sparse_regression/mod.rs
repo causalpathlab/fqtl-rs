@@ -47,12 +47,8 @@ pub(crate) fn compute_pip(samples: &[SparseSample], p: usize) -> Vec<f32> {
     let t = samples.len() as f32;
     let mut pip = vec![0.0f32; p];
     for sample in samples {
-        for j in 0..p {
-            let mut log_excl = 0.0f32;
-            for alpha_l in &sample.alphas {
-                log_excl += (1.0 - alpha_l[j]).max(1e-15).ln();
-            }
-            pip[j] += 1.0 - log_excl.exp();
+        for (acc, v) in pip.iter_mut().zip(crate::stats::pip(&sample.alphas, p)) {
+            *acc += v;
         }
     }
     for v in &mut pip {
@@ -258,49 +254,6 @@ mod tests {
             true_var,
             result.sigma2_eps_mean
         );
-    }
-
-    #[test]
-    fn test_softmax_stability() {
-        use super::prior::softmax;
-
-        let v = DVector::from_vec(vec![1.0, 2.0, 3.0]);
-        let s = softmax(&v);
-        let sum: f32 = s.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-6);
-        assert!(s[2] > s[1] && s[1] > s[0]);
-
-        // Large values — should not overflow
-        let v = DVector::from_vec(vec![1000.0, 1001.0, 1002.0]);
-        let s = softmax(&v);
-        let sum: f32 = s.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-6);
-
-        // Uniform
-        let v = DVector::from_vec(vec![0.0; 4]);
-        let s = softmax(&v);
-        for &val in &s {
-            assert!((val - 0.25).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn test_sigmoid_stability() {
-        use super::prior::sigmoid;
-
-        let v = DVector::from_vec(vec![0.0, 1.0, -1.0, 10.0, -10.0]);
-        let s = sigmoid(&v);
-        assert!((s[0] - 0.5).abs() < 1e-6);
-        assert!(s[1] > 0.5 && s[1] < 1.0);
-        assert!(s[2] < 0.5 && s[2] > 0.0);
-        assert!(s[3] > 0.99);
-        assert!(s[4] < 0.01);
-
-        // Large values — should not overflow
-        let v = DVector::from_vec(vec![100.0, -100.0]);
-        let s = sigmoid(&v);
-        assert!((s[0] - 1.0).abs() < 1e-6);
-        assert!(s[1].abs() < 1e-6);
     }
 
     #[test]
