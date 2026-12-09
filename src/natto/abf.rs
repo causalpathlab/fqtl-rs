@@ -67,8 +67,9 @@ pub struct Aggregate {
 /// Combine the available cuts (`None` = dropped): weights `w_c ∝ ABF_c`, held
 /// fixed; `theta = sum w_c theta_c`; combined influence function
 /// `psi = sum w_c psi_c`, so the IJ variance accounts for the cut covariance.
-/// The z is the joint Wald z of the available cuts, with the sign of `theta`.
-/// With no cut available, the variant gets `z = 0`.
+/// The z is the joint Wald z of the available cuts (those with a positive,
+/// finite variance), with the sign of `theta`. With no cut available, the
+/// variant gets `z = 0`.
 pub fn aggregate(cuts: &[Option<&Contrast>], w0: f64) -> Aggregate {
     let usable = |c: &Contrast| {
         let v = c.ij_var();
@@ -102,7 +103,13 @@ pub fn aggregate(cuts: &[Option<&Contrast>], w0: f64) -> Aggregate {
         }
     }
     let var = ij_var(&psi);
-    let available: Vec<&Contrast> = cuts.iter().flatten().copied().collect();
+    // cuts with a degenerate variance carry no weight and are not tested
+    let available: Vec<&Contrast> = cuts
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|c| usable(c).is_some())
+        .collect();
     let z = wald_z(&available).copysign(theta);
     Aggregate {
         theta,
@@ -226,6 +233,28 @@ mod tests {
         let a = aggregate(&[Some(&c), Some(&c)], 0.04);
         let zc = z_score(c.theta, c.ij_var());
         assert!((a.z - zc).abs() < 1e-6, "{} vs {}", a.z, zc);
+    }
+
+    #[test]
+    fn degenerate_cut_is_left_out_of_the_wald_test() {
+        let good = contrast(0.3, vec![1.0, -1.0, 2.0, -2.0, 0.5, -0.5]);
+        let flat = contrast(0.7, vec![0.0; 6]);
+        let a = aggregate(&[Some(&good), Some(&flat)], 0.04);
+        let zc = z_score(good.theta, good.ij_var());
+        assert!((a.z - zc).abs() < 1e-9, "{} vs {}", a.z, zc);
+        let b = aggregate(&[Some(&flat), Some(&flat)], 0.04);
+        assert_eq!(b.z, 0.0);
+    }
+
+    #[test]
+    fn chi2_to_z_is_continuous_and_increasing_in_the_far_tail() {
+        // the switch to the asymptotic quantile is at ln P = -700, t ~ 1398.6
+        let ts: Vec<f64> = (0..400).map(|k| 1_380.0 + 0.1 * k as f64).collect();
+        let z: Vec<f64> = ts.iter().map(|&t| chi2_to_z(t, 2)).collect();
+        for w in z.windows(2) {
+            assert!(w[1] > w[0], "not increasing: {} -> {}", w[0], w[1]);
+            assert!(w[1] - w[0] < 1e-2, "jump: {} -> {}", w[0], w[1]);
+        }
     }
 
     #[test]

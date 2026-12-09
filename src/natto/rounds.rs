@@ -78,7 +78,8 @@ pub struct RoundStats {
     /// `[cut][variant]`; NaN where the cut was dropped.
     pub theta_cut: [Vec<f64>; NUM_CUTS],
     pub se_cut: [Vec<f64>; NUM_CUTS],
-    /// Per-cut z (0 where the variance is degenerate, as for the aggregate).
+    /// Per-cut z (0 where the variance is degenerate; the joint z leaves such a
+    /// cut out, and is 0 when no cut is left).
     pub z_cut: [Vec<f64>; NUM_CUTS],
     pub w_cut: [Vec<f64>; NUM_CUTS],
     /// Prior still positive at the start of the round.
