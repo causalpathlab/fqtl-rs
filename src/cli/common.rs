@@ -6,11 +6,12 @@ use fqtl_rs::engine::candle_core::Device;
 use fqtl_rs::genomics::annotations::read_gene_annotations;
 use fqtl_rs::io::genotype::GenotypeMatrix;
 use fqtl_rs::io::text::{read_lines_of_words, read_lines_of_words_delim};
+use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
 use fqtl_rs::summary_stats::pipeline::{parse_prior_vars, GenotypeInputParams, LdBlockInputParams};
 use fqtl_rs::summary_stats::{assign_traits, LdBlock, LdBlockParams, TraitAssignment};
 use fqtl_rs::susie::{ModelType, PriorType, SgvbFitParams};
 use log::{info, warn};
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DVector};
 use rustc_hash::FxHashMap as HashMap;
 
 // ── Run: output, threads, seed ───────────────────────────────────────────────
@@ -198,6 +199,7 @@ impl From<&GenotypeArgs> for GenotypeInputParams {
             max_individuals: a.max_individuals,
             keep: a.keep.clone(),
             remove: a.remove.clone(),
+            impute_missing: true,
         }
     }
 }
@@ -554,7 +556,9 @@ pub struct PhenotypeArgs {
         help_heading = "Phenotype",
         help = "Covariate table: header, first column = individual id",
         long_help = "Covariate table: header, first column = individual id.\n\
-                     Individuals with a missing covariate are dropped from the run."
+                     A missing covariate (NA, a non-numeric cell, or no row for the individual)\n\
+                     is filled with that covariate's observed mean, and a 0/1 indicator column\n\
+                     per missing pattern joins the covariates, so no individual is dropped."
     )]
     pub covar: Option<Box<str>>,
 }
@@ -572,9 +576,10 @@ pub struct Phenotype {
 }
 
 impl PhenotypeArgs {
-    /// Read the tables and keep the genotyped individuals with complete
-    /// covariates (if given) and at least one observed phenotype. Other
-    /// missing phenotypes stay NaN: each trait leaves them out of its own fit.
+    /// Read the tables and keep the genotyped individuals with at least one
+    /// observed phenotype. Other missing phenotypes stay NaN: each trait leaves
+    /// them out of its own fit. Missing covariates are filled as
+    /// [`covariates_with_indicators`] does.
     pub fn read(&self, geno: &GenotypeMatrix) -> Result<Phenotype> {
         let pheno = read_id_table(&self.pheno)?;
         if pheno.names.is_empty() {
@@ -596,41 +601,21 @@ impl PhenotypeArgs {
         };
         let covar = self.covar.as_deref().map(read_id_table).transpose()?;
 
-        let (mut no_pheno, mut no_covar) = (0usize, 0usize);
         let keep: Vec<usize> = (0..geno.num_individuals())
             .filter(|&i| {
-                let id = &geno.individual_ids[i];
-                let y_ok = pheno
+                pheno
                     .rows
-                    .get(id)
-                    .is_some_and(|r| cols.iter().any(|&c| r[c].is_finite()));
-                let w_ok = covar.as_ref().is_none_or(|t| {
-                    t.rows
-                        .get(id)
-                        .is_some_and(|r| r.iter().all(|v| v.is_finite()))
-                });
-                no_pheno += usize::from(!y_ok);
-                no_covar += usize::from(y_ok && !w_ok);
-                y_ok && w_ok
+                    .get(&geno.individual_ids[i])
+                    .is_some_and(|r| cols.iter().any(|&c| r[c].is_finite()))
             })
             .collect();
-        if no_covar > 0 {
-            info!("dropped {no_covar} individuals with missing covariates");
-        }
+        let no_pheno = geno.num_individuals() - keep.len();
         if no_pheno > 0 {
             info!("dropped {no_pheno} genotyped individuals with no observed phenotype");
         }
         let n = keep.len();
         if n == 0 {
-            bail!(
-                "no genotyped individual has a phenotype{} in {}",
-                if covar.is_some() {
-                    " and complete covariates"
-                } else {
-                    ""
-                },
-                self.pheno
-            );
+            bail!("no genotyped individual has a phenotype in {}", self.pheno);
         }
         // each kept individual's table rows, looked up once
         let ids = || keep.iter().map(|&i| &geno.individual_ids[i]);
@@ -645,14 +630,75 @@ impl PhenotypeArgs {
         });
         let w = match &covar {
             Some(t) => {
-                let w_rows: Vec<&[f64]> = ids().map(|id| t.rows[id].as_slice()).collect();
-                DMatrix::from_fn(n, t.names.len(), |r, c| w_rows[r][c])
+                let w_rows: Vec<Option<&Vec<f64>>> = ids().map(|id| t.rows.get(id)).collect();
+                let no_row = w_rows.iter().filter(|r| r.is_none()).count();
+                ensure!(
+                    no_row < n,
+                    "no individual with a phenotype has a row in {}; do its ids match the \
+                     genotypes' individual ids?",
+                    self.covar.as_deref().unwrap_or_default()
+                );
+                if no_row > 0 {
+                    warn!(
+                        "{no_row} individuals have no covariate row; their covariates are missing"
+                    );
+                }
+                let raw = DMatrix::from_fn(n, t.names.len(), |r, c| {
+                    w_rows[r].map_or(f64::NAN, |row| row[c])
+                });
+                covariates_with_indicators(&raw, &t.names)?
             }
             None => DMatrix::zeros(n, 0),
         };
         let names = cols.iter().map(|&c| pheno.names[c].clone()).collect();
         Ok(Phenotype { keep, y, names, w })
     }
+}
+
+/// Covariates `w` (NaN = missing) with each missing value filled by its
+/// covariate's observed mean, followed by one 0/1 indicator column per
+/// distinct missing pattern (two covariates missing for the same individuals
+/// share one). Propensities and regressions on these balance the observed
+/// covariates and the missingness pattern (Rosenbaum & Rubin, 1984), which
+/// assumes no unmeasured confounding given both. A covariate observed for no
+/// one is dropped.
+fn covariates_with_indicators(w: &DMatrix<f64>, names: &[Box<str>]) -> Result<DMatrix<f64>> {
+    let masked = Masked::<DMatrix<f64>>::from_nan(w)?;
+    let counts = masked.column_counts()?;
+    let mut filled = w.clone();
+    fill_missing_with_means(&mut filled);
+    let mut cols: Vec<DVector<f64>> = Vec::new();
+    let mut num_filled = 0.0;
+    for (j, name) in names.iter().enumerate() {
+        if counts[j] == 0.0 {
+            warn!("covariate '{name}' has no observed value; dropped");
+            continue;
+        }
+        num_filled += w.nrows() as f64 - counts[j];
+        cols.push(filled.column(j).into_owned());
+    }
+    // one indicator per missing pattern; an all-missing (dropped) covariate's
+    // is all ones
+    let mut patterns: Vec<DVector<f64>> = Vec::new();
+    for ind in masked.missing_indicators()?.column_iter() {
+        let ind = ind.into_owned();
+        if !ind.iter().all(|&v| v == 1.0) && !patterns.contains(&ind) {
+            patterns.push(ind);
+        }
+    }
+    if !patterns.is_empty() {
+        info!(
+            "{num_filled} missing covariate values filled with their means; \
+             {} missing-pattern indicator columns added",
+            patterns.len()
+        );
+    }
+    cols.extend(patterns);
+    Ok(if cols.is_empty() {
+        DMatrix::zeros(w.nrows(), 0)
+    } else {
+        DMatrix::from_columns(&cols)
+    })
 }
 
 /// A numeric table keyed by its first column (individual id).
@@ -751,17 +797,66 @@ mod tests {
             pheno_cols: vec![],
             covar: Some(covar),
         };
-        // i5 has no phenotype row; i4 lacks a covariate; i3 has no phenotype value
+        // i5 has no phenotype row; i3 has no phenotype value; i4 lacks a
+        // covariate, so it is kept with the covariate at its mean and a
+        // missing indicator
         let got = args
             .read(&geno(&["i6", "i1", "i2", "i3", "i4", "i5"]))
             .unwrap();
-        assert_eq!(got.keep, vec![0, 1, 2]);
+        assert_eq!(got.keep, vec![0, 1, 2, 4]);
         assert_eq!(got.names, vec!["a".into(), "b".into()] as Vec<Box<str>>);
-        assert_eq!(got.y.shape(), (3, 2));
+        assert_eq!(got.y.shape(), (4, 2));
         assert_eq!((got.y[(0, 0)], got.y[(0, 1)]), (6.0, 7.0));
         assert!(got.y[(2, 0)].is_nan());
         assert_eq!(got.y[(2, 1)], 3.0);
-        assert_eq!(got.w.as_slice(), &[0.6, 0.1, 0.2]);
+        assert_eq!(got.w.shape(), (4, 2));
+        let mean = (0.6 + 0.1 + 0.2) / 3.0;
+        for (r, want) in [0.6, 0.1, 0.2, mean].into_iter().enumerate() {
+            assert!((got.w[(r, 0)] - want).abs() < 1e-12);
+        }
+        assert_eq!(got.w.column(1).as_slice(), &[0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn a_covariate_table_matching_no_individual_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let pheno = table(&dir, "p.tsv", "id\ta\ni1\t1\ni2\t2\n");
+        let covar = table(&dir, "c.tsv", "id\tq\nf1\t1\nf2\t2\n");
+        let args = PhenotypeArgs {
+            pheno,
+            pheno_cols: vec![],
+            covar: Some(covar),
+        };
+        let e = args.read(&geno(&["i1", "i2"])).err().unwrap().to_string();
+        assert!(e.contains("no individual"), "{e}");
+    }
+
+    #[test]
+    fn missing_covariates_share_one_indicator_per_pattern() {
+        let dir = tempfile::tempdir().unwrap();
+        let pheno = table(&dir, "p.tsv", "id\ta\ni1\t1\ni2\t2\ni3\t3\ni4\t4\n");
+        // i3 has no covariate row, so q and r share one missing pattern; t is
+        // also missing for i2; s is never observed
+        let covar = table(
+            &dir,
+            "c.tsv",
+            "id\tq\tr\ts\tt\ni1\t1\t5\tNA\t1\ni2\t2\t6\tNA\tNA\ni4\t4\t7\tNA\t3\n",
+        );
+        let args = PhenotypeArgs {
+            pheno,
+            pheno_cols: vec![],
+            covar: Some(covar),
+        };
+        let got = args.read(&geno(&["i1", "i2", "i3", "i4"])).unwrap();
+        assert_eq!(got.keep, vec![0, 1, 2, 3]);
+        // q, r, t filled at their means (s dropped), then one indicator per
+        // missing pattern
+        assert_eq!(got.w.shape(), (4, 5));
+        assert_eq!(got.w.column(0).as_slice(), &[1.0, 2.0, 7.0 / 3.0, 4.0]);
+        assert_eq!(got.w.column(1).as_slice(), &[5.0, 6.0, 6.0, 7.0]);
+        assert_eq!(got.w.column(2).as_slice(), &[1.0, 2.0, 2.0, 3.0]);
+        assert_eq!(got.w.column(3).as_slice(), &[0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(got.w.column(4).as_slice(), &[0.0, 1.0, 1.0, 0.0]);
     }
 
     #[test]

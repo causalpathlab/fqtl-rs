@@ -101,7 +101,11 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
     }
 
     // ── data ────────────────────────────────────────────────────────────
-    let mut geno = read_genotypes(&GenotypeInputParams::from(&args.genotypes))?;
+    // missing calls stay missing: each block is standardized on its observed calls
+    let mut geno = read_genotypes(&GenotypeInputParams {
+        impute_missing: false,
+        ..GenotypeInputParams::from(&args.genotypes)
+    })?;
     let pheno = args.phenotype.read(&geno)?;
     filter_individuals(&mut geno, &pheno.keep);
     let n = geno.num_individuals();

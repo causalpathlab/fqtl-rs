@@ -8,6 +8,7 @@
 use rustc_hash::FxHashSet as HashSet;
 
 use crate::io::text::read_lines;
+use crate::linalg::masked::center_scale_observed;
 use crate::linalg::traits::MatOps;
 use anyhow::{ensure, Result};
 use log::info;
@@ -165,6 +166,9 @@ pub struct GenotypeInputParams {
     pub keep: Option<Box<str>>,
     /// Remove these individuals (file path or comma-separated IIDs).
     pub remove: Option<Box<str>>,
+    /// Mean-impute missing calls; else keep them as NaN, for a fit that
+    /// leaves them out.
+    pub impute_missing: bool,
 }
 
 /// LD blocks: an external BED file, or estimation settings.
@@ -298,6 +302,7 @@ pub fn read_genotypes(args: &GenotypeInputParams) -> Result<GenotypeMatrix> {
     let region = GenomicRegion::new(args.chromosome.clone(), args.left_bound, args.right_bound);
 
     let mut reader = BedReader::new(&args.bed_prefix)?;
+    reader.impute_missing(args.impute_missing);
     let mut geno = reader.read(args.max_individuals, Some(region))?;
 
     // Apply --keep / --remove individual filtering
@@ -516,7 +521,13 @@ pub fn block_genotypes(geno: &GenotypeMatrix, block: &LdBlock) -> DMatrix<f32> {
         .genotypes
         .columns(block.snp_start, block.num_snps())
         .clone_owned();
-    x_block.scale_columns_inplace();
+    if x_block.iter().any(|v| v.is_nan()) {
+        // missing calls (genotypes read without imputation): each column
+        // standardized on its observed rows, a missing call at the mean (0)
+        center_scale_observed(&mut x_block);
+    } else {
+        x_block.scale_columns_inplace();
+    }
     x_block
 }
 
@@ -715,4 +726,59 @@ pub fn variant_rows(
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn geno(g: DMatrix<f32>) -> GenotypeMatrix {
+        let (n, m) = g.shape();
+        GenotypeMatrix {
+            genotypes: g,
+            individual_ids: (0..n).map(|i| format!("i{i}").into()).collect(),
+            snp_ids: (0..m).map(|j| format!("rs{j}").into()).collect(),
+            chromosomes: vec!["1".into(); m],
+            positions: (0..m as u64).collect(),
+            allele1: vec!["A".into(); m],
+            allele2: vec!["T".into(); m],
+        }
+    }
+
+    fn block(m: usize) -> LdBlock {
+        LdBlock {
+            block_idx: 0,
+            snp_start: 0,
+            snp_end: m,
+            chr: "1".into(),
+            bp_start: 0,
+            bp_end: m as u64,
+        }
+    }
+
+    #[test]
+    fn a_block_with_missing_calls_is_standardized_on_observed_rows() {
+        let mut g = DMatrix::<f32>::from_fn(9, 3, |i, j| ((i + 2 * j) % 3) as f32);
+        let complete = block_genotypes(&geno(g.clone()), &block(3));
+        assert_eq!(complete, g.scale_columns());
+        g[(4, 1)] = f32::NAN;
+        g[(7, 1)] = f32::NAN;
+        let x = block_genotypes(&geno(g.clone()), &block(3));
+        // column 1: centred and scaled on its 7 observed calls, 0 where missing
+        let obs: Vec<f32> = (0..9)
+            .filter(|&i| i != 4 && i != 7)
+            .map(|i| g[(i, 1)])
+            .collect();
+        let mu = obs.iter().sum::<f32>() / 7.0;
+        let sd = (obs.iter().map(|v| (v - mu).powi(2)).sum::<f32>() / 7.0).sqrt();
+        for i in 0..9 {
+            let want = if i == 4 || i == 7 {
+                0.0
+            } else {
+                (g[(i, 1)] - mu) / sd
+            };
+            assert!((x[(i, 1)] - want).abs() < 1e-6, "row {i}");
+        }
+        assert!((x.column(0) - complete.column(0)).amax() < 1e-6);
+    }
 }

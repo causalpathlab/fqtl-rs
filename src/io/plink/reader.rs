@@ -14,6 +14,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
+use crate::linalg::masked::fill_missing_with_means;
 
 const BED_FILE_MAGIC1: u8 = 0x6C; // 0b01101100 or 'l'
 const BED_FILE_MAGIC2: u8 = 0x1B; // 0b00011011 or <esc>
@@ -353,13 +354,20 @@ impl PlinkBed {
 /// PLINK BED format reader
 pub struct BedReader {
     bed: PlinkBed,
+    impute: bool,
 }
 
 impl BedReader {
-    /// Create a new BED reader from file prefix
+    /// Create a new BED reader from file prefix; it mean-imputes missing calls.
     pub fn new(bed_prefix: &str) -> Result<Self> {
         let bed = PlinkBed::new(bed_prefix)?;
-        Ok(Self { bed })
+        Ok(Self { bed, impute: true })
+    }
+
+    /// Whether missing calls are mean-imputed (the default), or kept as NaN
+    /// for a fit that leaves them out.
+    pub fn impute_missing(&mut self, on: bool) {
+        self.impute = on;
     }
 }
 
@@ -426,11 +434,19 @@ impl GenotypeReader for BedReader {
             val
         };
 
-        // Apply mean imputation for missing values (NaN)
         let (n, m) = (genotypes.nrows(), genotypes.ncols());
         let mut genotypes = genotypes;
-        info!("Applying mean imputation...");
-        impute_missing_with_mean(&mut genotypes);
+        if self.impute {
+            let filled = fill_missing_with_means(&mut genotypes);
+            if filled > 0 {
+                info!("Imputed {filled} missing genotype values");
+            }
+        } else {
+            let missing = genotypes.iter().filter(|v| v.is_nan()).count();
+            if missing > 0 {
+                info!("{missing} missing genotype calls kept as missing");
+            }
+        }
 
         // Extract metadata
         let individual_ids: Vec<Box<str>> = self
@@ -507,40 +523,6 @@ impl GenotypeReader for BedReader {
     }
 }
 
-/// Apply mean imputation to missing genotype values (NaN)
-fn impute_missing_with_mean(genotypes: &mut DMatrix<f32>) {
-    let num_snps = genotypes.ncols();
-    let mut num_imputed = 0;
-
-    for col_idx in 0..num_snps {
-        let mut col = genotypes.column_mut(col_idx);
-
-        // Calculate mean of non-missing values
-        let non_missing: Vec<f32> = col.iter().copied().filter(|x| x.is_finite()).collect();
-
-        if non_missing.is_empty() {
-            // All values missing - impute with 0
-            col.iter_mut().filter(|x| !x.is_finite()).for_each(|x| {
-                *x = 0.0;
-                num_imputed += 1;
-            });
-            continue;
-        }
-
-        let mean = non_missing.iter().sum::<f32>() / non_missing.len() as f32;
-
-        // Replace NaN with mean
-        col.iter_mut().filter(|x| !x.is_finite()).for_each(|x| {
-            *x = mean;
-            num_imputed += 1;
-        });
-    }
-
-    if num_imputed > 0 {
-        info!("Imputed {} missing genotype values", num_imputed);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,13 +587,22 @@ mod tests {
         assert_eq!((val_sub.nrows(), val_sub.ncols()), (2, 2));
         assert_eq!(val_sub[(0, 0)], 2.0);
         assert_eq!(val_sub[(1, 0)], 1.0);
+
+        // the reader mean-imputes a missing call, unless told to keep it
+        let mut reader = BedReader::new(prefix_str).unwrap();
+        let imputed = reader.read(None, None).unwrap().genotypes;
+        assert_eq!(imputed[(1, 1)], 1.0);
+        reader.impute_missing(false);
+        let kept = reader.read(None, None).unwrap().genotypes;
+        assert!(kept[(1, 1)].is_nan());
+        assert_eq!(kept[(0, 1)], 0.0);
     }
 
     #[test]
     fn test_mean_imputation() {
         let mut mat = DMatrix::from_row_slice(3, 2, &[1.0, f32::NAN, 2.0, 1.0, f32::NAN, 2.0]);
 
-        impute_missing_with_mean(&mut mat);
+        fill_missing_with_means(&mut mat);
 
         // Column 0: mean of [1.0, 2.0] = 1.5
         assert!((mat[(0, 0)] - 1.0).abs() < 1e-6);

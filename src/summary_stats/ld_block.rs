@@ -1,3 +1,4 @@
+use crate::linalg::masked::fill_missing_with_means;
 use crate::linalg::traits::{MatOps, RandomizedAlgs};
 use anyhow::Result;
 use log::info;
@@ -38,7 +39,8 @@ pub struct LdBlockParams {
     pub seed: u64,
 }
 
-/// Estimate LD blocks from genotype data using Nystrom + rSVD.
+/// Estimate LD blocks from genotype data using Nystrom + rSVD. A missing (NaN) call
+/// counts as its variant's mean.
 ///
 /// 1. Sample S landmark SNPs -> N x S matrix -> rSVD -> U (N x k)
 /// 2. Project all SNPs: v_j = U' x x_j -> M x k SNP embedding
@@ -83,6 +85,7 @@ pub fn estimate_ld_blocks(
     for (j, &snp_idx) in landmark_indices.iter().enumerate() {
         x_landmarks.set_column(j, &genotypes.column(snp_idx));
     }
+    fill_missing_with_means(&mut x_landmarks);
     x_landmarks.scale_columns_inplace();
 
     let (u, _sigma, _v) = x_landmarks.rsvd(num_components)?;
@@ -92,8 +95,21 @@ pub fn estimate_ld_blocks(
 
     // Step 2: Project all SNPs into embedding space: v_j = U' x_j
     // Compute V = U' X -> k x M, then transpose to M x k
-    let embeddings = u.transpose() * genotypes; // k x M
-    let embeddings = embeddings.transpose(); // M x k
+    let embeddings = if genotypes.iter().any(|v| v.is_nan()) {
+        // in column chunks, each missing call filled by its variant's mean
+        const CHUNK: usize = 1024;
+        let mut e = DMatrix::<f32>::zeros(m, u.ncols());
+        for start in (0..m).step_by(CHUNK) {
+            let len = CHUNK.min(m - start);
+            let mut x = genotypes.columns(start, len).clone_owned();
+            fill_missing_with_means(&mut x);
+            e.rows_mut(start, len)
+                .copy_from(&(u.transpose() * x).transpose());
+        }
+        e
+    } else {
+        (u.transpose() * genotypes).transpose() // M x k
+    };
 
     // Step 3: Compute consecutive distances
     let mut distances = vec![0.0f32; m.saturating_sub(1)];
@@ -488,6 +504,7 @@ pub fn assign_traits(
 mod tests {
     use super::*;
     use crate::genomics::coordinates::Strand;
+    use crate::linalg::masked::{Masked, MaskedMatOps};
     use crate::linalg::traits::SampleOps;
 
     #[test]
@@ -578,6 +595,35 @@ mod tests {
         // Middle value (10.0) should be dampened
         assert!(smoothed[2] < 10.0);
         assert!(smoothed[2] > 2.0);
+    }
+
+    #[test]
+    fn missing_calls_estimate_as_their_mean_fill() {
+        // blocks from genotypes with missing calls equal those from the same
+        // genotypes with each missing call filled by its variant's mean
+        let (n, m) = (120, 240);
+        let mut g =
+            DMatrix::<f32>::from_fn(n, m, |i, j| ((i * 13 + j * 7 + (j / 40) * i) % 3) as f32);
+        for (i, j) in [(3, 0), (50, 17), (51, 17), (99, 200), (7, 239)] {
+            g[(i, j)] = f32::NAN;
+        }
+        let masked = Masked::<DMatrix<f32>>::from_nan(&g).unwrap();
+        let filled = masked
+            .fill_columns(&masked.column_means().unwrap())
+            .unwrap();
+        let positions: Vec<u64> = (0..m as u64).map(|i| i * 1000).collect();
+        let chromosomes: Vec<Box<str>> = vec![Box::from("chr1"); m];
+        let params = LdBlockParams {
+            num_landmarks: 60,
+            num_components: 8,
+            min_block_snps: Some(20),
+            max_block_snps: Some(100),
+            seed: 7,
+        };
+        let with_nan = estimate_ld_blocks(&g, &positions, &chromosomes, &params).unwrap();
+        let with_fill = estimate_ld_blocks(&filled, &positions, &chromosomes, &params).unwrap();
+        let ends = |b: &[LdBlock]| b.iter().map(|b| b.snp_end).collect::<Vec<_>>();
+        assert_eq!(ends(&with_nan), ends(&with_fill));
     }
 
     #[test]
