@@ -66,6 +66,65 @@ pub trait MaskedMatOps: Sized {
     fn missing_indicators(&self) -> Result<Self::Mat>;
 }
 
+/// Set each missing (non-finite) entry to its column's mean over the finite
+/// entries, or 0 in a column with none; returns the number of entries set.
+pub fn fill_missing_with_means<T: RealField + Copy>(m: &mut DMatrix<T>) -> usize {
+    let mut filled = 0;
+    for mut col in m.column_iter_mut() {
+        let (mut sum, mut count) = (T::zero(), 0usize);
+        for &v in col.iter().filter(|v| v.is_finite()) {
+            sum += v;
+            count += 1;
+        }
+        if count == col.len() {
+            continue;
+        }
+        let mean = if count == 0 {
+            T::zero()
+        } else {
+            sum / nalgebra::convert::<f64, T>(count as f64)
+        };
+        for v in col.iter_mut().filter(|v| !v.is_finite()) {
+            *v = mean;
+        }
+        filled += col.len() - count;
+    }
+    filled
+}
+
+/// Centre and scale each column in place on its finite entries (population
+/// sd; a constant column only centred), a missing (non-finite) entry set to 0,
+/// the column's mean: as [`MaskedMatOps::center_scale_columns`] of
+/// [`MaskedMatOps::from_nan`], without the copies.
+pub fn center_scale_observed<T: RealField + Copy>(m: &mut DMatrix<T>) {
+    for mut col in m.column_iter_mut() {
+        let (mut sum, mut count) = (T::zero(), 0usize);
+        for &v in col.iter().filter(|v| v.is_finite()) {
+            sum += v;
+            count += 1;
+        }
+        let count = nalgebra::convert::<f64, T>(count.max(1) as f64);
+        let mean = sum / count;
+        let mut ss = T::zero();
+        for &v in col.iter().filter(|v| v.is_finite()) {
+            ss += (v - mean) * (v - mean);
+        }
+        let sd = (ss / count).sqrt();
+        let scale = if sd > T::zero() {
+            T::one() / sd
+        } else {
+            T::one()
+        };
+        for v in col.iter_mut() {
+            *v = if v.is_finite() {
+                (*v - mean) * scale
+            } else {
+                T::zero()
+            };
+        }
+    }
+}
+
 impl<T> MaskedMatOps for Masked<DMatrix<T>>
 where
     T: RealField + Copy,

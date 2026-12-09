@@ -378,6 +378,14 @@ pub struct Folds {
 }
 
 impl Folds {
+    /// Each fold's coding of `eta`, learned on its training rows.
+    pub fn codings(&self, eta: &[f64], max_levels: usize) -> Vec<FactorCoding> {
+        self.train
+            .iter()
+            .map(|tr| FactorCoding::learn(tr.iter().map(|&i| eta[i]), max_levels))
+            .collect()
+    }
+
     /// From a fold label per sample (`0..num_folds`).
     pub fn new(label: &[usize], num_folds: usize) -> Self {
         let mut train = vec![Vec::new(); num_folds];
@@ -471,16 +479,18 @@ impl FoldDesigns {
     /// These designs with each `eta` column added as a factor, coded on each
     /// fold's training rows. The dense blocks are shared, not copied.
     pub fn with_etas(&self, etas: &[Vec<f64>], max_levels: usize) -> Self {
+        let per_eta: Vec<Vec<FactorCoding>> = etas
+            .iter()
+            .map(|e| self.folds.codings(e, max_levels))
+            .collect();
         let designs = self
             .designs
             .iter()
             .zip(&self.folds.train)
             .zip(&self.folds.test)
-            .map(|(((xtr, xte), train), test)| {
-                let codings: Vec<FactorCoding> = etas
-                    .iter()
-                    .map(|e| FactorCoding::learn(train.iter().map(|&i| e[i]), max_levels))
-                    .collect();
+            .enumerate()
+            .map(|(f, (((xtr, xte), train), test))| {
+                let codings: Vec<FactorCoding> = per_eta.iter().map(|c| c[f].clone()).collect();
                 (
                     Design::new(xtr.dense.clone(), &codings, etas, train),
                     Design::new(xte.dense.clone(), &codings, etas, test),
@@ -536,31 +546,33 @@ pub fn crossfit_propensities<const K: usize>(
         })
     };
     std::array::from_fn(|c| {
-        exposures[c].filter(|a| both_arms_weighted(a)).map(|a| {
-            let fits: Vec<(Vec<f64>, DVector<f64>)> = (0..folds.len())
-                .into_par_iter()
-                .map(|f| {
-                    let (xtr, xte) = &designs.designs[f];
-                    let train = &folds.train[f];
-                    let ytr: Vec<f64> = train.iter().map(|&i| f64::from(a[i])).collect();
-                    let wtr: Option<Vec<f64>> =
-                        weights.map(|w| train.iter().map(|&i| w[i]).collect());
-                    let beta =
-                        fit_logit(xtr, &ytr, wtr.as_deref(), params, starts[c].map(|s| &s[f]));
-                    let pred = xte.linear_predictor(&beta).map(sigmoid).data.into();
-                    (pred, beta)
-                })
-                .collect();
-            let mut e = vec![0.0; n];
-            let mut coef = Vec::with_capacity(folds.len());
-            for (test, (pred, beta)) in folds.test.iter().zip(fits) {
-                for (&i, v) in test.iter().zip(pred) {
-                    e[i] = v;
+        exposures[c]
+            .filter(|a| weights.is_none() || both_arms_weighted(a))
+            .map(|a| {
+                let fits: Vec<(Vec<f64>, DVector<f64>)> = (0..folds.len())
+                    .into_par_iter()
+                    .map(|f| {
+                        let (xtr, xte) = &designs.designs[f];
+                        let train = &folds.train[f];
+                        let ytr: Vec<f64> = train.iter().map(|&i| f64::from(a[i])).collect();
+                        let wtr: Option<Vec<f64>> =
+                            weights.map(|w| train.iter().map(|&i| w[i]).collect());
+                        let beta =
+                            fit_logit(xtr, &ytr, wtr.as_deref(), params, starts[c].map(|s| &s[f]));
+                        let pred = xte.linear_predictor(&beta).map(sigmoid).data.into();
+                        (pred, beta)
+                    })
+                    .collect();
+                let mut e = vec![0.0; n];
+                let mut coef = Vec::with_capacity(folds.len());
+                for (test, (pred, beta)) in folds.test.iter().zip(fits) {
+                    for (&i, v) in test.iter().zip(pred) {
+                        e[i] = v;
+                    }
+                    coef.push(beta);
                 }
-                coef.push(beta);
-            }
-            CrossFit { e, coef }
-        })
+                CrossFit { e, coef }
+            })
     })
 }
 

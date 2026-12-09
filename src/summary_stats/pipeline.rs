@@ -8,10 +8,10 @@
 use rustc_hash::FxHashSet as HashSet;
 
 use crate::io::text::read_lines;
-use crate::linalg::masked::{Masked, MaskedMatOps};
+use crate::linalg::masked::center_scale_observed;
 use crate::linalg::traits::MatOps;
 use anyhow::{ensure, Result};
-use log::{info, warn};
+use log::info;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 use rust_htslib::tpool::ThreadPool;
@@ -412,16 +412,7 @@ pub fn estimate_adaptive_prior_vars(
         if block_m < 10 {
             continue;
         }
-        let x_block = match block_genotypes(&input.geno, block) {
-            Ok(x) => x,
-            Err(e) => {
-                warn!(
-                    "block {}: {e:#}; left out of the prior estimate",
-                    block.block_idx
-                );
-                continue;
-            }
-        };
+        let x_block = block_genotypes(&input.geno, block);
         // a missing z-score counts as no association
         let z_block =
             input
@@ -525,7 +516,7 @@ where
 }
 
 /// Standardized genotypes of one LD block, shape (n, block variants).
-pub fn block_genotypes(geno: &GenotypeMatrix, block: &LdBlock) -> Result<DMatrix<f32>> {
+pub fn block_genotypes(geno: &GenotypeMatrix, block: &LdBlock) -> DMatrix<f32> {
     let mut x_block = geno
         .genotypes
         .columns(block.snp_start, block.num_snps())
@@ -533,11 +524,11 @@ pub fn block_genotypes(geno: &GenotypeMatrix, block: &LdBlock) -> Result<DMatrix
     if x_block.iter().any(|v| v.is_nan()) {
         // missing calls (genotypes read without imputation): each column
         // standardized on its observed rows, a missing call at the mean (0)
-        let x = Masked::<DMatrix<f32>>::from_nan(&x_block)?.center_scale_columns()?;
-        return Ok(x.values);
+        center_scale_observed(&mut x_block);
+    } else {
+        x_block.scale_columns_inplace();
     }
-    x_block.scale_columns_inplace();
-    Ok(x_block)
+    x_block
 }
 
 /// Run an RSS fitter over every LD block, report top hits, and return sorted results.
@@ -555,7 +546,7 @@ pub fn run_blocks<F: RssBlockFitter>(
     );
     let rss_params = run.rss_params(input.max_rank);
     let block_results = fit_blocks(&input.blocks, t, run.num_jobs, |block_idx, block| {
-        let x_block = block_genotypes(&input.geno, block)?;
+        let x_block = block_genotypes(&input.geno, block);
         let z_block = input
             .zscores
             .rows(block.snp_start, block.num_snps())
@@ -768,11 +759,11 @@ mod tests {
     #[test]
     fn a_block_with_missing_calls_is_standardized_on_observed_rows() {
         let mut g = DMatrix::<f32>::from_fn(9, 3, |i, j| ((i + 2 * j) % 3) as f32);
-        let complete = block_genotypes(&geno(g.clone()), &block(3)).unwrap();
+        let complete = block_genotypes(&geno(g.clone()), &block(3));
         assert_eq!(complete, g.scale_columns());
         g[(4, 1)] = f32::NAN;
         g[(7, 1)] = f32::NAN;
-        let x = block_genotypes(&geno(g.clone()), &block(3)).unwrap();
+        let x = block_genotypes(&geno(g.clone()), &block(3));
         // column 1: centred and scaled on its 7 observed calls, 0 where missing
         let obs: Vec<f32> = (0..9)
             .filter(|&i| i != 4 && i != 7)

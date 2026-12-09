@@ -1,4 +1,4 @@
-use crate::linalg::masked::{Masked, MaskedMatOps};
+use crate::linalg::masked::fill_missing_with_means;
 use crate::linalg::traits::{MatOps, RandomizedAlgs};
 use anyhow::Result;
 use log::info;
@@ -37,15 +37,6 @@ pub struct LdBlockParams {
     /// Split blocks larger than this. `None` disables splitting.
     pub max_block_snps: Option<usize>,
     pub seed: u64,
-}
-
-/// `x` with each missing (NaN) entry set to its column's observed mean.
-fn mean_filled(x: DMatrix<f32>) -> Result<DMatrix<f32>> {
-    if !x.iter().any(|v| v.is_nan()) {
-        return Ok(x);
-    }
-    let masked = Masked::<DMatrix<f32>>::from_nan(&x)?;
-    masked.fill_columns(&masked.column_means()?)
 }
 
 /// Estimate LD blocks from genotype data using Nystrom + rSVD. A missing (NaN) call
@@ -94,7 +85,7 @@ pub fn estimate_ld_blocks(
     for (j, &snp_idx) in landmark_indices.iter().enumerate() {
         x_landmarks.set_column(j, &genotypes.column(snp_idx));
     }
-    let mut x_landmarks = mean_filled(x_landmarks)?;
+    fill_missing_with_means(&mut x_landmarks);
     x_landmarks.scale_columns_inplace();
 
     let (u, _sigma, _v) = x_landmarks.rsvd(num_components)?;
@@ -110,7 +101,8 @@ pub fn estimate_ld_blocks(
         let mut e = DMatrix::<f32>::zeros(m, u.ncols());
         for start in (0..m).step_by(CHUNK) {
             let len = CHUNK.min(m - start);
-            let x = mean_filled(genotypes.columns(start, len).clone_owned())?;
+            let mut x = genotypes.columns(start, len).clone_owned();
+            fill_missing_with_means(&mut x);
             e.rows_mut(start, len)
                 .copy_from(&(u.transpose() * x).transpose());
         }
@@ -512,6 +504,7 @@ pub fn assign_traits(
 mod tests {
     use super::*;
     use crate::genomics::coordinates::Strand;
+    use crate::linalg::masked::{Masked, MaskedMatOps};
     use crate::linalg::traits::SampleOps;
 
     #[test]

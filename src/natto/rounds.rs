@@ -12,10 +12,8 @@
 
 use super::abf::{aggregate, Aggregate};
 use super::ipw::{estimate_aipw, z_score, Contrast};
-use super::logistic::{
-    crossfit_propensities, round6, CrossFit, FactorCoding, FoldDesigns, Folds, LogitParams,
-};
-use crate::linalg::masked::{Masked, MaskedMatOps};
+use super::logistic::{crossfit_propensities, round6, CrossFit, FoldDesigns, Folds, LogitParams};
+use crate::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
 use crate::stats::{credible_set, mean_sd, normalize_log_weights, pip};
 use anyhow::{ensure, Result};
 use log::{debug, info};
@@ -178,14 +176,14 @@ impl Prediction {
 }
 
 /// The samples whose prediction `total = g coef` could fall in another level
-/// of a fold's eta coding (learned as [`FoldDesigns::with_etas`] does) had
+/// of a fold's eta coding ([`Folds::codings`], as the designs use) had
 /// their missing calls been any genotype in `0..=2` rather than the mean
 /// fill. The level is monotone in `total`, so the lowest and highest values
 /// the calls allow decide. Leaving out a variant's own term (eta_j) shifts the
 /// codings slightly; they are not relearned per variant.
 fn undetermined(shared: &Shared, coef: &[f64], total: &[f64]) -> Vec<usize> {
     // per sample with a missing call at a weighted variant: (low, high) shift
-    let mut range: std::collections::BTreeMap<usize, (f64, f64)> = Default::default();
+    let mut range: Vec<Option<(f64, f64)>> = vec![None; total.len()];
     for (j, (&c, rows)) in coef.iter().zip(&shared.missing).enumerate() {
         if c == 0.0 {
             continue;
@@ -193,29 +191,26 @@ fn undetermined(shared: &Shared, coef: &[f64], total: &[f64]) -> Vec<usize> {
         let g_j = shared.col(j);
         for &i in rows {
             let (a, b) = (c * (0.0 - g_j[i]), c * (2.0 - g_j[i]));
-            let r = range.entry(i).or_default();
+            let r = range[i].get_or_insert((0.0, 0.0));
             r.0 += a.min(b);
             r.1 += a.max(b);
         }
     }
-    if range.is_empty() {
+    if range.iter().all(Option::is_none) {
         return Vec::new();
     }
-    let codings: Vec<FactorCoding> = shared
+    let codings = shared
         .base
         .folds()
-        .train
-        .iter()
-        .map(|tr| FactorCoding::learn(tr.iter().map(|&i| total[i]), shared.params.max_eta_levels))
-        .collect();
-    range
-        .into_iter()
-        .filter(|&(i, (lo, hi))| {
-            codings
-                .iter()
-                .any(|c| c.level(total[i] + lo) != c.level(total[i] + hi))
+        .codings(total, shared.params.max_eta_levels);
+    (0..total.len())
+        .filter(|&i| {
+            range[i].is_some_and(|(lo, hi)| {
+                codings
+                    .iter()
+                    .any(|c| c.level(total[i] + lo) != c.level(total[i] + hi))
+            })
         })
-        .map(|(i, _)| i)
         .collect()
 }
 
@@ -261,7 +256,7 @@ struct Shared<'a> {
 
 impl<'a> Shared<'a> {
     /// `g` NaN where a call is missing.
-    fn new(g: &'a DMatrix<f64>, w: &DMatrix<f64>, params: &'a NattoParams) -> Result<Self> {
+    fn new(g: &'a DMatrix<f64>, w: &DMatrix<f64>, params: &'a NattoParams) -> Self {
         let (n, p) = g.shape();
         let cutoff = params.cutoff.unwrap_or_else(|| bonferroni_cutoff(p));
         let mut label: Vec<usize> = (0..n).map(|i| i % params.num_folds).collect();
@@ -279,10 +274,11 @@ impl<'a> Shared<'a> {
         let g = if missing.iter().all(Vec::is_empty) {
             Cow::Borrowed(g)
         } else {
-            let masked = Masked::<DMatrix<f64>>::from_nan(g)?;
-            Cow::Owned(masked.fill_columns(&masked.column_means()?)?)
+            let mut filled = g.clone();
+            fill_missing_with_means(&mut filled);
+            Cow::Owned(filled)
         };
-        Ok(Self {
+        Self {
             g,
             missing,
             base: FoldDesigns::new(w, Arc::new(folds)),
@@ -294,7 +290,7 @@ impl<'a> Shared<'a> {
                 max_iter: params.propensity_max_iter,
                 tol: params.propensity_tol,
             },
-        })
+        }
     }
 
     fn col(&self, j: usize) -> &[f64] {
@@ -325,16 +321,15 @@ impl<'a> Shared<'a> {
         self.base.with_etas(etas, self.params.max_eta_levels)
     }
 
-    /// The samples left out of variant `j`'s fits given the selected
-    /// effects' `preds` (ascending): its missing calls, and those whose eta
-    /// is unknown.
-    fn left_out(&self, j: usize, preds: &[&Prediction]) -> Cow<'_, [usize]> {
-        if preds.iter().all(|pr| pr.undetermined.is_empty()) {
+    /// The samples left out of variant `j`'s fits (ascending): its missing
+    /// calls, and `undetermined` (ascending; those whose eta is unknown).
+    fn left_out(&self, j: usize, undetermined: &[usize]) -> Cow<'_, [usize]> {
+        if undetermined.is_empty() {
             return Cow::Borrowed(&self.missing[j]);
         }
         let mut rows: Vec<usize> = self.missing[j]
             .iter()
-            .chain(preds.iter().flat_map(|pr| &pr.undetermined))
+            .chain(undetermined)
             .copied()
             .collect();
         rows.sort_unstable();
@@ -408,8 +403,7 @@ impl Outcome {
     /// Column `t` of the outcomes `y`.
     fn new(y: &Masked<DMatrix<f64>>, t: usize, params: &NattoParams) -> Result<Self> {
         let n = y.values.nrows();
-        let mask = &y.mask.as_slice()[t * n..(t + 1) * n];
-        let obs: Vec<usize> = (0..n).filter(|&i| mask[i] > 0.0).collect();
+        let obs: Vec<usize> = (0..n).filter(|&i| y.mask[(i, t)] > 0.0).collect();
         let min = 2 * params.num_folds;
         ensure!(
             obs.len() >= min,
@@ -440,19 +434,27 @@ impl Outcome {
     ) -> VariantFit {
         // the trait's observed samples without the left-out ones
         let subset: Option<(Vec<usize>, Vec<f64>)> = (!left_out.is_empty()).then(|| {
-            let all: Vec<usize>;
-            let obs = match &self.obs {
-                Some(obs) => obs.as_slice(),
-                None => {
-                    all = (0..self.y.len()).collect();
-                    &all
-                }
+            // both ascending: one merge pass
+            let mut skip = left_out.iter().peekable();
+            let mut kept = |i: usize| {
+                while skip.next_if(|&&s| s < i).is_some() {}
+                skip.peek() != Some(&&i)
             };
-            obs.iter()
-                .zip(&self.y)
-                .filter(|(i, _)| left_out.binary_search(i).is_err())
-                .map(|(&i, &v)| (i, v))
-                .unzip()
+            match &self.obs {
+                Some(obs) => obs
+                    .iter()
+                    .zip(&self.y)
+                    .filter(|(&i, _)| kept(i))
+                    .map(|(&i, &v)| (i, v))
+                    .unzip(),
+                None => self
+                    .y
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| kept(i))
+                    .map(|(i, &v)| (i, v))
+                    .unzip(),
+            }
         });
         let (obs, y) = match &subset {
             Some((obs, y)) => (Some(obs), y),
@@ -516,6 +518,14 @@ impl Ctx<'_> {
             .into_par_iter()
             .map(|j| preds.iter().all(|pr| pr.own_term_vanishes(j, sh.col(j))))
             .collect();
+        // samples whose eta is unknown, left out of every variant's fits
+        let mut undetermined: Vec<usize> = preds
+            .iter()
+            .flat_map(|pr| &pr.undetermined)
+            .copied()
+            .collect();
+        undetermined.sort_unstable();
+        undetermined.dedup();
         let full = vanishes.iter().any(|&v| v).then(|| {
             let totals: Vec<Vec<f64>> = preds.iter().map(|pr| pr.total.clone()).collect();
             sh.designs(&totals)
@@ -534,7 +544,7 @@ impl Ctx<'_> {
                         &own
                     }
                 };
-                let left_out = sh.left_out(j, preds);
+                let left_out = sh.left_out(j, &undetermined);
                 let arms = sh.arms(j, &left_out);
                 let props = sh
                     .propensities(&arms, self.starts.get(j), designs, &left_out)
@@ -668,7 +678,7 @@ pub fn fit_natto_traits(
         n
     );
     validate(g, w, params)?;
-    let shared = Shared::new(g, w, params)?;
+    let shared = Shared::new(g, w, params);
     info!(
         "natto: n={}, p={}, traits={}, cutoff |z|={:.3}, cut1 usable {}, cut2 usable {}",
         n,
@@ -918,6 +928,7 @@ fn round_stats(fits: &[VariantFit], prior: &[f64]) -> RoundStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::natto::logistic::FactorCoding;
 
     #[test]
     fn eta_leaves_out_own_term() {
@@ -1025,7 +1036,7 @@ mod tests {
         let res = fit_natto_traits(&y, &g, &w, &params()).unwrap();
         let first = res[2].as_ref().unwrap().first();
         let prm = params();
-        let shared = Shared::new(&g, &w, &prm).unwrap();
+        let shared = Shared::new(&g, &w, &prm);
         let obs: Vec<usize> = (0..600).filter(|i| i % 4 != 0).collect();
         let y_obs: Vec<f64> = obs.iter().map(|&i| y[(i, 2)]).collect();
         for j in 0..20 {
@@ -1071,7 +1082,7 @@ mod tests {
         }
         // variant 4: propensities fitted without those samples, its contrast
         // on the samples observed in both the call and the outcome
-        let shared = Shared::new(&gm, &w, &prm).unwrap();
+        let shared = Shared::new(&gm, &w, &prm);
         let arms = shared.arms(4, &missing);
         let kept: Vec<usize> = (0..600)
             .filter(|&i| i % 4 != 0 && !missing.contains(&i))
@@ -1123,7 +1134,7 @@ mod tests {
             gm[(i, 3)] = f64::NAN;
         }
         let prm = params();
-        let shared = Shared::new(&gm, &w, &prm).unwrap();
+        let shared = Shared::new(&gm, &w, &prm);
         let ym = Masked::<DMatrix<f64>>::from_nan(&y).unwrap();
         let out = Outcome::new(&ym, 0, &prm).unwrap();
         let ctx = Ctx {
@@ -1172,7 +1183,7 @@ mod tests {
             gm[(i, 3)] = f64::NAN;
         }
         let prm = params();
-        let shared = Shared::new(&gm, &w, &prm).unwrap();
+        let shared = Shared::new(&gm, &w, &prm);
         // a diffuse effect over variants 0..10: eta has many values, coded in
         // quantile bins
         let alpha: Vec<f64> = (0..20).map(|j| if j < 10 { 0.1 } else { 0.0 }).collect();
@@ -1214,7 +1225,7 @@ mod tests {
     fn a_cut_thinned_by_left_out_samples_is_not_fitted() {
         let (_, g, w) = three_traits(600, 20);
         let prm = params();
-        let shared = Shared::new(&g, &w, &prm).unwrap();
+        let shared = Shared::new(&g, &w, &prm);
         let (j, c) = (0..20)
             .flat_map(|j| (0..NUM_CUTS).map(move |c| (j, c)))
             .find(|&(j, c)| shared.cut_ok[j][c])
@@ -1231,7 +1242,7 @@ mod tests {
         let (mut y, g, w) = three_traits(600, 20);
         // variant 0's usable cut with the fewest exposed samples
         let prm = params();
-        let shared = Shared::new(&g, &w, &prm).unwrap();
+        let shared = Shared::new(&g, &w, &prm);
         let c = (0..NUM_CUTS).rev().find(|&c| shared.cut_ok[0][c]).unwrap();
         // trait 2 is missing at every exposed sample of that cut
         for i in 0..600 {

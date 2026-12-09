@@ -14,6 +14,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
+use crate::linalg::masked::fill_missing_with_means;
 
 const BED_FILE_MAGIC1: u8 = 0x6C; // 0b01101100 or 'l'
 const BED_FILE_MAGIC2: u8 = 0x1B; // 0b00011011 or <esc>
@@ -436,8 +437,10 @@ impl GenotypeReader for BedReader {
         let (n, m) = (genotypes.nrows(), genotypes.ncols());
         let mut genotypes = genotypes;
         if self.impute {
-            info!("Applying mean imputation...");
-            impute_missing_with_mean(&mut genotypes);
+            let filled = fill_missing_with_means(&mut genotypes);
+            if filled > 0 {
+                info!("Imputed {filled} missing genotype values");
+            }
         } else {
             let missing = genotypes.iter().filter(|v| v.is_nan()).count();
             if missing > 0 {
@@ -520,40 +523,6 @@ impl GenotypeReader for BedReader {
     }
 }
 
-/// Apply mean imputation to missing genotype values (NaN)
-fn impute_missing_with_mean(genotypes: &mut DMatrix<f32>) {
-    let num_snps = genotypes.ncols();
-    let mut num_imputed = 0;
-
-    for col_idx in 0..num_snps {
-        let mut col = genotypes.column_mut(col_idx);
-
-        // Calculate mean of non-missing values
-        let non_missing: Vec<f32> = col.iter().copied().filter(|x| x.is_finite()).collect();
-
-        if non_missing.is_empty() {
-            // All values missing - impute with 0
-            col.iter_mut().filter(|x| !x.is_finite()).for_each(|x| {
-                *x = 0.0;
-                num_imputed += 1;
-            });
-            continue;
-        }
-
-        let mean = non_missing.iter().sum::<f32>() / non_missing.len() as f32;
-
-        // Replace NaN with mean
-        col.iter_mut().filter(|x| !x.is_finite()).for_each(|x| {
-            *x = mean;
-            num_imputed += 1;
-        });
-    }
-
-    if num_imputed > 0 {
-        info!("Imputed {} missing genotype values", num_imputed);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,7 +602,7 @@ mod tests {
     fn test_mean_imputation() {
         let mut mat = DMatrix::from_row_slice(3, 2, &[1.0, f32::NAN, 2.0, 1.0, f32::NAN, 2.0]);
 
-        impute_missing_with_mean(&mut mat);
+        fill_missing_with_means(&mut mat);
 
         // Column 0: mean of [1.0, 2.0] = 1.5
         assert!((mat[(0, 0)] - 1.0).abs() < 1e-6);

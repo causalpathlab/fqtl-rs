@@ -6,7 +6,7 @@ use fqtl_rs::engine::candle_core::Device;
 use fqtl_rs::genomics::annotations::read_gene_annotations;
 use fqtl_rs::io::genotype::GenotypeMatrix;
 use fqtl_rs::io::text::{read_lines_of_words, read_lines_of_words_delim};
-use fqtl_rs::linalg::masked::{Masked, MaskedMatOps};
+use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
 use fqtl_rs::summary_stats::pipeline::{parse_prior_vars, GenotypeInputParams, LdBlockInputParams};
 use fqtl_rs::summary_stats::{assign_traits, LdBlock, LdBlockParams, TraitAssignment};
 use fqtl_rs::susie::{ModelType, PriorType, SgvbFitParams};
@@ -665,9 +665,9 @@ impl PhenotypeArgs {
 fn covariates_with_indicators(w: &DMatrix<f64>, names: &[Box<str>]) -> Result<DMatrix<f64>> {
     let masked = Masked::<DMatrix<f64>>::from_nan(w)?;
     let counts = masked.column_counts()?;
-    let filled = masked.fill_columns(&masked.column_means()?)?;
+    let mut filled = w.clone();
+    fill_missing_with_means(&mut filled);
     let mut cols: Vec<DVector<f64>> = Vec::new();
-    let mut patterns: Vec<DVector<f64>> = Vec::new();
     let mut num_filled = 0.0;
     for (j, name) in names.iter().enumerate() {
         if counts[j] == 0.0 {
@@ -676,9 +676,14 @@ fn covariates_with_indicators(w: &DMatrix<f64>, names: &[Box<str>]) -> Result<DM
         }
         num_filled += w.nrows() as f64 - counts[j];
         cols.push(filled.column(j).into_owned());
-        let missing = masked.mask.column(j).map(|m| 1.0 - m);
-        if missing.iter().any(|&v| v > 0.0) && !patterns.contains(&missing) {
-            patterns.push(missing);
+    }
+    // one indicator per missing pattern; an all-missing (dropped) covariate's
+    // is all ones
+    let mut patterns: Vec<DVector<f64>> = Vec::new();
+    for ind in masked.missing_indicators()?.column_iter() {
+        let ind = ind.into_owned();
+        if !ind.iter().all(|&v| v == 1.0) && !patterns.contains(&ind) {
+            patterns.push(ind);
         }
     }
     if !patterns.is_empty() {

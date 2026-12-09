@@ -171,7 +171,7 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
             DMatrix::zeros(m, 0)
         } else {
             subset_columns(&y, traits.iter().copied())
-                .and_then(|y_block| marginal_z(&block_genotypes(&geno, block)?, &y_block))
+                .and_then(|y_block| marginal_z(&block_genotypes(&geno, block), &y_block))
                 .unwrap_or_else(|_| DMatrix::from_element(m, k, f32::NAN))
         };
         BlockTraitFit {
@@ -191,7 +191,7 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
             if traits.is_empty() {
                 return Ok(zeros(block_idx, block, 0.0));
             }
-            let x_block = block_genotypes(&geno, block)?;
+            let x_block = block_genotypes(&geno, block);
             let y_block = subset_columns(&y, traits.iter().copied())?;
             let z = marginal_z(&x_block, &y_block)?;
             let fit = if cavi {
