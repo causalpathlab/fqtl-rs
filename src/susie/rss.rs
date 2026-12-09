@@ -14,10 +14,10 @@ use crate::engine::sgvb::{
 use crate::linalg::dmatrix::{subset_columns, subset_rows};
 use crate::linalg::traits::{ConvertMatOps, MatOps};
 use crate::summary_stats::pipeline::{BlockFitResult, RssParams};
-use crate::summary_stats::rss::RssSvd;
+use crate::summary_stats::rss::{observed_groups, RssSvd};
 use crate::summary_stats::LdBlock;
 use anyhow::Result;
-use log::info;
+use log::{debug, info};
 use nalgebra::DMatrix;
 use rustc_hash::FxHashMap;
 
@@ -29,7 +29,43 @@ use rustc_hash::FxHashMap;
 ///
 /// Model averaging is performed over the prior_var grid.
 /// When `config.sigma2_inf > 0`, an additional intercept component is included.
+///
+/// Missing z-scores (NaN) are left out: traits observing the same variants are
+/// fitted together on those variants, with one SVD per group, and get zero
+/// results at their missing variants. Traits with fewer than 2 z-scores in the
+/// block get zero results.
 pub fn fit_block_rss(
+    x_block: &DMatrix<f32>,
+    z_block: &DMatrix<f32>,
+    config: &SgvbFitParams,
+    rss: &RssParams,
+    device: &Device,
+) -> Result<PerPriorFitResult> {
+    let (p, k) = z_block.shape();
+    let groups = observed_groups(z_block);
+    if let [g] = groups.as_slice() {
+        if g.rows.len() == p {
+            return fit_observed(x_block, z_block, config, rss, device);
+        }
+    }
+    let mut out = PerPriorFitResult::zeros(p, k, config.num_prior_results(), 0.0);
+    out.per_prior_column_elbos = vec![vec![0.0; k]; config.num_prior_results()];
+    for group in groups {
+        if !group.is_fittable() {
+            debug!(
+                "traits {:?}: fewer than 2 z-scores in the block",
+                group.cols
+            );
+            continue;
+        }
+        let (x_obs, z_obs) = group.subset(x_block, z_block)?;
+        out.add_group(&group, fit_observed(&x_obs, &z_obs, config, rss, device)?);
+    }
+    Ok(out)
+}
+
+/// [`fit_block_rss`] on fully observed z-scores.
+fn fit_observed(
     x_block: &DMatrix<f32>,
     z_block: &DMatrix<f32>,
     config: &SgvbFitParams,
@@ -324,4 +360,50 @@ pub fn refine_high_pip_variants(
     }
 
     Ok(globally_averaged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::prelude::*;
+    use rand_distr::StandardNormal;
+
+    #[test]
+    fn missing_z_are_left_out_of_each_trait() {
+        let (n, p) = (300, 15);
+        let mut rng = StdRng::seed_from_u64(4);
+        let mut x = DMatrix::<f32>::from_fn(n, p, |_, _| rng.sample(StandardNormal));
+        x.scale_columns_inplace();
+        let y = DMatrix::<f32>::from_fn(n, 3, |i, _| {
+            0.4 * x[(i, 6)] + rng.sample::<f32, _>(StandardNormal)
+        });
+        let mut z = x.transpose() * &y / (n as f32).sqrt();
+        let missing = [1, 9];
+        for &j in &missing {
+            z[(j, 1)] = f32::NAN;
+        }
+        z.column_mut(2).fill(f32::NAN);
+        let config = SgvbFitParams {
+            num_components: 2,
+            num_iterations: 300,
+            prior_vars: vec![0.01, 0.5],
+            ..Default::default()
+        };
+        let rss = RssParams {
+            max_rank: 15,
+            lambda: 0.1,
+            ldsc_intercept: false,
+        };
+        let res = fit_block_rss(&x, &z, &config, &rss, &Device::Cpu).unwrap();
+        assert_eq!(res.per_prior_column_elbos[0].len(), 3);
+        let best = res.best_result();
+        assert!(best.pip.iter().all(|v| v.is_finite()));
+        for t in 0..2 {
+            assert_eq!(best.pip.column(t).iamax(), 6, "trait {t}");
+        }
+        for &j in &missing {
+            assert_eq!(best.pip[(j, 1)], 0.0);
+        }
+        assert!(best.pip.column(2).iter().all(|&v| v == 0.0));
+    }
 }

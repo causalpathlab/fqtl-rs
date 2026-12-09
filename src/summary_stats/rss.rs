@@ -21,9 +21,11 @@
 //! where D̃ = √(D² + λ) are the regularized singular values.
 //! This gives a standard fixed-variance Gaussian regression in K-space.
 
+use crate::linalg::dmatrix::{subset_columns, subset_rows};
 use crate::linalg::traits::RandomizedAlgs;
 use anyhow::Result;
 use nalgebra::{DMatrix, DVector};
+use std::borrow::Cow;
 
 /// The λ-independent half of the RSS eigendecomposition: `D` and `V`.
 ///
@@ -265,6 +267,69 @@ impl RssSvd {
     }
 }
 
+/// Traits of a block that observe the same variants.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObservedGroup {
+    /// Observed variants (rows of the block's z-scores).
+    pub rows: Vec<usize>,
+    /// The traits (columns) observing exactly those variants.
+    pub cols: Vec<usize>,
+}
+
+impl ObservedGroup {
+    /// At least two variants observed: enough to fit.
+    pub fn is_fittable(&self) -> bool {
+        self.rows.len() >= 2
+    }
+
+    /// Genotypes `x` (n × variants) at the observed variants, and z-scores
+    /// (variants × traits) at the observed variants and the group's traits.
+    /// `x` is borrowed when every variant is observed.
+    pub fn subset<'a>(
+        &self,
+        x: &'a DMatrix<f32>,
+        z: &DMatrix<f32>,
+    ) -> Result<(Cow<'a, DMatrix<f32>>, DMatrix<f32>)> {
+        let x = if self.rows.len() == x.ncols() {
+            Cow::Borrowed(x)
+        } else {
+            Cow::Owned(subset_columns(x, self.rows.iter().copied())?)
+        };
+        let z = subset_rows(
+            &subset_columns(z, self.cols.iter().copied())?,
+            self.rows.iter().copied(),
+        )?;
+        Ok((x, z))
+    }
+
+    /// Write `sub` (observed variants × group traits) into `full` (variants ×
+    /// traits).
+    pub fn scatter(&self, sub: &DMatrix<f32>, full: &mut DMatrix<f32>) {
+        for (c, &t) in self.cols.iter().enumerate() {
+            for (r, &j) in self.rows.iter().enumerate() {
+                full[(j, t)] = sub[(r, c)];
+            }
+        }
+    }
+}
+
+/// Group the traits (columns) of a block's z-scores (variants × traits, NaN =
+/// missing) by the variants they observe, in order of each group's first trait.
+pub fn observed_groups(z: &DMatrix<f32>) -> Vec<ObservedGroup> {
+    let mut groups: Vec<ObservedGroup> = Vec::new();
+    for (t, col) in z.column_iter().enumerate() {
+        let rows: Vec<usize> = (0..col.len()).filter(|&j| !col[j].is_nan()).collect();
+        match groups.iter_mut().find(|g| g.rows == rows) {
+            Some(g) => g.cols.push(t),
+            None => groups.push(ObservedGroup {
+                rows,
+                cols: vec![t],
+            }),
+        }
+    }
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +343,32 @@ mod tests {
             let v: f64 = StandardNormal.sample(&mut rng);
             v as f32
         })
+    }
+
+    #[test]
+    fn traits_are_grouped_by_their_missing_variants() {
+        let nan = f32::NAN;
+        #[rustfmt::skip]
+        let z = DMatrix::from_row_slice(4, 4, &[
+            1.0, 1.0, 1.0, nan,
+            1.0, nan, 1.0, nan,
+            1.0, 1.0, 1.0, nan,
+            1.0, nan, 1.0, nan,
+        ]);
+        let groups = observed_groups(&z);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(
+            (groups[0].rows.clone(), groups[0].cols.clone()),
+            (vec![0, 1, 2, 3], vec![0, 2])
+        );
+        assert_eq!(
+            (groups[1].rows.clone(), groups[1].cols.clone()),
+            (vec![0, 2], vec![1])
+        );
+        assert_eq!(
+            (groups[2].rows.clone(), groups[2].cols.clone()),
+            (vec![], vec![3])
+        );
     }
 
     #[test]

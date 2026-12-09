@@ -5,8 +5,9 @@ use crate::engine::mcmc::sparse_regression::{
     fit_sparse_regression_mcmc, BernoulliNormalPrior, SoftmaxNormalPrior, SparseRegressionParams,
 };
 use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
-use crate::summary_stats::rss::RssSvd;
+use crate::summary_stats::rss::{observed_groups, RssSvd};
 use anyhow::Result;
+use log::debug;
 use nalgebra::DMatrix;
 
 /// MCMC prior type for sparse regression.
@@ -48,17 +49,8 @@ impl RssBlockFitter for McmcSampler {
         rss_params: &RssParams,
         seed: u64,
     ) -> Result<BlockFitResult> {
-        let t = z_block.ncols();
-        let p = x_block.ncols();
+        let (p, t) = z_block.shape();
         let cfg = &self.config;
-
-        // RSS SVD projection into eigenspace
-        let svd = RssSvd::from_genotypes(x_block, rss_params.max_rank, rss_params.lambda)?;
-
-        // LDSC intercept correction, then projection into the eigenspace
-        let y_tilde = svd.project_zscores_ldsc(z_block, rss_params.ldsc_intercept);
-        let x_tilde = svd.x_design();
-
         let reg = SparseRegressionParams {
             estimate_residual_var: false,
             residual_var: 1.0, // fixed for RSS eigenspace
@@ -69,51 +61,71 @@ impl RssBlockFitter for McmcSampler {
         let mut eff_mean_mat = DMatrix::<f32>::zeros(p, t);
         let mut eff_std_mat = DMatrix::<f32>::zeros(p, t);
 
-        // Fit each trait independently
-        for tt in 0..t {
-            let y_t = y_tilde.column(tt).into_owned();
+        // Traits observing the same variants share one SVD; a trait's missing
+        // variants are left out of its fit and get zero results.
+        for group in observed_groups(z_block) {
+            if !group.is_fittable() {
+                debug!(
+                    "traits {:?}: fewer than 2 z-scores in the block",
+                    group.cols
+                );
+                continue;
+            }
+            let (x_obs, z_obs) = group.subset(x_block, z_block)?;
+            let p_obs = group.rows.len();
 
-            let mcmc_config = McmcParams {
-                num_samples: cfg.num_samples,
-                warmup: cfg.warmup,
-                thin: cfg.thin,
-                seed: seed.wrapping_add(tt as u64),
-            };
+            // RSS SVD projection into eigenspace
+            let svd = RssSvd::from_genotypes(&x_obs, rss_params.max_rank, rss_params.lambda)?;
+            // LDSC intercept correction, then projection into the eigenspace
+            let y_tilde = svd.project_zscores_ldsc(&z_obs, rss_params.ldsc_intercept);
+            let x_tilde = svd.x_design();
 
-            let result = match cfg.prior_type {
-                McmcPriorType::Susie => {
-                    let prior = SoftmaxNormalPrior::new(cfg.logit_var, cfg.prior_var);
-                    fit_sparse_regression_mcmc(
-                        x_tilde,
-                        &y_t,
-                        &prior,
-                        &mcmc_config,
-                        cfg.num_components,
-                        &reg,
-                    )
+            // Fit each trait independently
+            for (c, &tt) in group.cols.iter().enumerate() {
+                let y_t = y_tilde.column(c).into_owned();
+
+                let mcmc_config = McmcParams {
+                    num_samples: cfg.num_samples,
+                    warmup: cfg.warmup,
+                    thin: cfg.thin,
+                    seed: seed.wrapping_add(tt as u64),
+                };
+
+                let result = match cfg.prior_type {
+                    McmcPriorType::Susie => {
+                        let prior = SoftmaxNormalPrior::new(cfg.logit_var, cfg.prior_var);
+                        fit_sparse_regression_mcmc(
+                            x_tilde,
+                            &y_t,
+                            &prior,
+                            &mcmc_config,
+                            cfg.num_components,
+                            &reg,
+                        )
+                    }
+                    McmcPriorType::SpikeSlab => {
+                        let prior = BernoulliNormalPrior::new(cfg.logit_var, cfg.prior_var);
+                        fit_sparse_regression_mcmc(
+                            x_tilde,
+                            &y_t,
+                            &prior,
+                            &mcmc_config,
+                            cfg.num_components,
+                            &reg,
+                        )
+                    }
+                };
+
+                let std_beta = crate::engine::mcmc::sparse_regression::compute_posterior_std_beta(
+                    &result.samples,
+                    p_obs,
+                );
+
+                for (r, &j) in group.rows.iter().enumerate() {
+                    pip_mat[(j, tt)] = result.pip[r];
+                    eff_mean_mat[(j, tt)] = result.posterior_mean_beta[r];
+                    eff_std_mat[(j, tt)] = std_beta[r];
                 }
-                McmcPriorType::SpikeSlab => {
-                    let prior = BernoulliNormalPrior::new(cfg.logit_var, cfg.prior_var);
-                    fit_sparse_regression_mcmc(
-                        x_tilde,
-                        &y_t,
-                        &prior,
-                        &mcmc_config,
-                        cfg.num_components,
-                        &reg,
-                    )
-                }
-            };
-
-            let std_beta = crate::engine::mcmc::sparse_regression::compute_posterior_std_beta(
-                &result.samples,
-                p,
-            );
-
-            for j in 0..p {
-                pip_mat[(j, tt)] = result.pip[j];
-                eff_mean_mat[(j, tt)] = result.posterior_mean_beta[j];
-                eff_std_mat[(j, tt)] = std_beta[j];
             }
         }
 
@@ -127,5 +139,63 @@ impl RssBlockFitter for McmcSampler {
 
     fn method_name(&self) -> &str {
         "MCMC"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linalg::dmatrix::{subset_columns, subset_rows};
+    use rand::prelude::*;
+    use rand_distr::StandardNormal;
+
+    #[test]
+    fn missing_z_equal_a_fit_on_the_observed_variants() {
+        let (n, p) = (200, 12);
+        let mut rng = StdRng::seed_from_u64(3);
+        let x = DMatrix::<f32>::from_fn(n, p, |_, _| rng.sample(StandardNormal));
+        let y = DMatrix::<f32>::from_fn(n, 2, |i, _| {
+            0.5 * x[(i, 4)] + rng.sample::<f32, _>(StandardNormal)
+        });
+        let mut z = x.transpose() * &y / (n as f32).sqrt();
+        let missing = [2, 7];
+        for &j in &missing {
+            z[(j, 1)] = f32::NAN;
+        }
+        let sampler = McmcSampler::new(McmcFitParams {
+            prior_type: McmcPriorType::Susie,
+            num_components: 2,
+            prior_var: 0.1,
+            logit_var: 1.0,
+            num_samples: 60,
+            warmup: 30,
+            thin: 1,
+            estimate_effect_var: false,
+        });
+        let rss = RssParams {
+            max_rank: 10,
+            lambda: 0.1,
+            ldsc_intercept: false,
+        };
+        let seed = 9;
+        let both = sampler.fit_block(&x, &z, &rss, seed).unwrap();
+
+        let full = sampler
+            .fit_block(&x, &z.columns(0, 1).into_owned(), &rss, seed)
+            .unwrap();
+        assert_eq!(both.pip.column(0), full.pip.column(0));
+
+        let obs: Vec<usize> = (0..p).filter(|j| !missing.contains(j)).collect();
+        let x_obs = subset_columns(&x, obs.iter().copied()).unwrap();
+        let z_obs = subset_rows(&z.columns(1, 1).into_owned(), obs.iter().copied()).unwrap();
+        // the second trait is fitted with seed + 1
+        let alone = sampler.fit_block(&x_obs, &z_obs, &rss, seed + 1).unwrap();
+        for (r, &j) in obs.iter().enumerate() {
+            assert_eq!(both.pip[(j, 1)], alone.pip[(r, 0)]);
+            assert_eq!(both.effect_mean[(j, 1)], alone.effect_mean[(r, 0)]);
+        }
+        for &j in &missing {
+            assert_eq!(both.pip[(j, 1)], 0.0);
+        }
     }
 }

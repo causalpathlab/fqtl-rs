@@ -11,6 +11,7 @@ use crate::engine::sgvb::{
 };
 use crate::linalg::traits::ConvertMatOps;
 use crate::summary_stats::pipeline::BlockFitResult;
+use crate::summary_stats::rss::ObservedGroup;
 use anyhow::Result;
 use log::{info, warn};
 use nalgebra::DMatrix;
@@ -141,6 +142,40 @@ impl PerPriorFitResult {
             out.per_prior_column_elbos.push(f.column_elbos);
         }
         out
+    }
+
+    /// Zero results for `num_priors` priors on `p` variants × `k` columns, each
+    /// with ELBO `elbo` and no column ELBOs.
+    pub fn zeros(p: usize, k: usize, num_priors: usize, elbo: f32) -> Self {
+        Self {
+            per_prior_elbos: vec![elbo; num_priors],
+            per_prior_pips: vec![DMatrix::zeros(p, k); num_priors],
+            per_prior_effects: vec![DMatrix::zeros(p, k); num_priors],
+            per_prior_stds: vec![DMatrix::zeros(p, k); num_priors],
+            per_prior_column_elbos: vec![Vec::new(); num_priors],
+        }
+    }
+
+    /// Add the fit of one group of columns on its observed variants: its
+    /// results go to the group's rows and columns, its ELBOs add up. Column
+    /// ELBOs are dropped once a group has none.
+    pub(crate) fn add_group(&mut self, group: &ObservedGroup, fit: PerPriorFitResult) {
+        for i in 0..self.per_prior_elbos.len() {
+            self.per_prior_elbos[i] += fit.per_prior_elbos[i];
+            group.scatter(&fit.per_prior_pips[i], &mut self.per_prior_pips[i]);
+            group.scatter(&fit.per_prior_effects[i], &mut self.per_prior_effects[i]);
+            group.scatter(&fit.per_prior_stds[i], &mut self.per_prior_stds[i]);
+            let cols = &mut self.per_prior_column_elbos[i];
+            match fit.per_prior_column_elbos[i].as_slice() {
+                [] => cols.clear(),
+                elbos if !cols.is_empty() => {
+                    for (&t, &e) in group.cols.iter().zip(elbos) {
+                        cols[t] = e;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The prior chosen for each output column: the argmax of that column's

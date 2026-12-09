@@ -7,7 +7,6 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::Device;
 use log::info;
-use nalgebra::DMatrix;
 
 use fqtl_rs::summary_stats::pipeline::{
     block_genotypes, estimate_adaptive_prior_vars, fit_blocks, fit_blocks_with, read_sumstat_input,
@@ -325,13 +324,7 @@ fn fit_sgvb(
     );
     let rss_params = run.rss_params(input.max_rank);
     let num_priors = fit_config.num_prior_results();
-    let zeros = |block_m: usize, elbo: f32| PerPriorFitResult {
-        per_prior_elbos: vec![elbo; num_priors],
-        per_prior_pips: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
-        per_prior_effects: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
-        per_prior_stds: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
-        per_prior_column_elbos: vec![Vec::new(); num_priors],
-    };
+    let zeros = |block_m: usize, elbo: f32| PerPriorFitResult::zeros(block_m, t, num_priors, elbo);
     let sorted_results = fit_blocks_with(
         &input.blocks,
         run.num_jobs,
