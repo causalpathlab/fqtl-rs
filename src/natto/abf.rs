@@ -7,7 +7,7 @@
 //! about 1.3 with calibrated cuts). The Wald test has the right null
 //! distribution and, on the NATTO benchmark, the same recall.
 
-use super::ipw::{ij_var, Contrast};
+use super::ipw::{ij_cov, ij_var, Contrast};
 use crate::stats::normalize_log_weights;
 use statrs::distribution::{ContinuousCDF, Normal};
 
@@ -18,17 +18,13 @@ pub fn log_abf(theta: f64, v: f64, w0: f64) -> f64 {
     0.5 * (v / (v + w0)).ln() + 0.5 * z2 * w0 / (v + w0)
 }
 
-/// Two-sided normal z with the same p-value as a chi-square statistic `t`
-/// on `df` (1 or 2) degrees of freedom; 0 for `t <= 0`.
-pub fn chi2_to_z(t: f64, df: usize) -> f64 {
+/// `|z|` of the two-sided normal test with the same p-value as a chi-square
+/// statistic `t` on 2 degrees of freedom (`p = exp(-t/2)`); 0 for `t <= 0`.
+fn chi2_2df_to_z(t: f64) -> f64 {
     if t <= 0.0 || t.is_nan() {
         return 0.0;
     }
-    match df {
-        1 => t.sqrt(),
-        2 => normal_upper_quantile_ln(-0.5 * t - std::f64::consts::LN_2),
-        _ => panic!("chi2_to_z: df must be 1 or 2, got {df}"),
-    }
+    normal_upper_quantile_ln(-0.5 * t - std::f64::consts::LN_2)
 }
 
 /// `z` with `ln P(Z > z) = ln_tail`, `Z ~ N(0, 1)`, for `ln_tail <= ln 0.5`;
@@ -71,16 +67,18 @@ pub struct Aggregate {
 /// finite variance), with the sign of `theta`. With no cut available, the
 /// variant gets `z = 0`.
 pub fn aggregate(cuts: &[Option<&Contrast>], w0: f64) -> Aggregate {
-    let usable = |c: &Contrast| {
-        let v = c.ij_var();
-        (v > 0.0 && v.is_finite()).then_some(v)
-    };
-    let labf: Vec<f64> = cuts
+    // per cut, its IJ variance when positive and finite; cuts without one carry
+    // no weight and are not tested
+    let usable: Vec<Option<(&Contrast, f64)>> = cuts
         .iter()
         .map(|c| {
-            c.and_then(|c| usable(c).map(|v| log_abf(c.theta, v, w0)))
-                .unwrap_or(f64::NEG_INFINITY)
+            c.map(|c| (c, c.ij_var()))
+                .filter(|&(_, v)| v > 0.0 && v.is_finite())
         })
+        .collect();
+    let labf: Vec<f64> = usable
+        .iter()
+        .map(|u| u.map_or(f64::NEG_INFINITY, |(c, v)| log_abf(c.theta, v, w0)))
         .collect();
     let Some(weights) = normalize_log_weights(&labf) else {
         return Aggregate {
@@ -103,14 +101,8 @@ pub fn aggregate(cuts: &[Option<&Contrast>], w0: f64) -> Aggregate {
         }
     }
     let var = ij_var(&psi);
-    // cuts with a degenerate variance carry no weight and are not tested
-    let available: Vec<&Contrast> = cuts
-        .iter()
-        .flatten()
-        .copied()
-        .filter(|c| usable(c).is_some())
-        .collect();
-    let z = wald_z(&available).copysign(theta);
+    let tested: Vec<(&Contrast, f64)> = usable.into_iter().flatten().collect();
+    let z = wald_z(&tested).copysign(theta);
     Aggregate {
         theta,
         var,
@@ -119,25 +111,23 @@ pub fn aggregate(cuts: &[Option<&Contrast>], w0: f64) -> Aggregate {
     }
 }
 
-/// `|z|` of the joint Wald test that every cut effect is zero, with the cut
-/// covariance from the influence functions. Two nearly collinear cuts (squared
-/// correlation above `1 - 1e-8`) are tested as one: the cut with the smaller
-/// variance.
-fn wald_z(cuts: &[&Contrast]) -> f64 {
-    match cuts {
+/// `|z|` of the joint Wald test that every cut effect is zero, given each cut
+/// with its (positive, finite) IJ variance; the cut covariance comes from the
+/// influence functions. Two nearly collinear cuts (squared correlation above
+/// `1 - 1e-8`) are tested as one: the cut with the smaller variance.
+fn wald_z(cuts: &[(&Contrast, f64)]) -> f64 {
+    match *cuts {
         [] => 0.0,
-        [c] => chi2_to_z(c.theta * c.theta / c.ij_var(), 1),
-        [c1, c2] => {
-            let (v1, v2) = (c1.ij_var(), c2.ij_var());
-            let n = c1.psi.len() as f64;
-            let v12 = c1.psi.iter().zip(&c2.psi).map(|(a, b)| a * b).sum::<f64>() / (n * n);
+        [(c, v)] => c.theta.abs() / v.sqrt(),
+        [(c1, v1), (c2, v2)] => {
+            let v12 = ij_cov(&c1.psi, &c2.psi);
             let det = v1 * v2 - v12 * v12;
             if det <= 1e-8 * v1 * v2 {
-                return wald_z(&[if v1 <= v2 { c1 } else { c2 }]);
+                return wald_z(&[if v1 <= v2 { (c1, v1) } else { (c2, v2) }]);
             }
             let (t1, t2) = (c1.theta, c2.theta);
             let t = (v2 * t1 * t1 - 2.0 * v12 * t1 * t2 + v1 * t2 * t2) / det;
-            chi2_to_z(t, 2)
+            chi2_2df_to_z(t)
         }
         _ => panic!("wald_z: at most two cuts"),
     }
@@ -147,6 +137,7 @@ fn wald_z(cuts: &[&Contrast]) -> f64 {
 mod tests {
     use super::*;
     use crate::natto::ipw::{estimate_aipw, z_score};
+    use crate::natto::rounds::exposed;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
     use rand_distr::{Distribution, StandardNormal};
@@ -171,43 +162,18 @@ mod tests {
             .collect();
         let e = [1.0 - (1.0 - maf).powi(2), maf * maf];
         std::array::from_fn(|c| {
-            let a: Vec<bool> = g.iter().map(|&gi| gi as usize > c).collect();
+            let a: Vec<bool> = g.iter().map(|&gi| exposed(gi as f64, c)).collect();
             estimate_aipw(&y, &a, &vec![e[c]; n], None)
         })
     }
 
-    fn null_z() -> Vec<f64> {
-        (0..500)
-            .map(|r| {
-                let [c1, c2] = cut_contrasts(1_000, 0.3, |_| 0.0, 1_000 + r);
-                aggregate(&[Some(&c1), Some(&c2)], 0.04).z
-            })
-            .collect()
-    }
-
-    fn assert_calibrated(z: &[f64], what: &str) {
-        let n = z.len() as f64;
-        let mean_z2 = z.iter().map(|v| v * v).sum::<f64>() / n;
-        let tail = z.iter().filter(|v| v.abs() > 1.96).count() as f64 / n;
-        assert!(
-            (0.85..1.15).contains(&mean_z2),
-            "{what}: mean z^2 {mean_z2}"
-        );
-        assert!(
-            (0.03..0.075).contains(&tail),
-            "{what}: P(|z| > 1.96) {tail}"
-        );
-    }
-
     #[test]
-    fn chi2_to_z_matches_normal_quantiles() {
-        assert_eq!(chi2_to_z(0.0, 2), 0.0);
-        // 1 df: z^2 back to |z|
-        assert!((chi2_to_z(1.959964f64.powi(2), 1) - 1.959964).abs() < 1e-6);
+    fn chi2_2df_to_z_matches_normal_quantiles() {
+        assert_eq!(chi2_2df_to_z(0.0), 0.0);
         // 2 df: p = exp(-t/2); p = 0.05 is |z| = 1.959964
-        assert!((chi2_to_z(-2.0 * 0.05f64.ln(), 2) - 1.959964).abs() < 1e-6);
-        // far tail: finite and increasing, close to the 1-df z for large t
-        let (a, b) = (chi2_to_z(4_000.0, 2), chi2_to_z(5_000.0, 2));
+        assert!((chi2_2df_to_z(-2.0 * 0.05f64.ln()) - 1.959964).abs() < 1e-6);
+        // far tail: finite, increasing, close to sqrt(t) for large t
+        let (a, b) = (chi2_2df_to_z(4_000.0), chi2_2df_to_z(5_000.0));
         assert!(a.is_finite() && b > a, "{a} {b}");
         assert!((b - 5_000f64.sqrt()).abs() < 0.2, "{b}");
     }
@@ -247,10 +213,10 @@ mod tests {
     }
 
     #[test]
-    fn chi2_to_z_is_continuous_and_increasing_in_the_far_tail() {
+    fn chi2_2df_to_z_is_continuous_and_increasing_in_the_far_tail() {
         // the switch to the asymptotic quantile is at ln P = -700, t ~ 1398.6
         let ts: Vec<f64> = (0..400).map(|k| 1_380.0 + 0.1 * k as f64).collect();
-        let z: Vec<f64> = ts.iter().map(|&t| chi2_to_z(t, 2)).collect();
+        let z: Vec<f64> = ts.iter().map(|&t| chi2_2df_to_z(t)).collect();
         for w in z.windows(2) {
             assert!(w[1] > w[0], "not increasing: {} -> {}", w[0], w[1]);
             assert!(w[1] - w[0] < 1e-2, "jump: {} -> {}", w[0], w[1]);
@@ -259,7 +225,17 @@ mod tests {
 
     #[test]
     fn wald_is_calibrated_under_the_null() {
-        assert_calibrated(&null_z(), "wald");
+        let z: Vec<f64> = (0..500)
+            .map(|r| {
+                let [c1, c2] = cut_contrasts(1_000, 0.3, |_| 0.0, 1_000 + r);
+                aggregate(&[Some(&c1), Some(&c2)], 0.04).z
+            })
+            .collect();
+        let n = z.len() as f64;
+        let mean_z2 = z.iter().map(|v| v * v).sum::<f64>() / n;
+        let tail = z.iter().filter(|v| v.abs() > 1.96).count() as f64 / n;
+        assert!((0.85..1.15).contains(&mean_z2), "mean z^2 {mean_z2}");
+        assert!((0.03..0.075).contains(&tail), "P(|z| > 1.96) {tail}");
     }
 
     #[test]

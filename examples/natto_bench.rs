@@ -126,20 +126,20 @@ fn main() {
                 (res.pip, z1)
             };
             let susie = |pip: Vec<f64>| (pip, vec![f64::NAN; p]);
-            let methods: Vec<(String, Fit)> = vec![
-                ("NATTO | true W".into(), run(&sim.covar, &np)),
-                ("NATTO | true W | backfit".into(), run(&sim.covar, &bf)),
-                ("NATTO | 5 PCs".into(), run(&pcs, &np)),
-                ("NATTO | 5 PCs | backfit".into(), run(&pcs, &bf)),
-                ("NATTO | empty W".into(), run(&empty, &np)),
-                ("NATTO | empty W | backfit".into(), run(&empty, &bf)),
-                ("SuSiE | empty W".into(), susie(susie_pip(&g, &sim.y))),
+            let methods: Vec<(&str, Fit)> = vec![
+                ("NATTO | true W", run(&sim.covar, &np)),
+                ("NATTO | true W | backfit", run(&sim.covar, &bf)),
+                ("NATTO | 5 PCs", run(&pcs, &np)),
+                ("NATTO | 5 PCs | backfit", run(&pcs, &bf)),
+                ("NATTO | empty W", run(&empty, &np)),
+                ("NATTO | empty W | backfit", run(&empty, &bf)),
+                ("SuSiE | empty W", susie(susie_pip(&g, &sim.y))),
                 (
-                    "SuSiE | true W".into(),
+                    "SuSiE | true W",
                     susie(susie_pip(&g, &residualize(&sim.y, &sim.covar))),
                 ),
                 (
-                    "SuSiE | 5 PCs".into(),
+                    "SuSiE | 5 PCs",
                     susie(susie_pip(&g, &residualize(&sim.y, &pcs))),
                 ),
             ];

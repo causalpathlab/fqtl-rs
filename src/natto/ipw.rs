@@ -25,8 +25,14 @@ impl Contrast {
 /// Infinitesimal-jackknife variance of an estimate with influence function
 /// `psi`: `n^-2 sum psi_i^2`.
 pub fn ij_var(psi: &[f64]) -> f64 {
-    let n = psi.len() as f64;
-    psi.iter().map(|x| x * x).sum::<f64>() / (n * n)
+    ij_cov(psi, psi)
+}
+
+/// Infinitesimal-jackknife covariance of two estimates with influence
+/// functions `a` and `b` on the same samples: `n^-2 sum a_i b_i`.
+pub fn ij_cov(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len() as f64;
+    a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>() / (n * n)
 }
 
 /// `theta / sqrt(var)`, or 0 when the variance is not positive and finite.
