@@ -44,7 +44,7 @@ pub struct BlockFitResult {
     /// MCMC).
     pub avg_elbo: f32,
     /// Per trait column, its credible sets over the block's variants; none for
-    /// a model without single effects (spike-and-slab) or a column not fitted.
+    /// a column not fitted.
     pub credible_sets: Vec<Vec<CredibleSet>>,
 }
 

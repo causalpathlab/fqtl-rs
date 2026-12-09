@@ -10,7 +10,6 @@ mod variational_gaussian;
 mod variational_io;
 mod variational_susie;
 
-pub use categorical::pip_from_alpha;
 pub use composite_model::{
     composite_local_reparam_loss, samples_local_reparam_loss, CompositeModel,
 };
@@ -21,8 +20,8 @@ pub use likelihood::{
 pub use loss::{antithetic_epsilon, generic_local_reparam_loss, local_reparam_loss, SgvbParams};
 pub use regression_linear::{GaussianRegressionSgvb, RegressionSgvb};
 pub use traits::{
-    AnalyticalKL, BlackBoxLikelihood, IndependentGateVariational, LocalReparamModel,
-    LocalReparamSample, Prior, VariationalDistribution,
+    AnalyticalKL, BlackBoxLikelihood, LocalReparamModel, LocalReparamSample, Prior,
+    VariationalDistribution,
 };
 pub use variational_gaussian::GaussianVar;
 pub use variational_io::VariationalOutput;

@@ -19,7 +19,7 @@ use fqtl_rs::summary_stats::polygenic_score::{
     compute_all_polygenic_scores_ridge, compute_block_polygenic_scores_ridge,
 };
 use fqtl_rs::summary_stats::LdBlock;
-use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviResponse, CaviSusieParams};
+use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviSusieParams};
 use fqtl_rs::susie::{CaviRss, RssParams};
 use nalgebra::DMatrix;
 use rand::prelude::*;
@@ -120,7 +120,6 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
         causal_block_idx, causal_block.snp_start, causal_block.snp_end
     );
     println!("  Causal SNPs (global): {:?}", causal_global);
-    let _causal_set: HashSet<usize> = causal_global.iter().copied().collect();
 
     // Compute genetic values: G = X_block * beta
     let x_block = x.columns(causal_block.snp_start, block_m).clone_owned();
@@ -163,23 +162,7 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
 
     // ── CAVI SuSiE: yhat ~ X_causal_block * beta ─────────────────────────
     // Fine-map only the causal block (mimicking per-block fitting)
-    let device = Device::Cpu;
-    let x_block_tensor = x_block.to_tensor(&device)?;
-    let yhat_col: Vec<f32> = (0..n).map(|i| yhat[(i, 0)]).collect();
-    let yhat_tensor = fqtl_rs::engine::candle_core::Tensor::from_slice(&yhat_col, (n,), &device)?;
-
-    let params = CaviSusieParams {
-        num_components: 10,
-        max_iter: 200,
-        tol: 1e-6,
-        prior_variance: 0.5,
-        response: CaviResponse::Individual,
-        prior_weights: None,
-        estimate_prior_variance: true,
-    };
-
-    let cavi_result = fit_susie_cavi(&x_block_tensor, &yhat_tensor, &params)?;
-    let pip_cavi: Vec<f32> = cavi_result.pip.iter().map(|&v| v as f32).collect();
+    let pip_cavi = run_cavi(&x_block, &yhat, 10, 0.5)?;
 
     println!(
         "\n  CAVI SuSiE top PIPs (within causal block, SNPs {}-{}):",
@@ -192,12 +175,8 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
     );
 
     // Check: causal SNPs (local indices) should be in top-5
-    let top5_local = top_k_indices(&pip_cavi, 5);
     let local_causal_set: HashSet<usize> = effects.shared_causal_indices.iter().copied().collect();
-    let cavi_recovered: usize = local_causal_set
-        .iter()
-        .filter(|c| top5_local.contains(c))
-        .count();
+    let cavi_recovered = num_in_top(&pip_cavi, &local_causal_set, 5);
 
     println!(
         "\n  Causal SNPs in top-5 PIPs: {}/{}",
@@ -206,19 +185,13 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
     );
 
     // ── RSS CAVI SuSiE ────────────────────────────────────────────────────
-    let mut x_block_std = x_block.clone();
-    x_block_std.scale_columns_inplace();
     let z_block = z.rows(causal_block.snp_start, block_m).clone_owned();
-    let pip_rss_cavi = run_rss_cavi(&x_block_std, &z_block, 10, 0.5 * n as f64)?;
+    let pip_rss_cavi = run_rss_cavi(&x_block, &z_block, 10, 0.5 * n as f64)?;
 
     println!("\n  RSS CAVI top PIPs:");
     print_top_pips(&pip_rss_cavi, &local_causal_set, 10);
 
-    let top5_rss_cavi = top_k_indices(&pip_rss_cavi, 5);
-    let rss_cavi_recovered: usize = local_causal_set
-        .iter()
-        .filter(|c| top5_rss_cavi.contains(c))
-        .count();
+    let rss_cavi_recovered = num_in_top(&pip_rss_cavi, &local_causal_set, 5);
 
     println!(
         "\n  Summary — causal in top-5: CAVI(PRS)={}, RSS-CAVI={}  (of {})",
@@ -363,49 +336,24 @@ fn test_prs_susie_n_less_than_p() -> Result<()> {
     let corr = correlation(&yhat.column(0), &y.column(0));
     println!("\n  Ridge PRS-y correlation (λ={}): {:.4}", lambda, corr);
 
-    let device = Device::Cpu;
     let local_causal_set: HashSet<usize> = effects.shared_causal_indices.iter().copied().collect();
 
     // ── CAVI ────────────────────────────────────────────────────────────
-    let x_block_tensor = x_block.to_tensor(&device)?;
-    let yhat_col: Vec<f32> = (0..n).map(|i| yhat[(i, 0)]).collect();
-    let yhat_tensor = fqtl_rs::engine::candle_core::Tensor::from_slice(&yhat_col, (n,), &device)?;
-
-    let cavi_params = CaviSusieParams {
-        num_components: 10,
-        max_iter: 200,
-        tol: 1e-6,
-        prior_variance: 0.5,
-        response: CaviResponse::Individual,
-        prior_weights: None,
-        estimate_prior_variance: true,
-    };
-    let cavi_result = fit_susie_cavi(&x_block_tensor, &yhat_tensor, &cavi_params)?;
-    let pip_cavi: Vec<f32> = cavi_result.pip.iter().map(|&v| v as f32).collect();
+    let pip_cavi = run_cavi(&x_block, &yhat, 10, 0.5)?;
 
     println!("\n  CAVI top PIPs (n<p):");
     print_top_pips(&pip_cavi, &local_causal_set, 10);
 
-    let top5_cavi = top_k_indices(&pip_cavi, 5);
-    let cavi_recovered = local_causal_set
-        .iter()
-        .filter(|c| top5_cavi.contains(c))
-        .count();
+    let cavi_recovered = num_in_top(&pip_cavi, &local_causal_set, 5);
 
     // ── RSS CAVI ─────────────────────────────────────────────────────────
-    let mut x_block_std = x_block.clone();
-    x_block_std.scale_columns_inplace();
     let z_block = z.rows(causal_block.snp_start, block_m).clone_owned();
-    let pip_rss_cavi = run_rss_cavi(&x_block_std, &z_block, 10, 0.5 * n as f64)?;
+    let pip_rss_cavi = run_rss_cavi(&x_block, &z_block, 10, 0.5 * n as f64)?;
 
     println!("\n  RSS CAVI top PIPs (n<p):");
     print_top_pips(&pip_rss_cavi, &local_causal_set, 10);
 
-    let top5_rss_cavi = top_k_indices(&pip_rss_cavi, 5);
-    let rss_cavi_recovered = local_causal_set
-        .iter()
-        .filter(|c| top5_rss_cavi.contains(c))
-        .count();
+    let rss_cavi_recovered = num_in_top(&pip_rss_cavi, &local_causal_set, 5);
 
     println!(
         "\n  Causal in top-5: CAVI(PRS)={}, RSS-CAVI={}  (of {})",
@@ -503,49 +451,24 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
         h2_sparse + h2_poly,
     );
 
-    let device = Device::Cpu;
     let local_causal_set: HashSet<usize> = effects.shared_causal_indices.iter().copied().collect();
 
     // ── CAVI (no polygenic correction) ──────────────────────────────────
-    let x_block_tensor = x_block.to_tensor(&device)?;
-    let yhat_col: Vec<f32> = (0..n).map(|i| yhat[(i, 0)]).collect();
-    let yhat_tensor = fqtl_rs::engine::candle_core::Tensor::from_slice(&yhat_col, (n,), &device)?;
-
-    let cavi_params = CaviSusieParams {
-        num_components: 10,
-        max_iter: 200,
-        tol: 1e-6,
-        prior_variance: 0.5,
-        response: CaviResponse::Individual,
-        prior_weights: None,
-        estimate_prior_variance: true,
-    };
-    let cavi_result = fit_susie_cavi(&x_block_tensor, &yhat_tensor, &cavi_params)?;
-    let pip_cavi: Vec<f32> = cavi_result.pip.iter().map(|&v| v as f32).collect();
+    let pip_cavi = run_cavi(&x_block, &yhat, 10, 0.5)?;
 
     println!("\n  CAVI top PIPs (with polygenic background):");
     print_top_pips(&pip_cavi, &local_causal_set, 10);
 
-    let top10_cavi = top_k_indices(&pip_cavi, 10);
-    let cavi_recovered = local_causal_set
-        .iter()
-        .filter(|c| top10_cavi.contains(c))
-        .count();
+    let cavi_recovered = num_in_top(&pip_cavi, &local_causal_set, 10);
 
     // ── RSS CAVI ─────────────────────────────────────────────────────────
-    let mut x_block_std = x_block.clone();
-    x_block_std.scale_columns_inplace();
     let z_block = z.rows(causal_block.snp_start, block_m).clone_owned();
-    let pip_rss_cavi = run_rss_cavi(&x_block_std, &z_block, 10, 0.5 * n as f64)?;
+    let pip_rss_cavi = run_rss_cavi(&x_block, &z_block, 10, 0.5 * n as f64)?;
 
     println!("\n  RSS CAVI top PIPs (polygenic):");
     print_top_pips(&pip_rss_cavi, &local_causal_set, 10);
 
-    let top10_rss_cavi = top_k_indices(&pip_rss_cavi, 10);
-    let rss_cavi_recovered = local_causal_set
-        .iter()
-        .filter(|c| top10_rss_cavi.contains(c))
-        .count();
+    let rss_cavi_recovered = num_in_top(&pip_rss_cavi, &local_causal_set, 10);
 
     println!(
         "\n  Causal in top-10: CAVI(PRS)={}, RSS-CAVI={}  (of {})",
@@ -563,24 +486,46 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
     Ok(())
 }
 
-/// RSS CAVI SuSiE on a standardized block and its z-scores (the library's
-/// [`CaviRss`]), with a prior variance on the z-score scale; per-SNP PIPs.
+/// CAVI SuSiE of the first predicted phenotype `yhat` on a block's
+/// genotypes; per-SNP PIPs.
+fn run_cavi(
+    x_block: &DMatrix<f32>,
+    yhat: &DMatrix<f32>,
+    num_components: usize,
+    prior_variance: f64,
+) -> Result<Vec<f32>> {
+    let x = x_block.to_tensor(&Device::Cpu)?;
+    let y: Vec<f32> = yhat.column(0).iter().copied().collect();
+    let y = fqtl_rs::engine::candle_core::Tensor::from_slice(&y, (y.len(),), &Device::Cpu)?;
+    let params = CaviSusieParams {
+        num_components,
+        max_iter: 200,
+        tol: 1e-6,
+        prior_variance,
+        ..CaviSusieParams::default()
+    };
+    let fit = fit_susie_cavi(&x, &y, &params)?;
+    Ok(fit.pip.iter().map(|&v| v as f32).collect())
+}
+
+/// RSS CAVI SuSiE ([`CaviRss`]) on a block's genotypes (standardized here)
+/// and z-scores, with a prior variance on the z-score scale; per-SNP PIPs.
 fn run_rss_cavi(
     x_block: &DMatrix<f32>,
     z_block: &DMatrix<f32>,
     num_components: usize,
     prior_variance: f64,
 ) -> Result<Vec<f32>> {
-    let n = x_block.nrows();
+    let mut x = x_block.clone();
+    x.scale_columns_inplace();
+    let n = x.nrows();
     let fitter = CaviRss {
         params: CaviSusieParams {
             num_components,
             max_iter: 200,
             tol: 1e-6,
             prior_variance,
-            response: CaviResponse::Rss,
-            prior_weights: None,
-            estimate_prior_variance: true,
+            ..CaviSusieParams::default()
         },
     };
     let rss = RssParams {
@@ -588,8 +533,14 @@ fn run_rss_cavi(
         lambda: 0.1 / n as f64,
         ldsc_intercept: false,
     };
-    let fit = fitter.fit_block(x_block, z_block, &rss, 0)?;
+    let fit = fitter.fit_block(&x, z_block, &rss, 0)?;
     Ok(fit.pip.column(0).iter().copied().collect())
+}
+
+/// How many of the `causal` variables are among the `k` highest PIPs.
+fn num_in_top(pip: &[f32], causal: &HashSet<usize>, k: usize) -> usize {
+    let top = top_k_indices(pip, k);
+    causal.iter().filter(|c| top.contains(c)).count()
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

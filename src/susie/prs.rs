@@ -5,7 +5,7 @@ use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
 use crate::stats::mixture_mean_se;
 use crate::summary_stats::pipeline::BlockFitResult;
-use crate::susie::cavi::{fit_susie_cavi_traits, CaviResponse, CaviSusieParams, CaviSusieResult};
+use crate::susie::cavi::{fit_susie_cavi_traits, CaviSusieParams, CaviSusieResult};
 use crate::susie::susie_credible_sets;
 use anyhow::Result;
 use log::warn;
@@ -37,9 +37,7 @@ pub fn fit_block_cavi(
         max_iter,
         tol,
         prior_variance: median_prior_var(prior_vars).unwrap_or(0.2) as f64,
-        response: CaviResponse::Individual,
-        prior_weights: None,
-        estimate_prior_variance: true,
+        ..CaviSusieParams::default()
     };
     let x = x_block.to_tensor(&Device::Cpu)?;
     let fits = fit_susie_cavi_traits(&x, &y_block.map(f64::from), &params)?;
@@ -76,12 +74,10 @@ pub(crate) fn cavi_block_result(
             out.posterior_mean[(j, tt)] = mean[j] as f32;
             out.posterior_se[(j, tt)] = se[j] as f32;
         }
-        // an inactive effect (prior variance 0) has no set
-        let alpha: Vec<Vec<f32>> = (result.alpha.iter().zip(&result.prior_variance))
-            .map(|(a, &v)| match v > 0.0 {
-                true => a.iter().map(|&w| w as f32).collect(),
-                false => Vec::new(),
-            })
+        let alpha: Vec<Vec<f32>> = result
+            .alpha
+            .iter()
+            .map(|a| a.iter().map(|&w| w as f32).collect())
             .collect();
         out.credible_sets[tt] = susie_credible_sets(&alpha, x);
         if let Some(&last_elbo) = result.elbo_trace.last() {

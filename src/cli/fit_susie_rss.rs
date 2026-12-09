@@ -15,7 +15,7 @@ use fqtl_rs::summary_stats::pipeline::{
     run_blocks, write_sumstat_output, RssRunParams, SumstatInput, SumstatInputParams,
 };
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
-use fqtl_rs::susie::cavi::{CaviResponse, CaviSusieParams};
+use fqtl_rs::susie::cavi::CaviSusieParams;
 use fqtl_rs::susie::{
     fit_block_cavi, median_prior_var, BlockFitResult, CaviRss, McmcFitParams, McmcSampler,
 };
@@ -300,9 +300,7 @@ fn fit_cavi(
             max_iter: args.num_iterations,
             tol: args.tol,
             prior_variance: prior_var as f64,
-            response: CaviResponse::Rss,
-            prior_weights: None,
-            estimate_prior_variance: true,
+            ..CaviSusieParams::default()
         },
     };
     let results = run_blocks(input, &fitter, run)?;

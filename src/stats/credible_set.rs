@@ -33,9 +33,9 @@ pub struct CredibleSet {
 const PURITY_MAX_MEMBERS: usize = 100;
 
 /// Credible sets of the single effects `alpha[l][j]` (each summing to 1) at
-/// `coverage`. An effect with no weights (inactive) or non-finite ones
-/// (failed) gets no set, and a set with the same members as an earlier
-/// effect's is reported once, under the earlier effect (as susieR).
+/// `coverage`. An effect with non-finite weights (a failed fit) gets no
+/// set, and a set with the same members as an earlier effect's is reported
+/// once, under the earlier effect (as susieR).
 ///
 /// With `purity = Some((x, min))`, a set whose members' smallest absolute
 /// correlation in `x` (columns = variables) is below `min` is dropped: the
@@ -48,7 +48,7 @@ pub fn credible_sets(
     let mut seen: Vec<Vec<usize>> = Vec::new();
     let mut sets = Vec::new();
     for (l, a) in alpha.iter().enumerate() {
-        if a.is_empty() || a.iter().any(|v| !v.is_finite()) {
+        if a.iter().any(|v| !v.is_finite()) {
             continue;
         }
         let cs = credible_set(a, coverage);
@@ -57,12 +57,12 @@ pub fn credible_sets(
         if cs.is_empty() || seen.contains(&key) {
             continue;
         }
+        seen.push(key);
         if let Some((x, min)) = purity_filter {
             if !is_pure(x, &cs, min) {
                 continue;
             }
         }
-        seen.push(key);
         sets.push(CredibleSet {
             effect: l,
             members: cs.iter().map(|&j| (j, a[j])).collect(),
@@ -128,17 +128,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_set_for_absent_or_failed_effects_and_none_twice() {
+    fn no_set_for_failed_effects_and_none_twice() {
         let alpha = vec![
             vec![0.9f32, 0.1, 0.0],
-            Vec::new(),            // an inactive effect
             vec![f32::NAN; 3],     // a failed one
             vec![0.88, 0.12, 0.0], // the same set as effect 0
             vec![0.0, 0.05, 0.95],
         ];
         let sets = credible_sets(&alpha, 0.95, None);
         let effects: Vec<usize> = sets.iter().map(|s| s.effect).collect();
-        assert_eq!(effects, vec![0, 4]);
+        assert_eq!(effects, vec![0, 3]);
     }
 
     #[test]

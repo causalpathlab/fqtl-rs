@@ -6,7 +6,7 @@
 use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
 use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
-use crate::summary_stats::rss::{fittable_groups, RssSvd};
+use crate::summary_stats::rss::{fittable_groups, ObservedGroup, RssSvd};
 use crate::susie::cavi::{fit_susie_cavi_traits, CaviResponse, CaviSusieParams};
 use crate::susie::prs::cavi_block_result;
 use anyhow::Result;
@@ -14,13 +14,11 @@ use nalgebra::DMatrix;
 
 /// CAVI SuSiE on summary statistics (deterministic: the seed is unused).
 pub struct CaviRss {
-    /// CAVI settings; the response is always [`CaviResponse::Rss`].
+    /// CAVI settings; the response is set to [`CaviResponse::Rss`] here.
     pub params: CaviSusieParams,
 }
 
 impl RssBlockFitter for CaviRss {
-    /// Traits observing the same variants share one SVD of their genotypes; a
-    /// trait's missing variants are left out of its fit and get zero results.
     fn fit_block(
         &self,
         x_block: &DMatrix<f32>,
@@ -28,34 +26,15 @@ impl RssBlockFitter for CaviRss {
         rss_params: &RssParams,
         _seed: u64,
     ) -> Result<BlockFitResult> {
-        let (p, t) = z_block.shape();
         let params = CaviSusieParams {
             response: CaviResponse::Rss,
             ..self.params.clone()
         };
-        let mut out = BlockFitResult::zeros(p, t, 0.0);
-        let mut num_fitted = 0;
-        for group in fittable_groups(z_block) {
-            let (x_obs, z_obs) = group.subset(x_block, z_block)?;
-            let svd = RssSvd::from_genotypes(&x_obs, rss_params.max_rank, rss_params.lambda)?;
-            let y = svd
-                .project_zscores_ldsc(&z_obs, rss_params.ldsc_intercept)
-                .map(f64::from);
+        fit_rss_groups(x_block, z_block, rss_params, |x_obs, svd, y, _| {
             let design = svd.x_design().to_tensor(&Device::Cpu)?;
-            let (fit, fitted) =
-                cavi_block_result(fit_susie_cavi_traits(&design, &y, &params)?, &x_obs);
-            group.scatter(&fit.pip, &mut out.pip);
-            group.scatter(&fit.posterior_mean, &mut out.posterior_mean);
-            group.scatter(&fit.posterior_se, &mut out.posterior_se);
-            for (&k, sets) in group.cols.iter().zip(&fit.credible_sets) {
-                out.credible_sets[k] = group.scatter_sets(sets);
-            }
-            // mean over the traits fitted, not those skipped
-            out.avg_elbo += fit.avg_elbo * fitted as f32;
-            num_fitted += fitted;
-        }
-        out.avg_elbo /= num_fitted.max(1) as f32;
-        Ok(out)
+            let fits = fit_susie_cavi_traits(&design, &y.map(f64::from), &params)?;
+            Ok(cavi_block_result(fits, x_obs))
+        })
     }
 
     fn method_name(&self) -> &str {
@@ -63,10 +42,58 @@ impl RssBlockFitter for CaviRss {
     }
 }
 
+/// Fit a block's traits group by group. The traits observing the same
+/// variants share one LD eigen-decomposition ([`RssSvd`]) of those variants'
+/// genotypes `x_obs`; `fit(x_obs, svd, y, group)` fits the group's z-scores
+/// projected into the eigen-space, `y` (eigen-dimensions × the group's traits) and returns its result with
+/// the number of traits its ELBO averages over. Results go back to the
+/// block's variants and traits (a trait's missing variants stay zero), and
+/// the block ELBO is the mean over those traits (NaN if none).
+pub(crate) fn fit_rss_groups<F>(
+    x_block: &DMatrix<f32>,
+    z_block: &DMatrix<f32>,
+    rss: &RssParams,
+    mut fit: F,
+) -> Result<BlockFitResult>
+where
+    F: FnMut(
+        &DMatrix<f32>,
+        &RssSvd,
+        &DMatrix<f32>,
+        &ObservedGroup,
+    ) -> Result<(BlockFitResult, usize)>,
+{
+    let (p, t) = z_block.shape();
+    let mut out = BlockFitResult::zeros(p, t, 0.0);
+    let (mut elbo_sum, mut num_counted) = (0.0f32, 0usize);
+    for group in fittable_groups(z_block) {
+        let (x_obs, z_obs) = group.subset(x_block, z_block)?;
+        let svd = RssSvd::from_genotypes(&x_obs, rss.max_rank, rss.lambda)?;
+        let y = svd.project_zscores_ldsc(&z_obs, rss.ldsc_intercept);
+        let (fit, counted) = fit(&x_obs, &svd, &y, &group)?;
+        group.scatter(&fit.pip, &mut out.pip);
+        group.scatter(&fit.posterior_mean, &mut out.posterior_mean);
+        group.scatter(&fit.posterior_se, &mut out.posterior_se);
+        for (&k, sets) in group.cols.iter().zip(&fit.credible_sets) {
+            out.credible_sets[k] = group.scatter_sets(sets);
+        }
+        if counted > 0 {
+            elbo_sum += fit.avg_elbo * counted as f32;
+            num_counted += counted;
+        }
+    }
+    out.avg_elbo = match num_counted {
+        0 => f32::NAN,
+        n => elbo_sum / n as f32,
+    };
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::linalg::dmatrix::{subset_columns, subset_rows};
+    use crate::linalg::traits::MatOps;
     use rand::prelude::*;
     use rand_distr::StandardNormal;
 
@@ -80,12 +107,7 @@ mod tests {
             0.3 * x[(i, 7)] + rng.sample::<f32, _>(StandardNormal)
         });
         let mut xs = x.clone();
-        for mut c in xs.column_iter_mut() {
-            let m = c.mean();
-            c.add_scalar_mut(-m);
-            let s = c.norm() / (n as f32).sqrt();
-            c /= s;
-        }
+        xs.scale_columns_inplace();
         let z = xs.transpose() * &y / (n as f32).sqrt();
         (xs, z)
     }

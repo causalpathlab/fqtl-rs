@@ -7,10 +7,10 @@
 //! Run: cargo test -p fqtl-rs --test num_components_fp -- --nocapture
 
 use anyhow::Result;
-use fqtl_rs::engine::candle_core::{DType, Device, Tensor};
-use fqtl_rs::linalg::traits::MatOps;
+use fqtl_rs::engine::candle_core::{Device, Tensor};
+use fqtl_rs::linalg::traits::{ConvertMatOps, MatOps};
 use fqtl_rs::summary_stats::pipeline::RssBlockFitter;
-use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviResponse, CaviSusieParams};
+use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviSusieParams};
 use fqtl_rs::susie::{CaviRss, RssParams};
 use nalgebra::DMatrix;
 use rand::prelude::*;
@@ -91,140 +91,90 @@ fn print_table(method: &str, results: &[SimResult], threshold: f32) {
     }
 }
 
+const N: usize = 500;
+const P: usize = 200;
+const CAUSAL: [usize; 2] = [42, 137];
+const EFFECT: f32 = 0.5;
+const THRESHOLD: f32 = 0.5;
+const L_VALUES: [usize; 6] = [1, 2, 5, 10, 20, 50];
+
+/// Standardized genotypes with LD blocks of 10, and
+/// y = EFFECT * (x_42 + x_137) + N(0, 1).
+fn simulate() -> (DMatrix<f32>, DMatrix<f32>) {
+    let mut rng = StdRng::seed_from_u64(12345);
+    let x = generate_x_with_ld(N, P, 10, &mut rng);
+    let normal = Normal::new(0.0f32, 1.0).unwrap();
+    let y = DMatrix::from_fn(N, 1, |i, _| {
+        CAUSAL.iter().map(|&c| EFFECT * x[(i, c)]).sum::<f32>() + normal.sample(&mut rng)
+    });
+    (x, y)
+}
+
+/// Fit every L with `fit` (L → PIPs), print the table and check that each
+/// finds a causal variant and no other.
+fn sweep(method: &str, mut fit: impl FnMut(usize) -> Result<Vec<f32>>) -> Result<()> {
+    let causal_set: HashSet<usize> = CAUSAL.iter().copied().collect();
+    let mut results = Vec::new();
+    for l in L_VALUES {
+        let (tp, fp, top5) = count_discoveries(&fit(l)?, &causal_set, THRESHOLD);
+        results.push(SimResult { l, tp, fp, top5 });
+    }
+    println!("\n{:=<60}", "");
+    println!("  {method} FP vs L  (n={N}, p={P}, causal={CAUSAL:?}, effect={EFFECT}, noise=1)");
+    println!("{:=<60}", "");
+    print_table(method, &results, THRESHOLD);
+    for r in &results {
+        assert!(
+            r.tp >= 1,
+            "L={}: no causal variant with PIP > {THRESHOLD}",
+            r.l
+        );
+        // unused effects get prior variance 0, so a large L adds no hits
+        assert_eq!(r.fp, 0, "L={}: false positives", r.l);
+    }
+    Ok(())
+}
+
 #[test]
 fn test_cavi_fp_vs_num_components() -> Result<()> {
-    let n = 500;
-    let p = 200;
-    let causal = vec![42, 137];
-    let causal_set: HashSet<usize> = causal.iter().copied().collect();
-    let effect = 0.5f32;
-    let noise_sd = 1.0f32;
-    let threshold = 0.5;
-
-    let mut rng = StdRng::seed_from_u64(12345);
-    let x = generate_x_with_ld(n, p, 10, &mut rng);
-
-    // y = effect * (x_42 + x_137) + noise
-    let normal = Normal::new(0.0f32, noise_sd).unwrap();
-    let mut y_data = vec![0.0f32; n];
-    for i in 0..n {
-        for &c in &causal {
-            y_data[i] += effect * x[(i, c)];
-        }
-        y_data[i] += normal.sample(&mut rng);
-    }
-
-    let device = Device::Cpu;
-    // row-major, as the tensor expects (DMatrix iterates column-major)
-    let x_data: Vec<f64> = x.transpose().iter().map(|&v| v as f64).collect();
-    let x_t = Tensor::from_vec(x_data, (n, p), &device)?.to_dtype(DType::F32)?;
-    let y_data_f64: Vec<f64> = y_data.iter().map(|&v| v as f64).collect();
-    let y_t = Tensor::from_vec(y_data_f64, n, &device)?.to_dtype(DType::F32)?;
-
-    let l_values = [1, 2, 5, 10, 20, 50];
-    let mut results = Vec::new();
-
-    for &l in &l_values {
+    let (x, y) = simulate();
+    let x_t = x.to_tensor(&Device::Cpu)?;
+    let y_t = Tensor::from_slice(y.as_slice(), N, &Device::Cpu)?;
+    sweep("CAVI SuSiE", |l| {
         let params = CaviSusieParams {
             num_components: l,
             max_iter: 200,
             tol: 1e-6,
             prior_variance: 1.0,
-            response: CaviResponse::Individual,
-            prior_weights: None,
-            estimate_prior_variance: true,
+            ..CaviSusieParams::default()
         };
-
-        let result = fit_susie_cavi(&x_t, &y_t, &params)?;
-        let pip_f32: Vec<f32> = result.pip.iter().map(|&v| v as f32).collect();
-        let (tp, fp, top5) = count_discoveries(&pip_f32, &causal_set, threshold);
-        results.push(SimResult { l, tp, fp, top5 });
-    }
-
-    println!("\n{:=<60}", "");
-    println!(
-        "  SuSiE FP vs L  (n={}, p={}, causal={:?}, effect={}, noise={})",
-        n, p, causal, effect, noise_sd
-    );
-    println!("{:=<60}", "");
-    print_table("CAVI SuSiE", &results, threshold);
-
-    // Check: CAVI should produce 0 FP even at large L (proper shrinkage)
-    let max_fp = results.iter().map(|r| r.fp).max().unwrap_or(0);
-    println!("\n  Max FP across all L values: {} (CAVI)", max_fp);
-    for r in &results {
-        assert!(
-            r.tp >= 1,
-            "L={}: no causal variant with PIP > {threshold}",
-            r.l
-        );
-    }
-
-    Ok(())
+        let fit = fit_susie_cavi(&x_t, &y_t, &params)?;
+        Ok(fit.pip.iter().map(|&v| v as f32).collect())
+    })
 }
 
 #[test]
 fn test_rss_cavi_fp_vs_num_components() -> Result<()> {
-    let n = 500;
-    let p = 200;
-    let causal = vec![42, 137];
-    let causal_set: HashSet<usize> = causal.iter().copied().collect();
-    let effect = 0.5f32;
-    let noise_sd = 1.0f32;
-    let threshold = 0.5;
-
-    let mut rng = StdRng::seed_from_u64(12345);
-    let x = generate_x_with_ld(n, p, 10, &mut rng);
-
-    let normal = Normal::new(0.0f32, noise_sd).unwrap();
-    let y = DMatrix::from_fn(n, 1, |i, _| {
-        causal.iter().map(|&c| effect * x[(i, c)]).sum::<f32>() + normal.sample(&mut rng)
-    });
+    let (x, y) = simulate();
     // marginal z-scores of the standardized genotypes
-    let z = x.transpose() * &y / (n as f32).sqrt();
+    let z = x.transpose() * &y / (N as f32).sqrt();
     let rss = RssParams {
-        max_rank: n,
-        lambda: 0.1 / n as f64,
+        max_rank: N,
+        lambda: 0.1 / N as f64,
         ldsc_intercept: false,
     };
-
-    let l_values = [1, 2, 5, 10, 20, 50];
-    let mut results = Vec::new();
-    for &l in &l_values {
+    sweep("CAVI SuSiE-RSS", |l| {
         let fitter = CaviRss {
             params: CaviSusieParams {
                 num_components: l,
                 max_iter: 200,
                 tol: 1e-6,
                 // z-scale: 0.2 of the phenotype variance per effect
-                prior_variance: 0.2 * n as f64,
-                response: CaviResponse::Rss,
-                prior_weights: None,
-                estimate_prior_variance: true,
+                prior_variance: 0.2 * N as f64,
+                ..CaviSusieParams::default()
             },
         };
         let fit = fitter.fit_block(&x, &z, &rss, 0)?;
-        let pip: Vec<f32> = fit.pip.column(0).iter().copied().collect();
-        let (tp, fp, top5) = count_discoveries(&pip, &causal_set, threshold);
-        results.push(SimResult { l, tp, fp, top5 });
-    }
-
-    println!("\n{:=<60}", "");
-    println!(
-        "  SuSiE-RSS FP vs L  (n={}, p={}, causal={:?}, effect={}, noise={})",
-        n, p, causal, effect, noise_sd
-    );
-    println!("{:=<60}", "");
-    print_table("CAVI SuSiE-RSS", &results, threshold);
-    let max_fp = results.iter().map(|r| r.fp).max().unwrap_or(0);
-    println!("\n  Max FP across all L values: {} (CAVI RSS)", max_fp);
-    for r in &results {
-        assert!(
-            r.tp >= 1,
-            "L={}: no causal variant with PIP > {threshold}",
-            r.l
-        );
-    }
-
-    Ok(())
+        Ok(fit.pip.column(0).iter().copied().collect())
+    })
 }
