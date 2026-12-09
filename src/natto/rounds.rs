@@ -2,15 +2,15 @@
 //!
 //! Algorithm 1 of the chickpea paper for 0/1/2 dosages. Each variant is two
 //! binary exposures (cuts `G >= 1` and `G >= 2`); each cut's effect is a Hájek
-//! contrast of potential-outcome means with its own cross-fitted logistic
-//! propensity; the two cuts are merged by ABF weights into one z; a
-//! single-effect softmax selects one variant per round; and the selection
-//! re-enters only the *propensity* models of the other variants, as the
-//! confounder `eta_j = sum_{k != j} alpha_k theta_k G_k`. The outcome is never
-//! residualized.
+//! contrast (AIPW with constant arm regressions) of potential-outcome means with
+//! its own cross-fitted logistic propensity; the two cuts are merged by ABF
+//! weights into one z; a single-effect softmax selects one variant per round;
+//! and the selection re-enters only the *propensity* models of the other
+//! variants, as the confounder `eta_j = sum_{k != j} alpha_k theta_k G_k`. The
+//! outcome is never residualized.
 
 use super::abf::{aggregate, Aggregate};
-use super::ipw::{hajek, z_score, Contrast};
+use super::ipw::{estimate_aipw, z_score, Contrast};
 use super::logistic::{crossfit_propensities, Folds};
 use crate::stats::{credible_set, mean_sd, normalize_log_weights, pip};
 use anyhow::{ensure, Result};
@@ -209,7 +209,11 @@ impl Ctx<'_> {
         let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
             let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
             let e: Vec<f64> = e.iter().map(|v| v.clamp(clip, 1.0 - clip)).collect();
-            Some(hajek(self.y, a, &e))
+            // No arm regressions: the Hájek contrast. A cross-fitted linear ridge
+            // mu_a(W) was benchmarked and rejected (with a nonlinear W -> Y and an
+            // imperfect propensity it inflated null z and doubled false
+            // selections); the slot is kept for a non-parametric learner.
+            Some(estimate_aipw(self.y, a, &e, None))
         });
         let agg = aggregate(&cuts.each_ref().map(Option::as_ref), self.w0);
         VariantFit { agg, cuts }

@@ -1,8 +1,11 @@
-//! Hájek (normalized IPW) contrast of two potential-outcome means, with its
-//! influence function. This is AIPW with each outcome model replaced by the
-//! constant weighted arm mean, so no outcome model is fitted: by Proposition 1
-//! of the chickpea paper the estimate is unbiased whenever the propensity is
-//! correct, whatever (constant) outcome model is used.
+//! AIPW contrast of two potential-outcome means, with its influence function.
+//!
+//! The estimator is the normalized (Hájek-weighted) AIPW: the residual terms
+//! are weighted by `A/e` and `(1-A)/(1-e)` normalized to mean one within each
+//! arm. It is doubly robust: consistent if either the propensity `e` or the
+//! arm regressions `mu_a(W) = E[Y | A = a, W]` are correct. With any constant
+//! `mu_a` it is exactly the Hájek contrast, which by Proposition 1 of the
+//! chickpea paper is unbiased whenever the propensity is correct.
 
 /// Effect estimate of one binary exposure with its influence function.
 #[derive(Debug, Clone)]
@@ -35,41 +38,62 @@ pub fn z_score(theta: f64, var: f64) -> f64 {
     }
 }
 
-/// Hájek contrast `m1 - m0` with `m1 = sum A Y/e / sum A/e` and
-/// `m0 = sum (1-A) Y/(1-e) / sum (1-A)/(1-e)`.
+/// Normalized AIPW contrast `theta = mean(mu1 - mu0) + R1 - R0`, with
+/// `R1 = sum A (Y - mu1)/e / sum A/e` and
+/// `R0 = sum (1-A)(Y - mu0)/(1-e) / sum (1-A)/(1-e)`.
 ///
-/// Influence function (propensity treated as fixed, as under cross-fitting):
-/// `psi_i = (A_i/e_i)(Y_i - m1)/s1 - ((1-A_i)/(1-e_i))(Y_i - m0)/s0`, with
-/// `s1 = mean(A/e)` and `s0 = mean((1-A)/(1-e))`.
-pub fn hajek(y: &[f64], a: &[bool], e: &[f64]) -> Contrast {
+/// Influence function (propensity and arm regressions treated as fixed, as
+/// under cross-fitting), with `s1 = mean(A/e)` and `s0 = mean((1-A)/(1-e))`:
+/// `psi_i = (mu1_i - mu0_i - mean(mu1 - mu0))
+///        + (A_i/e_i)(Y_i - mu1_i - R1)/s1 - ((1-A_i)/(1-e_i))(Y_i - mu0_i - R0)/s0`.
+///
+/// `mu = None` stands for `mu_1 = mu_0 = 0`: the Hájek contrast, computed with
+/// the same floating-point operations as the Hájek formula (identical values,
+/// up to the sign of a zero).
+///
+/// `mu` must be cross-fitted (each sample predicted out of fold), or `psi`,
+/// which treats it as fixed, understates the variance. Both arms must be
+/// non-empty, or `theta` and `psi` are NaN.
+pub fn estimate_aipw(y: &[f64], a: &[bool], e: &[f64], mu: Option<(&[f64], &[f64])>) -> Contrast {
     let n = y.len();
-    let (mut sw1, mut swy1, mut sw0, mut swy0) = (0.0, 0.0, 0.0, 0.0);
+    assert!(a.len() == n && e.len() == n, "y, a and e differ in length");
+    if let Some((mu1, mu0)) = mu {
+        assert!(
+            mu1.len() == n && mu0.len() == n,
+            "arm regressions differ in length from y"
+        );
+    }
+    let mu_at = |i: usize| mu.map_or((0.0, 0.0), |(mu1, mu0)| (mu1[i], mu0[i]));
+    let (mut sw1, mut sr1, mut sw0, mut sr0, mut sum_diff) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for i in 0..n {
+        let (mu1, mu0) = mu_at(i);
+        sum_diff += mu1 - mu0;
         if a[i] {
             let w = 1.0 / e[i];
             sw1 += w;
-            swy1 += w * y[i];
+            sr1 += w * (y[i] - mu1);
         } else {
             let w = 1.0 / (1.0 - e[i]);
             sw0 += w;
-            swy0 += w * y[i];
+            sr0 += w * (y[i] - mu0);
         }
     }
-    let m1 = swy1 / sw1;
-    let m0 = swy0 / sw0;
-    let s1 = sw1 / n as f64;
-    let s0 = sw0 / n as f64;
+    let mean_diff = sum_diff / n as f64;
+    let (r1, r0) = (sr1 / sw1, sr0 / sw0);
+    let (s1, s0) = (sw1 / n as f64, sw0 / n as f64);
     let psi = (0..n)
         .map(|i| {
-            if a[i] {
-                (y[i] - m1) / (e[i] * s1)
+            let (mu1, mu0) = mu_at(i);
+            let resid = if a[i] {
+                (y[i] - mu1 - r1) / (e[i] * s1)
             } else {
-                -(y[i] - m0) / ((1.0 - e[i]) * s0)
-            }
+                -(y[i] - mu0 - r0) / ((1.0 - e[i]) * s0)
+            };
+            (mu1 - mu0 - mean_diff) + resid
         })
         .collect();
     Contrast {
-        theta: m1 - m0,
+        theta: mean_diff + r1 - r0,
         psi,
     }
 }
@@ -82,21 +106,102 @@ mod tests {
     use rand::{RngExt, SeedableRng};
     use rand_distr::{Distribution, StandardNormal};
 
-    #[test]
-    fn recovers_effect_under_known_confounding() {
-        // W -> A, W -> Y; true effect 1. Naive difference is biased; Hájek with
-        // the true propensity is not, and its IJ z is sensible.
-        let mut rng = StdRng::seed_from_u64(7);
-        let n = 20_000;
-        let (mut y, mut a, mut e) = (vec![0.0; n], vec![false; n], vec![0.0; n]);
+    /// Reference Hájek contrast, written out independently: `m1 - m0` with weighted arm means and
+    /// `psi_i = (A_i/e_i)(Y_i - m1)/s1 - ((1-A_i)/(1-e_i))(Y_i - m0)/s0`.
+    fn hajek(y: &[f64], a: &[bool], e: &[f64]) -> (f64, f64, Contrast) {
+        let n = y.len();
+        let (mut sw1, mut swy1, mut sw0, mut swy0) = (0.0, 0.0, 0.0, 0.0);
+        for i in 0..n {
+            if a[i] {
+                let w = 1.0 / e[i];
+                sw1 += w;
+                swy1 += w * y[i];
+            } else {
+                let w = 1.0 / (1.0 - e[i]);
+                sw0 += w;
+                swy0 += w * y[i];
+            }
+        }
+        let (m1, m0) = (swy1 / sw1, swy0 / sw0);
+        let (s1, s0) = (sw1 / n as f64, sw0 / n as f64);
+        let psi = (0..n)
+            .map(|i| {
+                if a[i] {
+                    (y[i] - m1) / (e[i] * s1)
+                } else {
+                    -(y[i] - m0) / ((1.0 - e[i]) * s0)
+                }
+            })
+            .collect();
+        (
+            m1,
+            m0,
+            Contrast {
+                theta: m1 - m0,
+                psi,
+            },
+        )
+    }
+
+    /// W -> A (through `e`) and W -> Y; true effect `effect`. `mu1`, `mu0` are
+    /// the true arm regressions `mu_a(W) = w_to_y W + a effect`.
+    struct Confounded {
+        y: Vec<f64>,
+        a: Vec<bool>,
+        e: Vec<f64>,
+        mu1: Vec<f64>,
+        mu0: Vec<f64>,
+    }
+
+    fn confounded(n: usize, w_to_y: f64, noise_sd: f64, effect: f64, seed: u64) -> Confounded {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut d = Confounded {
+            y: vec![0.0; n],
+            a: vec![false; n],
+            e: vec![0.0; n],
+            mu1: vec![0.0; n],
+            mu0: vec![0.0; n],
+        };
         for i in 0..n {
             let w: f64 = StandardNormal.sample(&mut rng);
-            e[i] = sigmoid(1.2 * w);
-            a[i] = rng.random::<f64>() < e[i];
+            d.e[i] = sigmoid(1.2 * w);
+            d.a[i] = rng.random::<f64>() < d.e[i];
+            d.mu0[i] = w_to_y * w;
+            d.mu1[i] = d.mu0[i] + effect;
             let eps: f64 = StandardNormal.sample(&mut rng);
-            y[i] = 2.0 * w + if a[i] { 1.0 } else { 0.0 } + eps;
+            d.y[i] = if d.a[i] { d.mu1[i] } else { d.mu0[i] } + noise_sd * eps;
         }
-        let c = hajek(&y, &a, &e);
+        d
+    }
+
+    #[test]
+    fn constant_mu_reproduces_hajek() {
+        let d = confounded(2_000, 2.0, 1.0, 1.0, 3);
+        let (m1, m0, h) = hajek(&d.y, &d.a, &d.e);
+        let n = d.y.len();
+        for (c1, c0) in [(m1, m0), (0.3, -1.7), (0.0, 0.0)] {
+            let (mu1, mu0) = (vec![c1; n], vec![c0; n]);
+            let c = estimate_aipw(&d.y, &d.a, &d.e, Some((&mu1, &mu0)));
+            assert!((c.theta - h.theta).abs() < 1e-12, "theta {c1} {c0}");
+            let max_dpsi = c
+                .psi
+                .iter()
+                .zip(&h.psi)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f64::max);
+            assert!(max_dpsi < 1e-12, "psi {c1} {c0}: {max_dpsi}");
+        }
+        // `None` is the Hájek contrast to the last bit
+        let c = estimate_aipw(&d.y, &d.a, &d.e, None);
+        assert_eq!(c.theta, h.theta);
+        assert_eq!(c.psi, h.psi);
+    }
+
+    #[test]
+    fn correct_propensity_constant_mu_is_unbiased() {
+        // Proposition 1: with the true propensity, no outcome regression is needed.
+        let d = confounded(20_000, 2.0, 1.0, 1.0, 7);
+        let c = estimate_aipw(&d.y, &d.a, &d.e, None);
         let se = c.ij_var().sqrt();
         assert!(
             (c.theta - 1.0).abs() < 4.0 * se,
@@ -106,8 +211,39 @@ mod tests {
         );
         assert!(c.psi.iter().sum::<f64>().abs() < 1e-6);
 
-        let naive = hajek(&y, &a, &vec![0.5; n]);
+        let naive = estimate_aipw(&d.y, &d.a, &vec![0.5; d.y.len()], None);
         assert!(naive.theta > 2.0, "naive {}", naive.theta);
+    }
+
+    #[test]
+    fn doubly_robust_under_wrong_propensity() {
+        // W -> A and W -> Y, true effect 1; the propensity used is wrong (0.5),
+        // the arm regressions are right.
+        let d = confounded(20_000, 2.0, 1.0, 1.0, 7);
+        let wrong = vec![0.5; d.y.len()];
+        let c = estimate_aipw(&d.y, &d.a, &wrong, Some((&d.mu1, &d.mu0)));
+        let se = c.ij_var().sqrt();
+        // the residual terms carry the noise: without them se would collapse to 0
+        assert!(se > 1e-3, "se {se}");
+        assert!(
+            (c.theta - 1.0).abs() < 4.0 * se,
+            "theta {} se {}",
+            c.theta,
+            se
+        );
+        // the wrong propensity alone is badly biased
+        let ipw_only = estimate_aipw(&d.y, &d.a, &wrong, None);
+        assert!(ipw_only.theta > 2.0, "ipw only {}", ipw_only.theta);
+    }
+
+    #[test]
+    fn smaller_se_when_w_explains_y() {
+        let d = confounded(5_000, 3.0, 0.5, 1.0, 11);
+        let se = estimate_aipw(&d.y, &d.a, &d.e, Some((&d.mu1, &d.mu0)))
+            .ij_var()
+            .sqrt();
+        let se_hajek = estimate_aipw(&d.y, &d.a, &d.e, None).ij_var().sqrt();
+        assert!(se < 0.5 * se_hajek, "aipw se {se}, hajek se {se_hajek}");
     }
 
     #[test]
@@ -119,7 +255,7 @@ mod tests {
             let n = 500;
             let a: Vec<bool> = (0..n).map(|_| rng.random::<f64>() < 0.3).collect();
             let y: Vec<f64> = (0..n).map(|_| StandardNormal.sample(&mut rng)).collect();
-            let c = hajek(&y, &a, &vec![0.3; n]);
+            let c = estimate_aipw(&y, &a, &vec![0.3; n], None);
             z2 += c.theta * c.theta / c.ij_var();
         }
         let mean_z2 = z2 / reps as f64;
