@@ -12,7 +12,7 @@
 
 use super::abf::{aggregate, Aggregate};
 use super::ipw::{estimate_aipw, z_score, Contrast};
-use super::logistic::{crossfit_propensities, Folds};
+use super::logistic::{crossfit_propensities, round6, CrossFit, FoldDesigns, Folds, LogitParams};
 use crate::stats::{credible_set, mean_sd, normalize_log_weights, pip};
 use anyhow::{ensure, Result};
 use log::{debug, info};
@@ -43,7 +43,13 @@ pub struct NattoParams {
     pub min_arm: usize,
     /// `eta` enters as a factor of at most this many levels (else quantile bins).
     pub max_eta_levels: usize,
+    /// Ridge on the propensity coefficients (all but the intercept).
     pub ridge: f64,
+    /// Newton iterations a propensity fit takes at most.
+    pub propensity_max_iter: usize,
+    /// A propensity fit stops once a Newton step changes the penalized
+    /// log-likelihood by at most this, relative to it.
+    pub propensity_tol: f64,
     pub seed: u64,
     /// Backfitting sweeps after the forward rounds (0 = off, Algorithm 1).
     pub backfit_sweeps: usize,
@@ -61,6 +67,8 @@ impl Default for NattoParams {
             min_arm: 10,
             max_eta_levels: 8,
             ridge: 1e-4,
+            propensity_max_iter: 100,
+            propensity_tol: 1e-8,
             seed: 42,
             backfit_sweeps: 0,
         }
@@ -128,6 +136,16 @@ impl Prediction {
             .map(|(t, g)| t - self.coef[j] * g)
             .collect()
     }
+
+    /// Whether leaving variant `j`'s own term out changes no value at the
+    /// precision the factor coding of `eta` uses (1e-6), so that `eta_j`
+    /// codes, and its propensity designs are, as the full prediction's.
+    fn own_term_vanishes(&self, j: usize, g_j: &[f64]) -> bool {
+        self.total
+            .iter()
+            .zip(g_j)
+            .all(|(&t, g)| round6(t - self.coef[j] * g) == round6(t))
+    }
 }
 
 impl Prediction {
@@ -158,6 +176,9 @@ pub fn exposed(g: f64, cut: usize) -> bool {
     g >= cut as f64 + 0.5
 }
 
+/// One variant's propensity coefficients: per cut, per fold.
+type Starts = [Option<Vec<DVector<f64>>>; NUM_CUTS];
+
 /// The outcome-free part of a fit on one set of samples: dosages, confounders,
 /// folds, usable cuts and propensities. Shared by every trait fitted together.
 struct Shared<'a> {
@@ -167,6 +188,9 @@ struct Shared<'a> {
     cut_ok: Vec<[bool; NUM_CUTS]>,
     cutoff: f64,
     params: &'a NattoParams,
+    /// Each variant's round-1 coefficients (on `[1, W]`): later rounds'
+    /// propensity fits start there, their eta columns at 0.
+    starts: Vec<Starts>,
 }
 
 impl<'a> Shared<'a> {
@@ -186,6 +210,7 @@ impl<'a> Shared<'a> {
             cut_ok,
             cutoff,
             params,
+            starts: Vec::new(),
         }
     }
 
@@ -201,22 +226,40 @@ impl<'a> Shared<'a> {
         })
     }
 
-    /// Cross-fitted propensity of each cut given `W` and the `etas`, clipped.
+    /// The fold designs on `W` and the `etas`.
+    fn designs(&self, etas: &[Vec<f64>]) -> FoldDesigns {
+        FoldDesigns::new(self.w, etas, &self.folds, self.params.max_eta_levels)
+    }
+
+    /// Cross-fitted propensity of each cut on `designs`, clipped, and each
+    /// cut's fold coefficients. Fits start from `starts` (per cut, per fold).
     fn propensities(
         &self,
         arms: &[Option<Vec<bool>>; NUM_CUTS],
-        etas: &[Vec<f64>],
-    ) -> [Option<Vec<f64>>; NUM_CUTS] {
+        starts: Option<&Starts>,
+        designs: &FoldDesigns,
+    ) -> ([Option<Vec<f64>>; NUM_CUTS], Starts) {
         let clip = self.params.clip;
-        crossfit_propensities(
+        let fits = crossfit_propensities(
             arms.each_ref().map(|a| a.as_deref()),
-            self.w,
-            etas,
+            std::array::from_fn(|c| starts.and_then(|s| s[c].as_deref())),
+            designs,
             &self.folds,
-            self.params.max_eta_levels,
-            self.params.ridge,
-        )
-        .map(|e| e.map(|e| e.iter().map(|v| v.clamp(clip, 1.0 - clip)).collect()))
+            &LogitParams {
+                ridge: self.params.ridge,
+                max_iter: self.params.propensity_max_iter,
+                tol: self.params.propensity_tol,
+            },
+        );
+        let mut props: [Option<Vec<f64>>; NUM_CUTS] = Default::default();
+        let mut coefs: Starts = Default::default();
+        for (c, fit) in fits.into_iter().enumerate() {
+            if let Some(CrossFit { e, coef }) = fit {
+                props[c] = Some(e.iter().map(|v| v.clamp(clip, 1.0 - clip)).collect());
+                coefs[c] = Some(coef);
+            }
+        }
+        (props, coefs)
     }
 }
 
@@ -324,16 +367,28 @@ impl Ctx<'_> {
     }
 
     /// Estimate every variant with the given effects' predictions (own term
-    /// left out) as extra propensity confounders.
+    /// left out) as extra propensity confounders. The variants whose own term
+    /// vanishes at the coding's precision share the designs of the full
+    /// predictions, built once.
     fn round(&self, preds: &[&Prediction], prior: &[f64]) -> RoundStats {
         let sh = self.shared;
+        let totals: Vec<Vec<f64>> = preds.iter().map(|pr| pr.total.clone()).collect();
+        let full = sh.designs(&totals);
         let fits: Vec<VariantFit> = (0..sh.g.ncols())
             .into_par_iter()
             .map(|j| {
                 let g_j = sh.col(j);
-                let etas: Vec<Vec<f64>> = preds.iter().map(|pr| pr.without(j, g_j)).collect();
+                let own;
+                let designs = if preds.iter().all(|pr| pr.own_term_vanishes(j, g_j)) {
+                    &full
+                } else {
+                    let etas: Vec<Vec<f64>> = preds.iter().map(|pr| pr.without(j, g_j)).collect();
+                    own = sh.designs(&etas);
+                    &own
+                };
                 let arms = sh.arms(j);
-                self.out.fit(&arms, &sh.propensities(&arms, &etas))
+                let (props, _) = sh.propensities(&arms, sh.starts.get(j), designs);
+                self.out.fit(&arms, &props)
             })
             .collect();
         round_stats(&fits, prior)
@@ -349,20 +404,19 @@ impl Ctx<'_> {
 }
 
 /// Round 1 of every trait: no selections yet, so each variant's propensities
-/// depend on `W` only and are fitted once for all traits.
-fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> Vec<RoundStats> {
-    if outs.is_empty() {
-        return Vec::new();
-    }
+/// depend on `W` only and are fitted once for all traits. Also each variant's
+/// propensity coefficients, which start its later rounds' fits.
+fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<Starts>) {
     let p = shared.g.ncols();
-    let per_variant: Vec<Vec<VariantFit>> = (0..p)
+    let designs = shared.designs(&[]);
+    let (per_variant, starts): (Vec<Vec<VariantFit>>, Vec<Starts>) = (0..p)
         .into_par_iter()
         .map(|j| {
             let arms = shared.arms(j);
-            let props = shared.propensities(&arms, &[]);
-            outs.iter().map(|o| o.fit(&arms, &props)).collect()
+            let (props, coefs) = shared.propensities(&arms, None, &designs);
+            (outs.iter().map(|o| o.fit(&arms, &props)).collect(), coefs)
         })
-        .collect();
+        .unzip();
     let mut by_trait: Vec<Vec<VariantFit>> = outs.iter().map(|_| Vec::with_capacity(p)).collect();
     for fits in per_variant {
         for (t, f) in fits.into_iter().enumerate() {
@@ -370,7 +424,8 @@ fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> Vec<RoundStats> {
         }
     }
     let prior = prior_excluding(p, std::iter::empty());
-    by_trait.iter().map(|f| round_stats(f, &prior)).collect()
+    let stats = by_trait.iter().map(|f| round_stats(f, &prior)).collect();
+    (stats, starts)
 }
 
 /// Which cuts have at least `min_arm` samples in both arms of every training fold.
@@ -444,7 +499,7 @@ pub fn fit_natto_traits(
         n
     );
     validate(g, w, params)?;
-    let shared = Shared::new(g, w, params);
+    let mut shared = Shared::new(g, w, params);
     info!(
         "natto: n={}, p={}, traits={}, cutoff |z|={:.3}, cut1 usable {}, cut2 usable {}",
         n,
@@ -460,7 +515,13 @@ pub fn fit_natto_traits(
         .map(|col| Outcome::new(&col.iter().copied().collect::<Vec<f64>>(), params))
         .collect();
     let ok: Vec<&Outcome> = outs.iter().filter_map(|o| o.as_ref().ok()).collect();
-    let mut firsts = first_rounds(&shared, &ok).into_iter();
+    let (firsts, starts) = if ok.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        first_rounds(&shared, &ok)
+    };
+    shared.starts = starts;
+    let mut firsts = firsts.into_iter();
     let jobs: Vec<Result<(Outcome, RoundStats)>> = outs
         .into_iter()
         .map(|o| o.map(|o| (o, firsts.next().expect("one round per fitted trait"))))
@@ -645,6 +706,14 @@ fn validate(g: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<
         params.max_eta_levels >= 2,
         "max_eta_levels must be at least 2"
     );
+    ensure!(
+        params.propensity_max_iter >= 1,
+        "propensity_max_iter must be at least 1"
+    );
+    ensure!(
+        params.propensity_tol > 0.0,
+        "propensity_tol must be positive"
+    );
     Ok(())
 }
 
@@ -682,6 +751,24 @@ mod tests {
         };
         let e0 = pr.without(0, &[1.0, 0.0]);
         assert_eq!(e0, vec![4.0, 0.0]);
+    }
+
+    #[test]
+    fn a_vanishing_own_term_codes_as_the_full_prediction() {
+        let w = DMatrix::from_fn(40, 1, |i, _| (i % 7) as f64);
+        let g_j: Vec<f64> = (0..40).map(|i| (i % 3) as f64).collect();
+        let total: Vec<f64> = (0..40).map(|i| (i % 5) as f64 * 0.3).collect();
+        let folds = Folds::new(&(0..40).map(|i| i % 2).collect::<Vec<_>>(), 2);
+        let designs = |eta: Vec<f64>| FoldDesigns::new(&w, &[eta], &folds, 8);
+        let full = designs(total.clone());
+        for (coef, vanishes) in [(1e-9, true), (0.3, false)] {
+            let pr = Prediction {
+                coef: vec![coef],
+                total: total.clone(),
+            };
+            assert_eq!(pr.own_term_vanishes(0, &g_j), vanishes);
+            assert_eq!(designs(pr.without(0, &g_j)) == full, vanishes);
+        }
     }
 
     #[test]
@@ -762,9 +849,10 @@ mod tests {
         let shared = Shared::new(&g, &w, &prm);
         let obs: Vec<usize> = (0..600).filter(|i| i % 4 != 0).collect();
         let y_obs: Vec<f64> = obs.iter().map(|&i| y[(i, 2)]).collect();
+        let designs = shared.designs(&[]);
         for j in 0..20 {
             let arms = shared.arms(j);
-            let props = shared.propensities(&arms, &[]);
+            let (props, _) = shared.propensities(&arms, None, &designs);
             for c in 0..NUM_CUTS {
                 let (Some(a), Some(e)) = (&arms[c], &props[c]) else {
                     assert!(first.theta_cut[c][j].is_nan());
