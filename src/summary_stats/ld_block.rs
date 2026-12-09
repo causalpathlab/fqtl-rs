@@ -5,7 +5,9 @@ use nalgebra::DMatrix;
 use rand::seq::index::sample;
 use rand::SeedableRng;
 
-use crate::genomics::coordinates::chr_eq;
+use crate::genomics::annotations::{parse_ensembl_id, Gene, GeneId};
+use crate::genomics::coordinates::{chr_eq, chr_stripped};
+use rustc_hash::FxHashMap as HashMap;
 
 /// An LD block: contiguous range of SNPs
 #[derive(Debug, Clone)]
@@ -376,10 +378,165 @@ fn build_blocks_from_cuts(
     blocks
 }
 
+/// Traits assigned to LD blocks by [`assign_traits`].
+#[derive(Debug, Clone, Default)]
+pub struct TraitAssignment {
+    /// Trait indices of each block, in the order of `blocks`.
+    pub per_block: Vec<Vec<usize>>,
+    /// Traits left out, with the reason.
+    pub skipped: Vec<(usize, String)>,
+}
+
+/// Assign each trait to the LD block holding its gene's TSS.
+///
+/// A trait name matches a gene by Ensembl id (version suffix ignored on both
+/// sides) or by gene name. The TSS goes to the block of the nearest variant on
+/// its chromosome (`chromosomes` and `positions` of every variant, which the
+/// blocks' `snp_start..snp_end` index), so a TSS in a gap between blocks still
+/// lands in one. A trait is skipped when no gene matches, the gene's
+/// chromosome has no variant, its TSS lies outside the genotyped span, or the
+/// nearest variant is in none of `blocks`. Without `genes`, every trait goes
+/// to every block.
+pub fn assign_traits(
+    blocks: &[LdBlock],
+    chromosomes: &[Box<str>],
+    positions: &[u64],
+    trait_names: &[Box<str>],
+    genes: Option<&[Gene]>,
+) -> TraitAssignment {
+    let Some(genes) = genes else {
+        return TraitAssignment {
+            per_block: vec![(0..trait_names.len()).collect(); blocks.len()],
+            skipped: Vec::new(),
+        };
+    };
+    fn unversioned(id: &str) -> &str {
+        parse_ensembl_id(id).unwrap_or(id)
+    }
+    let mut by_name: HashMap<&str, usize> = HashMap::default();
+    for (g, gene) in genes.iter().enumerate() {
+        if let GeneId::Ensembl(id) = &gene.gene_id {
+            by_name.entry(unversioned(id)).or_insert(g);
+        }
+    }
+    for (g, gene) in genes.iter().enumerate() {
+        if let Some(name) = &gene.gene_name {
+            by_name.entry(name).or_insert(g);
+        }
+    }
+    // variants of each chromosome, sorted by position: (position, variant)
+    let mut by_chr: HashMap<&str, Vec<(u64, usize)>> = HashMap::default();
+    for (j, (chr, &pos)) in chromosomes.iter().zip(positions).enumerate() {
+        by_chr.entry(chr_stripped(chr)).or_default().push((pos, j));
+    }
+    for v in by_chr.values_mut() {
+        v.sort_unstable();
+    }
+
+    let mut out = TraitAssignment {
+        per_block: vec![Vec::new(); blocks.len()],
+        skipped: Vec::new(),
+    };
+    for (t, name) in trait_names.iter().enumerate() {
+        let gene = by_name
+            .get(name.as_ref())
+            .or_else(|| by_name.get(unversioned(name)))
+            .map(|&g| &genes[g]);
+        let Some(gene) = gene else {
+            out.skipped.push((t, format!("no gene record for {name}")));
+            continue;
+        };
+        let Some(vars) = by_chr.get(chr_stripped(&gene.chromosome)) else {
+            out.skipped
+                .push((t, format!("no variant on chromosome {}", gene.chromosome)));
+            continue;
+        };
+        let (first, last) = (vars[0].0, vars[vars.len() - 1].0);
+        if gene.tss < first || gene.tss > last {
+            out.skipped.push((
+                t,
+                format!(
+                    "TSS {}:{} outside the genotyped span",
+                    gene.chromosome, gene.tss
+                ),
+            ));
+            continue;
+        }
+        // nearest variant: the one at or after the TSS, or the one before it
+        let i = vars.partition_point(|&(pos, _)| pos < gene.tss);
+        let nearest =
+            if i > 0 && (i == vars.len() || gene.tss - vars[i - 1].0 <= vars[i].0 - gene.tss) {
+                vars[i - 1].1
+            } else {
+                vars[i].1
+            };
+        match blocks
+            .iter()
+            .position(|b| (b.snp_start..b.snp_end).contains(&nearest))
+        {
+            Some(b) => out.per_block[b].push(t),
+            None => out.skipped.push((
+                t,
+                format!("TSS {}:{} in no selected block", gene.chromosome, gene.tss),
+            )),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::genomics::coordinates::Strand;
     use crate::linalg::traits::SampleOps;
+
+    #[test]
+    fn traits_go_to_the_block_of_their_tss() {
+        let positions = vec![100, 200, 300, 1000, 1100, 1200];
+        let block = |i: usize, s: usize, e: usize| LdBlock {
+            block_idx: i,
+            snp_start: s,
+            snp_end: e,
+            chr: "1".into(),
+            bp_start: positions[s],
+            bp_end: positions[e - 1],
+        };
+        let blocks = vec![block(0, 0, 3), block(1, 3, 6)];
+        let chromosomes: Vec<Box<str>> = vec!["1".into(); 6];
+        let gene = |id: &str, name: &str, chr: &str, tss: u64| Gene {
+            gene_id: GeneId::Ensembl(id.into()),
+            gene_name: Some(name.into()),
+            chromosome: chr.into(),
+            tss,
+            strand: Strand::Forward,
+        };
+        let genes = vec![
+            gene("ENSG01.3", "A", "chr1", 250), // in block 0
+            gene("ENSG02", "B", "chr1", 1150),  // in block 1
+            gene("ENSG03", "C", "chr1", 600),   // gap: nearest variant is in block 0
+            gene("ENSG04", "D", "chr2", 150),   // no variant on chr2
+            gene("ENSG05", "E", "chr1", 5000),  // outside the genotyped region
+        ];
+        let names: Vec<Box<str>> = ["ENSG01", "B", "ENSG03.1", "D", "ENSG05", "F"]
+            .iter()
+            .map(|&s| s.into())
+            .collect();
+        let got = assign_traits(
+            &blocks,
+            &chromosomes,
+            &positions,
+            &names,
+            Some(genes.as_slice()),
+        );
+        assert_eq!(got.per_block, vec![vec![0, 2], vec![1]]);
+        let skipped: Vec<usize> = got.skipped.iter().map(|(t, _)| *t).collect();
+        assert_eq!(skipped, vec![3, 4, 5]);
+        assert!(got.skipped[2].1.contains("no gene"), "{:?}", got.skipped);
+
+        let all = assign_traits(&blocks, &chromosomes, &positions, &names, None);
+        assert_eq!(all.per_block, vec![vec![0, 1, 2, 3, 4, 5]; 2]);
+        assert!(all.skipped.is_empty());
+    }
 
     #[test]
     fn test_compute_uniform_ld_blocks() {

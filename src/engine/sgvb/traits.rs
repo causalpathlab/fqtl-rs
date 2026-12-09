@@ -44,15 +44,15 @@ pub trait Prior {
 ///
 /// Used by the local reparameterization trick to avoid sampling in p-space.
 pub trait AnalyticalKL {
-    /// KL(N(mean, diag(var)) || prior), summed over all (p, k) elements.
-    ///
-    /// # Arguments
-    /// * `mean` - Variational mean, shape (p, k)
-    /// * `var` - Variational variance, shape (p, k)
-    ///
-    /// # Returns
-    /// Scalar tensor with the KL divergence
-    fn kl_from_gaussian(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor>;
+    /// KL(N(mean, var) || prior) of each element, shape (p, k) like `mean` and
+    /// `var` (the variational mean and variance).
+    fn kl_elements(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor>;
+
+    /// KL(N(mean, diag(var)) || prior), summed over all (p, k) elements: a
+    /// scalar tensor.
+    fn kl_from_gaussian(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
+        self.kl_elements(mean, var)?.sum_all()
+    }
 }
 
 /// Variational distribution with independent per-variable Bernoulli gates

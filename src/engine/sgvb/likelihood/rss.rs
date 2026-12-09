@@ -82,6 +82,21 @@ impl RssLikelihood {
     pub fn y_tilde(&self) -> &Tensor {
         &self.y_tilde
     }
+
+    /// `(ỹ - Σ_j η_j)²`, shape (S, K, T).
+    fn squared_residuals(&self, etas: &[&Tensor]) -> Result<Tensor> {
+        // Sum all additive components: sparse + intercept [+ polygenic]
+        let mut eta = etas[0].clone();
+        for e in &etas[1..] {
+            eta = eta.broadcast_add(e)?;
+        }
+        eta.broadcast_sub(&self.y_tilde)?.sqr()
+    }
+
+    /// Log-likelihood of each trait column, shape (S, T).
+    pub fn log_likelihood_by_column(&self, etas: &[&Tensor]) -> Result<Tensor> {
+        self.squared_residuals(etas)?.sum(1)? * (-0.5)
+    }
 }
 
 impl BlackBoxLikelihood for RssLikelihood {
@@ -101,13 +116,7 @@ impl BlackBoxLikelihood for RssLikelihood {
     /// # Returns
     /// Log-likelihood values, shape (S,).
     fn log_likelihood(&self, etas: &[&Tensor]) -> Result<Tensor> {
-        // Sum all additive components: sparse + intercept [+ polygenic]
-        let mut eta = etas[0].clone();
-        for e in &etas[1..] {
-            eta = eta.broadcast_add(e)?;
-        }
-        let diff_sq = eta.broadcast_sub(&self.y_tilde)?.sqr()?; // (S, K, T)
-        diff_sq.sum(2)?.sum(1)? * (-0.5) // (S,)
+        self.squared_residuals(etas)?.sum(2)?.sum(1)? * (-0.5) // (S,)
     }
 }
 

@@ -6,7 +6,7 @@
 //!
 //! Run: cargo test --release --test natto_recovery -- --nocapture
 
-use fqtl_rs::natto::{fit_natto, NattoParams};
+use fqtl_rs::natto::{fit_natto, fit_natto_traits, NattoParams};
 use fqtl_rs::simulation::dosage_confounded::{simulate_dosage_confounded, DosageSimParams};
 
 #[test]
@@ -112,6 +112,58 @@ fn natto_backfit_recovers_under_strong_ld() {
     let max_null_pip = (0..g.ncols())
         .filter(|j| !sim.causal.contains(j))
         .map(|j| res.pip[j])
+        .fold(0.0, f64::max);
+    assert!(max_null_pip < 0.5, "max null PIP {max_null_pip}");
+}
+
+/// Several traits on the same genotypes, one with 20% of its values missing at
+/// random: fitted together, each still recovers its causal variants, and the
+/// fully observed copy gives the same result as fitting it alone.
+#[test]
+fn natto_traits_recover_with_missing_values() {
+    use nalgebra::DMatrix;
+    let sim = simulate_dosage_confounded(&DosageSimParams {
+        num_individuals: 3000,
+        num_snps: 40,
+        block_size: 10,
+        num_causal: 3,
+        h2: 0.25,
+        pve_conf: 0.25,
+        fst: 0.15,
+        seed: 12,
+        ..Default::default()
+    })
+    .unwrap();
+    let g = sim.geno.genotypes.map(|x| x as f64);
+    let n = sim.y.len();
+    // trait 1: every 5th sample (shifted by a hash of the index) missing
+    let y = DMatrix::from_fn(n, 2, |i, t| {
+        if t == 1 && (i * 7919) % 5 == 0 {
+            f64::NAN
+        } else {
+            sim.y[i]
+        }
+    });
+    let prm = NattoParams::default();
+    let res = fit_natto_traits(&y, &g, &sim.covar, &prm).unwrap();
+    let alone = fit_natto(&sim.y, &g, &sim.covar, &prm).unwrap();
+    let full = res[0].as_ref().unwrap();
+    assert_eq!(full.pip, alone.pip);
+    assert_eq!(full.credible_sets, alone.credible_sets);
+
+    let masked = res[1].as_ref().unwrap();
+    eprintln!("missing 20%: credible sets {:?}", masked.credible_sets);
+    for &j in &sim.causal {
+        assert!(
+            masked.pip[j] > 0.8,
+            "causal rs{} PIP {}",
+            j + 1,
+            masked.pip[j]
+        );
+    }
+    let max_null_pip = (0..g.ncols())
+        .filter(|j| !sim.causal.contains(j))
+        .map(|j| masked.pip[j])
         .fold(0.0, f64::max);
     assert!(max_null_pip < 0.5, "max null PIP {max_null_pip}");
 }

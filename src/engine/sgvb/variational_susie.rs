@@ -1,7 +1,7 @@
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
-use super::categorical::{kl_categorical_uniform, pip_from_alpha};
+use super::categorical::{kl_categorical_uniform, kl_categorical_uniform_columns, pip_from_alpha};
 use super::traits::VariationalDistribution;
 
 /// Susie (Sum of Single Effects) variational distribution.
@@ -114,6 +114,11 @@ impl SusieVar {
     /// Returns a scalar tensor.
     pub fn kl_categorical(&self, prior_alpha: f64) -> Result<Tensor> {
         kl_categorical_uniform(&self.logits, prior_alpha)
+    }
+
+    /// [`Self::kl_categorical`] of each output column, shape (k).
+    pub fn kl_categorical_columns(&self, prior_alpha: f64) -> Result<Tensor> {
+        kl_categorical_uniform_columns(&self.logits, prior_alpha)
     }
 
     /// Selection probabilities α = softmax(logits, dim=p) for the real features.

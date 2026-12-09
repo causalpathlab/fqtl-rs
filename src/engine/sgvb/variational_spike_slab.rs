@@ -89,6 +89,18 @@ impl IndependentGateVariational for SpikeSlabVar {
     /// KL(Bernoulli(π) || Bernoulli(π₀)) summed over all (p, k).
     /// π₀ = prior_inclusion / p (expected number of inclusions = prior_inclusion * k).
     fn kl_bernoulli(&self, prior_inclusion: f64) -> Result<Tensor> {
+        self.kl_bernoulli_elements(prior_inclusion)?.sum_all()
+    }
+}
+
+impl SpikeSlabVar {
+    /// [`IndependentGateVariational::kl_bernoulli`] of each output column, shape (k).
+    pub fn kl_bernoulli_columns(&self, prior_inclusion: f64) -> Result<Tensor> {
+        self.kl_bernoulli_elements(prior_inclusion)?.sum(0)
+    }
+
+    /// Bernoulli KL of each inclusion gate, shape (p, k).
+    fn kl_bernoulli_elements(&self, prior_inclusion: f64) -> Result<Tensor> {
         let pi = self.inclusion_prob()?;
         let one_minus_pi = (1.0 - &pi)?;
 
@@ -100,7 +112,7 @@ impl IndependentGateVariational for SpikeSlabVar {
         // KL = π(log π - log π₀) + (1-π)(log(1-π) - log(1-π₀))
         let term1 = (&pi * (pi.log()? - log_pi_0)?)?;
         let term2 = (&one_minus_pi * (one_minus_pi.log()? - log_1_minus_pi_0)?)?;
-        (term1 + term2)?.sum_all()
+        term1 + term2
     }
 }
 

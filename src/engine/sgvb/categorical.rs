@@ -7,13 +7,20 @@ use candle_core::{Result, Tensor};
 ///
 /// Shared across SusieVar and BiSusieVar categorical KL computations.
 pub fn kl_categorical_uniform(logits: &Tensor, prior_alpha: f64) -> Result<Tensor> {
+    kl_per_distribution(logits, prior_alpha)?.sum_all()
+}
+
+/// [`kl_categorical_uniform`] of each output column: logits (L, p, k) give (k).
+pub fn kl_categorical_uniform_columns(logits: &Tensor, prior_alpha: f64) -> Result<Tensor> {
+    kl_per_distribution(logits, prior_alpha)?.sum(0)
+}
+
+/// KL of each categorical distribution (softmax over dim 1) from the uniform
+/// prior: logits (L, d, ...) give (L, ...).
+fn kl_per_distribution(logits: &Tensor, prior_alpha: f64) -> Result<Tensor> {
     let log_sm = candle_nn::ops::log_softmax(logits, 1)?;
-    let sm = log_sm.exp()?;
-    let d = sm.dim(1)? as f64;
-    let log_prior = (prior_alpha / d).ln();
-    let neg_entropy = sm.broadcast_mul(&log_sm)?.sum_all()?;
-    let total_distributions = sm.elem_count() as f64 / d;
-    neg_entropy - log_prior * total_distributions
+    let log_prior = (prior_alpha / log_sm.dim(1)? as f64).ln();
+    log_sm.exp()?.broadcast_mul(&log_sm)?.sum(1)? - log_prior
 }
 
 /// Compute posterior inclusion probability from per component selection weights.

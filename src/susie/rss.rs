@@ -2,7 +2,8 @@
 //! high-PIP variants.
 
 use super::sgvb::{
-    run_sgvb_loop, GeneticModel, GeneticModelSpec, PerPriorFitResult, PriorFitResult, SgvbFitParams,
+    column_elbos, run_sgvb_loop, GeneticModel, GeneticModelSpec, PerPriorFitResult, PriorFitResult,
+    SgvbFitParams, Step,
 };
 use crate::engine::candle_core::{DType, Device, Tensor};
 use crate::engine::candle_nn::{AdamW, VarBuilder, VarMap};
@@ -13,7 +14,7 @@ use crate::engine::sgvb::{
 use crate::linalg::dmatrix::{subset_columns, subset_rows};
 use crate::linalg::traits::{ConvertMatOps, MatOps};
 use crate::summary_stats::pipeline::{BlockFitResult, RssParams};
-use crate::summary_stats::rss::RssSvd;
+use crate::summary_stats::rss::{fittable_groups, RssSvd};
 use crate::summary_stats::LdBlock;
 use anyhow::Result;
 use log::info;
@@ -28,7 +29,29 @@ use rustc_hash::FxHashMap;
 ///
 /// Model averaging is performed over the prior_var grid.
 /// When `config.sigma2_inf > 0`, an additional intercept component is included.
+///
+/// Missing z-scores (NaN) are left out: traits observing the same variants are
+/// fitted together on those variants, with one SVD per group, and get zero
+/// results at their missing variants. Traits with fewer than 2 z-scores in the
+/// block get zero results.
 pub fn fit_block_rss(
+    x_block: &DMatrix<f32>,
+    z_block: &DMatrix<f32>,
+    config: &SgvbFitParams,
+    rss: &RssParams,
+    device: &Device,
+) -> Result<PerPriorFitResult> {
+    let (p, k) = z_block.shape();
+    let mut out = PerPriorFitResult::zeros(p, k, config.num_prior_results(), 0.0);
+    for group in fittable_groups(z_block) {
+        let (x_obs, z_obs) = group.subset(x_block, z_block)?;
+        out.add_group(&group, fit_observed(&x_obs, &z_obs, config, rss, device)?);
+    }
+    Ok(out)
+}
+
+/// [`fit_block_rss`] on fully observed z-scores.
+fn fit_observed(
     x_block: &DMatrix<f32>,
     z_block: &DMatrix<f32>,
     config: &SgvbFitParams,
@@ -102,11 +125,11 @@ pub fn fit_block_rss(
 
         let mut optimizer = AdamW::new_lr(varmap.all_vars(), config.learning_rate)?;
 
-        let avg_elbo = run_sgvb_loop(
+        let elbo = run_sgvb_loop(
             &mut optimizer,
             config.num_iterations,
             config.elbo_window,
-            || {
+            |in_window| {
                 let gen_sample =
                     genetic.local_reparam_sample(config.num_sgvb_samples, &x_design)?;
                 let mut samples = vec![gen_sample];
@@ -114,33 +137,31 @@ pub fn fit_block_rss(
                     samples.push(im.forward(config.num_sgvb_samples)?);
                 }
 
+                let column_elbos = if in_window {
+                    let etas: Vec<&Tensor> = samples.iter().map(|s| &s.eta).collect();
+                    column_elbos(
+                        &genetic,
+                        config.prior_alpha,
+                        || rss_lik.log_likelihood_by_column(&etas),
+                        intercept_model.as_ref(),
+                    )?
+                } else {
+                    None
+                };
                 let loss = samples_local_reparam_loss(&samples, &rss_lik, 1.0)?;
                 let kl_cat = genetic.kl_selection(config.prior_alpha)?;
-                Ok((loss + kl_cat)?)
+                Ok(Step {
+                    loss: (loss + kl_cat)?,
+                    column_elbos,
+                })
             },
         )?;
 
-        let (pip_tensor, eff_mean_tensor, eff_std_tensor) = genetic.extract_results()?;
-        let pip: DMatrix<f32> = <DMatrix<f32> as ConvertMatOps>::from_tensor(&pip_tensor)?;
-        let eff_mean: DMatrix<f32> =
-            <DMatrix<f32> as ConvertMatOps>::from_tensor(&eff_mean_tensor)?;
-        let eff_std: DMatrix<f32> = <DMatrix<f32> as ConvertMatOps>::from_tensor(&eff_std_tensor)?;
-
-        info!("  {}, avg_elbo={:.2}", label, avg_elbo);
-        results.push((avg_elbo, pip, eff_mean, eff_std));
+        info!("  {}, avg_elbo={:.2}", label, elbo.total);
+        results.push(PriorFitResult::new(&genetic, elbo, k)?);
     }
 
-    let elbos: Vec<f32> = results.iter().map(|(e, _, _, _)| *e).collect();
-    let pips: Vec<DMatrix<f32>> = results.iter().map(|(_, p, _, _)| p.clone()).collect();
-    let effects: Vec<DMatrix<f32>> = results.iter().map(|(_, _, e, _)| e.clone()).collect();
-    let stds: Vec<DMatrix<f32>> = results.iter().map(|(_, _, _, s)| s.clone()).collect();
-
-    Ok(PerPriorFitResult {
-        per_prior_elbos: elbos,
-        per_prior_pips: pips,
-        per_prior_effects: effects,
-        per_prior_stds: stds,
-    })
+    Ok(PerPriorFitResult { fits: results })
 }
 
 /// Find the elbow/knee point in sorted (descending) candidates.
@@ -322,4 +343,50 @@ pub fn refine_high_pip_variants(
     }
 
     Ok(globally_averaged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::prelude::*;
+    use rand_distr::StandardNormal;
+
+    #[test]
+    fn missing_z_are_left_out_of_each_trait() {
+        let (n, p) = (300, 15);
+        let mut rng = StdRng::seed_from_u64(4);
+        let mut x = DMatrix::<f32>::from_fn(n, p, |_, _| rng.sample(StandardNormal));
+        x.scale_columns_inplace();
+        let y = DMatrix::<f32>::from_fn(n, 3, |i, _| {
+            0.4 * x[(i, 6)] + rng.sample::<f32, _>(StandardNormal)
+        });
+        let mut z = x.transpose() * &y / (n as f32).sqrt();
+        let missing = [1, 9];
+        for &j in &missing {
+            z[(j, 1)] = f32::NAN;
+        }
+        z.column_mut(2).fill(f32::NAN);
+        let config = SgvbFitParams {
+            num_components: 2,
+            num_iterations: 300,
+            prior_vars: vec![0.01, 0.5],
+            ..Default::default()
+        };
+        let rss = RssParams {
+            max_rank: 15,
+            lambda: 0.1,
+            ldsc_intercept: false,
+        };
+        let res = fit_block_rss(&x, &z, &config, &rss, &Device::Cpu).unwrap();
+        assert_eq!(res.fits[0].column_elbos.len(), 3);
+        let best = res.best_result();
+        assert!(best.pip.iter().all(|v| v.is_finite()));
+        for t in 0..2 {
+            assert_eq!(best.pip.column(t).iamax(), 6, "trait {t}");
+        }
+        for &j in &missing {
+            assert_eq!(best.pip[(j, 1)], 0.0);
+        }
+        assert!(best.pip.column(2).iter().all(|&v| v == 0.0));
+    }
 }
