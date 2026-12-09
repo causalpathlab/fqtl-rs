@@ -1,11 +1,11 @@
 //! Argument groups shared by the commands, and their conversion into library settings.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::Device;
 use fqtl_rs::genomics::annotations::{read_bed_annotations, read_gtf};
 use fqtl_rs::io::genotype::GenotypeMatrix;
-use fqtl_rs::io::text::read_lines_of_words;
+use fqtl_rs::io::text::{read_lines_of_words, read_lines_of_words_delim};
 use fqtl_rs::summary_stats::pipeline::{parse_prior_vars, GenotypeInputParams, LdBlockInputParams};
 use fqtl_rs::summary_stats::{assign_traits, LdBlock, LdBlockParams, TraitAssignment};
 use fqtl_rs::susie::{ModelType, PriorType, SgvbFitParams};
@@ -482,10 +482,19 @@ impl GeneArgs {
     ) -> Result<TraitAssignment> {
         let genes = match self.genes.as_deref() {
             None => None,
-            Some(path) if path.ends_with(".bed") || path.ends_with(".bed.gz") => {
-                Some(read_bed_annotations(path, chromosome, 0)?.genes)
+            Some(path) => {
+                let genes = if path.ends_with(".bed") || path.ends_with(".bed.gz") {
+                    read_bed_annotations(path, chromosome, 0)?.genes
+                } else {
+                    read_gtf(path, chromosome, None, None, 0)?.genes
+                };
+                ensure!(
+                    !genes.is_empty(),
+                    "--genes {path}: no genes read{} (BED files must end in .bed or .bed.gz)",
+                    chromosome.map_or(String::new(), |c| format!(" on chromosome {c}"))
+                );
+                Some(genes)
             }
-            Some(path) => Some(read_gtf(path, chromosome, None, None, 0)?.genes),
         };
         let out = assign_traits(
             blocks,
@@ -499,6 +508,10 @@ impl GeneArgs {
         }
         if genes.is_some() {
             let placed: usize = out.per_block.iter().map(Vec::len).sum();
+            ensure!(
+                placed > 0,
+                "--genes: no trait matched a gene in the LD blocks (traits match by Ensembl id or gene name)"
+            );
             info!(
                 "--genes: {placed} of {} traits placed in {} blocks",
                 names.len(),
@@ -666,20 +679,32 @@ struct IdTable {
     rows: HashMap<Box<str>, Vec<f64>>,
 }
 
-/// Read a table with a header whose first column is the individual id.
+/// Read a table with a header whose first column is the individual id. A
+/// tab-separated table keeps empty cells (missing values) in place; a table
+/// without tabs is split on whitespace. Every row must have one cell per column.
 fn read_id_table(path: &str) -> Result<IdTable> {
-    let tab = read_lines_of_words(path, 0)?;
+    let tab = read_lines_of_words_delim(path, &['\t'][..], 0)?;
+    let tab = if tab.header.len() > 1 {
+        tab
+    } else {
+        read_lines_of_words(path, 0)?
+    };
     let names: Vec<Box<str>> = tab.header.iter().skip(1).cloned().collect();
     let mut rows = HashMap::default();
     let mut bad = 0usize;
     for line in tab.lines {
-        if line.is_empty() {
+        if line.iter().all(|c| c.is_empty()) {
             continue;
         }
-        if line.len() > names.len() + 1 {
-            bail!("{path}: row '{}' has more cells than the header", line[0]);
+        if line.len() != names.len() + 1 {
+            bail!(
+                "{path}: row '{}' has {} cells, the header {}",
+                line[0],
+                line.len(),
+                names.len() + 1
+            );
         }
-        let mut vals: Vec<f64> = line[1..]
+        let vals: Vec<f64> = line[1..]
             .iter()
             .map(|v| {
                 v.parse::<f64>().unwrap_or_else(|_| {
@@ -688,8 +713,6 @@ fn read_id_table(path: &str) -> Result<IdTable> {
                 })
             })
             .collect();
-        // a short row is missing its last cells
-        vals.resize(names.len(), f64::NAN);
         if rows.insert(line[0].clone(), vals).is_some() {
             bail!("duplicate id '{}' in {}", line[0], path);
         }
@@ -756,6 +779,32 @@ mod tests {
         assert!(got.y[(2, 0)].is_nan());
         assert_eq!(got.y[(2, 1)], 3.0);
         assert_eq!(got.w.as_slice(), &[0.6, 0.1, 0.2]);
+    }
+
+    #[test]
+    fn an_empty_cell_is_missing_in_its_own_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let pheno = table(&dir, "p.tsv", "id\ta\tb\ni1\t\t3\ni2\t1\t2\n");
+        let args = PhenotypeArgs {
+            pheno,
+            pheno_cols: vec![],
+            covar: None,
+        };
+        let got = args.read(&geno(&["i1", "i2"])).unwrap();
+        assert!(got.y[(0, 0)].is_nan());
+        assert_eq!(got.y[(0, 1)], 3.0);
+    }
+
+    #[test]
+    fn a_row_with_too_few_cells_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let pheno = table(&dir, "p.tsv", "id a b\ni1 3\n");
+        let args = PhenotypeArgs {
+            pheno,
+            pheno_cols: vec![],
+            covar: None,
+        };
+        assert!(args.read(&geno(&["i1"])).is_err());
     }
 
     #[test]

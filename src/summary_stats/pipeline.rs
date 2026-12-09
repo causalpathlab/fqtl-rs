@@ -478,7 +478,7 @@ pub fn run_blocks<F: RssBlockFitter>(
         &input.blocks,
         &input.zscores,
         &input.geno,
-        t,
+        &input.trait_names,
     );
     Ok(block_results)
 }
@@ -546,13 +546,16 @@ pub fn write_sumstat_output(
 
 // ── Helper functions ────────────────────────────────────────────────────────
 
+/// Log the variants of each block with PIP >= 0.7 (at most 5 per block), by
+/// trait name.
 pub fn report_top_hits(
     results: &[(usize, BlockFitResult)],
     blocks: &[LdBlock],
     zscores: &DMatrix<f32>,
     geno: &GenotypeMatrix,
-    t: usize,
+    trait_names: &[Box<str>],
 ) {
+    let t = trait_names.len();
     for (block_idx, result) in results {
         let block = &blocks[*block_idx];
         let block_m = block.num_snps();
@@ -575,7 +578,7 @@ pub fn report_top_hits(
                 let eff = result.effect_mean[(snp_j, trait_k)];
                 info!(
                     "  ** {}: trait={}, pip={:.4}, z={:.2}, effect={:.4}",
-                    snp_id, trait_k, pip, z, eff,
+                    snp_id, trait_names[trait_k], pip, z, eff,
                 );
             }
             if hits.len() > 5 {

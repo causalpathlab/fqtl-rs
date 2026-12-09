@@ -7,10 +7,10 @@ use clap::{Args, ValueEnum};
 use log::{info, warn};
 use nalgebra::{DMatrix, DVector};
 use rust_htslib::tpool::ThreadPool;
-use std::sync::Mutex;
 
 use fqtl_rs::io::results::{write_parameters, write_variant_results, VariantRow};
 use fqtl_rs::linalg::dmatrix::subset_columns;
+use fqtl_rs::linalg::traits::MatOps;
 use fqtl_rs::stats::{is_degenerate, mean_sd, standardize};
 use fqtl_rs::summary_stats::pipeline::{
     block_genotypes, filter_individuals, fit_blocks_with, read_genotypes, select_ld_blocks,
@@ -93,6 +93,8 @@ pub struct FitSusieArgs {
 struct BlockTraits {
     /// Trait indices; the result columns follow this order.
     traits: Vec<usize>,
+    /// Marginal z-scores, shape (block variants, traits).
+    z: DMatrix<f32>,
     fit: BlockFitResult,
 }
 
@@ -132,7 +134,11 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
     for traits in &mut assigned.per_block {
         traits.retain(|t| !skipped.iter().any(|(s, _)| s == t));
     }
-    skipped.append(&mut assigned.skipped);
+    for (t, why) in assigned.skipped {
+        if !skipped.iter().any(|(s, _)| *s == t) {
+            skipped.push((t, why));
+        }
+    }
     let per_block = &assigned.per_block;
 
     // ── fit ─────────────────────────────────────────────────────────────
@@ -147,24 +153,14 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
         args.algorithm, args.model.num_components, prior_vars, num_jobs
     );
 
-    // Marginal z-scores of each block's traits, from its standardized genotypes.
-    let z_marginal = Mutex::new(DMatrix::<f32>::from_element(
-        geno.num_snps(),
-        names.len(),
-        f32::NAN,
-    ));
-    let add_marginal_z = |x_block: &DMatrix<f32>, block_idx: usize| {
-        let block = &blocks[block_idx];
-        let z_block: Vec<(usize, Vec<f32>)> = per_block[block_idx]
-            .iter()
-            .map(|&t| (t, marginal_z(x_block, &y.column(t).into_owned())))
-            .collect();
-        let mut z = z_marginal.lock().expect("z_marginal lock");
-        for (t, zt) in z_block {
-            for (j, v) in zt.into_iter().enumerate() {
-                z[(block.snp_start + j, t)] = v;
-            }
+    // Marginal z-scores of a block's traits (variants × traits), from its
+    // standardized genotypes.
+    let block_z = |x_block: &DMatrix<f32>, traits: &[usize]| {
+        let mut z = DMatrix::<f32>::zeros(x_block.ncols(), traits.len());
+        for (c, &t) in traits.iter().enumerate() {
+            z.set_column(c, &marginal_z(x_block, &y.column(t).into_owned()));
         }
+        z
     };
     let sgvb_config = args.sgvb.to_params(
         &args.model,
@@ -173,10 +169,19 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
         0,
         args.rng.seed,
     );
+    // a skipped (under 10 variants) or failed block: zero results, but its
+    // marginal z-scores are still reported
     let zeros = |block_idx: usize, block: &LdBlock, avg_elbo: f32| {
-        let k = per_block[block_idx].len();
+        let traits = &per_block[block_idx];
+        let k = traits.len();
+        let z = if k == 0 {
+            DMatrix::zeros(block.num_snps(), 0)
+        } else {
+            block_z(&block_genotypes(&geno, block), traits)
+        };
         BlockTraits {
-            traits: per_block[block_idx].clone(),
+            traits: traits.clone(),
+            z,
             fit: BlockFitResult {
                 pip: DMatrix::zeros(block.num_snps(), k),
                 effect_mean: DMatrix::zeros(block.num_snps(), k),
@@ -197,7 +202,7 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
                 return Ok(zeros(block_idx, block, 0.0));
             }
             let x_block = block_genotypes(&geno, block);
-            add_marginal_z(&x_block, block_idx);
+            let z = block_z(&x_block, traits);
             let y_block = subset_columns(&y, traits.iter().copied())?;
             let fit = if cavi {
                 fit_block_cavi(
@@ -221,35 +226,28 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
             };
             Ok(BlockTraits {
                 traits: traits.clone(),
+                z,
                 fit,
             })
         },
     )?;
 
     // ── output ──────────────────────────────────────────────────────────
-    // fit_blocks_with skips blocks under 10 variants; their z-scores are filled in here.
-    for (b, block) in blocks.iter().enumerate() {
-        if block.num_snps() < 10 && !per_block[b].is_empty() {
-            add_marginal_z(&block_genotypes(&geno, block), b);
-        }
-    }
-    let z_marginal = z_marginal.into_inner().expect("z_marginal lock");
-
     let mut rows: Vec<VariantRow> = Vec::new();
     for (block_idx, res) in &results {
         let block = &blocks[*block_idx];
         let trait_names: Vec<&str> = res.traits.iter().map(|&t| names[t].as_ref()).collect();
         log_top_hits(block, &trait_names, &res.fit.pip, &geno);
-        for (c, &t) in res.traits.iter().enumerate() {
-            for j in 0..block.num_snps() {
-                let snp_idx = block.snp_start + j;
+        // by position, then trait, so the file stays sorted for tabix
+        for j in 0..block.num_snps() {
+            for (c, &t) in res.traits.iter().enumerate() {
                 rows.push(VariantRow {
-                    snp_idx,
+                    snp_idx: block.snp_start + j,
                     labels: vec![names[t].clone()],
                     pip: res.fit.pip[(j, c)],
                     effect_mean: res.fit.effect_mean[(j, c)],
                     effect_std: res.fit.effect_std[(j, c)],
-                    z_marginal: z_marginal[(snp_idx, t)],
+                    z_marginal: res.z[(j, c)],
                 });
             }
         }
@@ -310,8 +308,8 @@ fn residual_phenotypes(y: &DMatrix<f64>, w: &DMatrix<f64>) -> (DMatrix<f32>, Vec
 }
 
 /// Marginal z-scores of one trait `y` (NaN = missing) on the block's variants,
-/// computed on its observed rows.
-fn marginal_z(x_block: &DMatrix<f32>, y: &DVector<f32>) -> Vec<f32> {
+/// computed on its observed rows (genotypes re-standardized there).
+fn marginal_z(x_block: &DMatrix<f32>, y: &DVector<f32>) -> DVector<f32> {
     let obs: Vec<usize> = (0..y.len()).filter(|&i| !y[i].is_nan()).collect();
     let (x, y) = if obs.len() == y.len() {
         (
@@ -319,13 +317,12 @@ fn marginal_z(x_block: &DMatrix<f32>, y: &DVector<f32>) -> Vec<f32> {
             DMatrix::from_column_slice(y.len(), 1, y.as_slice()),
         )
     } else {
-        (
-            DMatrix::from_fn(obs.len(), x_block.ncols(), |r, j| x_block[(obs[r], j)]),
-            DMatrix::from_fn(obs.len(), 1, |r, _| y[obs[r]]),
-        )
+        let mut x = DMatrix::from_fn(obs.len(), x_block.ncols(), |r, j| x_block[(obs[r], j)]);
+        x.scale_columns_inplace();
+        (x, DMatrix::from_fn(obs.len(), 1, |r, _| y[obs[r]]))
     };
     let yty = compute_yty_diagonal(&y);
-    let mut z = vec![0.0f32; x.ncols()];
+    let mut z = DVector::<f32>::zeros(x.ncols());
     for rec in compute_block_sumstats(&x, &y, &yty, 0) {
         z[rec.snp_idx] = rec.z;
     }

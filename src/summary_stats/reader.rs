@@ -19,6 +19,9 @@ struct SumstatColumns {
     a1: Option<usize>,
     a2: Option<usize>,
     trait_idx: Option<usize>,
+    /// The trait column holds column indices (`trait_idx`, `phenotype_idx`)
+    /// rather than names (`trait`).
+    trait_is_index: bool,
     n: Option<usize>,
     z: usize,
 }
@@ -33,6 +36,7 @@ const DEFAULT_COLS: SumstatColumns = SumstatColumns {
     a1: Some(4),
     a2: Some(5),
     trait_idx: Some(6),
+    trait_is_index: true,
     n: Some(7),
     z: 10,
 };
@@ -47,6 +51,7 @@ const LEGACY_COLS: SumstatColumns = SumstatColumns {
     a1: None,
     a2: None,
     trait_idx: Some(4),
+    trait_is_index: true,
     n: Some(5),
     z: 8,
 };
@@ -78,6 +83,7 @@ fn parse_header(header: &str) -> Option<SumstatColumns> {
         a1: find(&["a1", "ea", "effect_allele", "alt"]),
         a2: find(&["a2", "nea", "non_effect_allele", "other_allele", "ref"]),
         trait_idx: find(&["trait_idx", "trait", "phenotype_idx"]),
+        trait_is_index: find(&["trait_idx", "phenotype_idx"]).is_some(),
         n: find(&["n", "sample_size", "nobs"]),
         z,
     })
@@ -88,8 +94,8 @@ pub struct SumstatZscores {
     /// Shape (reference variants × traits); NaN where a variant has no usable
     /// record for a trait.
     pub zscores: DMatrix<f32>,
-    /// Trait names: the trait column's values. When they are all integers they
-    /// are column indices (names "0", "1", ...); otherwise names, in order of
+    /// Trait names. A `trait_idx` (or `phenotype_idx`) column holds column
+    /// indices, named "0", "1", ...; a `trait` column holds names, in order of
     /// first appearance. One trait "0" without a trait column.
     pub trait_names: Vec<Box<str>>,
     pub median_n: u64,
@@ -266,15 +272,23 @@ pub fn read_sumstat_zscores_with_n(
         sample_sizes.push(n);
     }
 
-    // integer keys are column indices; otherwise keys are names
-    let indices: Option<Vec<usize>> = trait_keys.iter().map(|k| k.parse().ok()).collect();
+    // keys of an index column (or the "0" of no trait column) that are all
+    // integers are column indices; otherwise keys are names
+    let as_index = cols
+        .as_ref()
+        .is_none_or(|c| c.trait_is_index || c.trait_idx.is_none());
+    let indices: Option<Vec<usize>> = if as_index {
+        trait_keys.iter().map(|k| k.parse().ok()).collect()
+    } else {
+        None
+    };
     let (trait_names, column): (Vec<Box<str>>, Vec<usize>) = match indices {
         Some(idx) if !idx.is_empty() => {
             let num = idx.iter().max().map_or(1, |m| m + 1);
             ((0..num).map(|t| t.to_string().into()).collect(), idx)
         }
-        Some(_) => (vec!["0".into()], vec![]),
-        None => (trait_keys.clone(), (0..trait_keys.len()).collect()),
+        None if !trait_keys.is_empty() => (trait_keys.clone(), (0..trait_keys.len()).collect()),
+        _ => (vec!["0".into()], vec![]),
     };
     let num_traits = trait_names.len();
 
@@ -363,6 +377,20 @@ mod tests {
         assert_eq!(ss.zscores[(0, 1)], 4.0);
         assert_eq!(ss.zscores[(1, 0)], -2.0);
         assert!(ss.zscores[(1, 1)].is_nan());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn integer_ids_under_a_trait_header_are_names() {
+        let path = write_bgzf(&[
+            "#chr\tstart\tend\tsnp_id\ttrait\tn\tbeta\tse\tz\tpvalue",
+            "chr1\t99\t100\trs1\t7157\t100\t0.1\t0.05\t2.0\t0.05",
+            "chr1\t99\t100\trs1\t672\t100\t0.2\t0.05\t4.0\t0.001",
+        ]);
+        let ref_snp_ids: Vec<Box<str>> = vec![Box::from("rs1")];
+        let ss = read_sumstat_zscores_with_n(&path, &ref_snp_ids, &[], &[], &[], &[]).unwrap();
+        assert_eq!(ss.trait_names, vec![Box::from("7157"), Box::from("672")]);
+        assert_eq!(ss.zscores.ncols(), 2);
         let _ = std::fs::remove_file(&path);
     }
 

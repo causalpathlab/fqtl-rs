@@ -172,11 +172,7 @@ struct Shared<'a> {
 impl<'a> Shared<'a> {
     fn new(g: &'a DMatrix<f64>, w: &'a DMatrix<f64>, params: &'a NattoParams) -> Self {
         let (n, p) = g.shape();
-        let cutoff = params.cutoff.unwrap_or_else(|| {
-            Normal::new(0.0, 1.0)
-                .expect("standard normal")
-                .inverse_cdf(1.0 - 0.05 / (2.0 * p as f64))
-        });
+        let cutoff = params.cutoff.unwrap_or_else(|| bonferroni_cutoff(p));
         let mut label: Vec<usize> = (0..n).map(|i| i % params.num_folds).collect();
         label.shuffle(&mut StdRng::seed_from_u64(params.seed));
         let folds = Folds::new(&label, params.num_folds);
@@ -222,6 +218,14 @@ impl<'a> Shared<'a> {
         )
         .map(|e| e.map(|e| e.iter().map(|v| v.clamp(clip, 1.0 - clip)).collect()))
     }
+}
+
+/// The default stopping cutoff on |z|: Bonferroni at level 0.05 over
+/// `num_tests` variants, `qnorm(1 - 0.05 / (2 num_tests))`.
+pub fn bonferroni_cutoff(num_tests: usize) -> f64 {
+    Normal::new(0.0, 1.0)
+        .expect("standard normal")
+        .inverse_cdf(1.0 - 0.05 / (2.0 * num_tests as f64))
 }
 
 /// Variant `j`'s dosages (column-major: one contiguous slice).

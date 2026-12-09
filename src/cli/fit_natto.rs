@@ -5,7 +5,7 @@ use fqtl_rs::io::parquet::{write_table, Column};
 use fqtl_rs::io::plink::BedReader;
 use fqtl_rs::io::results::{write_parameters, write_variant_results, VariantRow};
 use fqtl_rs::linalg::dmatrix::subset_columns;
-use fqtl_rs::natto::rounds::NUM_CUTS;
+use fqtl_rs::natto::rounds::{bonferroni_cutoff, NUM_CUTS};
 use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
 use fqtl_rs::summary_stats::pipeline::{
     filter_individuals, read_genotypes, select_ld_blocks, GenotypeInputParams,
@@ -85,7 +85,10 @@ pub struct FitNattoArgs {
     #[arg(
         long,
         help_heading = "NATTO",
-        help = "Stopping cutoff on |z| (default: Bonferroni, qnorm(1 - 0.05/(2p)))"
+        help = "Stopping cutoff on |z| (default: Bonferroni, qnorm(1 - 0.05/(2p)))",
+        long_help = "Stopping cutoff on |z|. Default: Bonferroni, qnorm(1 - 0.05/(2p)), where p\n\
+                     is the number of variants each trait is tested at: all variants, or with\n\
+                     --genes the variants of the trait's block."
     )]
     pub cutoff: Option<f64>,
 
@@ -180,7 +183,11 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
         num_folds: args.num_folds,
         coverage: args.coverage,
         clip: args.clip,
-        cutoff: args.cutoff,
+        // Bonferroni over every variant a trait is tested at: its own block
+        // with --genes, else every block
+        cutoff: args
+            .cutoff
+            .or_else(|| args.genes.genes.is_none().then(|| bonferroni_cutoff(p))),
         prior_sd_ratio: args.prior_sd_ratio,
         min_arm: args.min_arm,
         max_eta_levels: args.max_eta_levels,
@@ -211,10 +218,13 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
                     trait_idx: t,
                     res,
                 }),
-                Err(e) => {
+                // reported once per trait: without --genes a trait that cannot
+                // be fitted fails the same way in every block
+                Err(e) if !skipped.iter().any(|(s, _)| *s == t) => {
                     warn!("trait {} in block {b}: {e}; not fitted", names[t]);
                     skipped.push((t, format!("block {b}: {e}")));
                 }
+                Err(_) => {}
             }
         }
     }
@@ -222,18 +232,20 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
     // ── output ──────────────────────────────────────────────────────────
     let out = &args.run.output;
     let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
+    // by position, then trait, so the file stays sorted for tabix
     let mut rows: Vec<VariantRow> = Vec::new();
-    for f in &fits {
-        let block = &blocks[f.block];
-        let (res, last) = (&f.res, f.res.last());
-        rows.extend((0..block.num_snps()).map(|j| VariantRow {
-            snp_idx: block.snp_start + j,
-            labels: vec![names[f.trait_idx].clone()],
-            pip: res.pip[j] as f32,
-            effect_mean: last.theta[j] as f32,
-            effect_std: last.se[j] as f32,
-            z_marginal: res.first().z_wald[j] as f32,
-        }));
+    for block_fits in fits.chunk_by(|a, b| a.block == b.block) {
+        let block = &blocks[block_fits[0].block];
+        for j in 0..block.num_snps() {
+            rows.extend(block_fits.iter().map(|f| VariantRow {
+                snp_idx: block.snp_start + j,
+                labels: vec![names[f.trait_idx].clone()],
+                pip: f.res.pip[j] as f32,
+                effect_mean: f.res.last().theta[j] as f32,
+                effect_std: f.res.last().se[j] as f32,
+                z_marginal: f.res.first().z_wald[j] as f32,
+            }));
+        }
     }
     write_variant_results(
         &format!("{out}.variants.bed.gz"),

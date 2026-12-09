@@ -7,6 +7,11 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::Device;
 use log::info;
+use nalgebra::DMatrix;
+use std::borrow::Cow;
+
+use fqtl_rs::linalg::dmatrix::subset_columns;
+use fqtl_rs::summary_stats::rss::ObservedGroup;
 
 use fqtl_rs::summary_stats::pipeline::{
     block_genotypes, estimate_adaptive_prior_vars, fit_blocks, fit_blocks_with, read_sumstat_input,
@@ -415,7 +420,13 @@ fn fit_sgvb(
         .map(|(idx, d)| (*idx, d.best_result()))
         .collect();
 
-    report_top_hits(&results, &input.blocks, &input.zscores, &input.geno, t);
+    report_top_hits(
+        &results,
+        &input.blocks,
+        &input.zscores,
+        &input.geno,
+        &input.trait_names,
+    );
 
     let results = if args.refine {
         refine_high_pip_variants(
@@ -553,16 +564,26 @@ fn fit_prs(
     );
 
     let results = fit_blocks(&input.blocks, t, run.num_jobs, |block_idx, block| {
+        // only the traits with z-scores in this block (all, without --genes)
+        let z_block = input.zscores.rows(block.snp_start, block.num_snps());
+        let traits: Vec<usize> = (0..t)
+            .filter(|&k| z_block.column(k).iter().any(|z| !z.is_nan()))
+            .collect();
+        let y = if traits.len() == t {
+            Cow::Borrowed(&yhat)
+        } else {
+            Cow::Owned(subset_columns(&yhat, traits.iter().copied())?)
+        };
         let x_block = block_genotypes(&input.geno, block);
-        match algo {
+        let fit = match algo {
             RssAlgorithm::Cavi => fit_block_cavi(
                 &x_block,
-                &yhat,
+                &y,
                 run.num_components,
                 num_iterations,
                 args.tol,
                 prior_vars,
-            ),
+            )?,
             _ => {
                 let config = SgvbFitParams {
                     batch_size: args
@@ -572,12 +593,36 @@ fn fit_prs(
                     seed: run.seed.wrapping_add(block_idx as u64),
                     ..sgvb_config.clone()
                 };
-                fit_block_sgvb(&x_block, &yhat, None, &config, device)
+                fit_block_sgvb(&x_block, &y, None, &config, device)?
             }
+        };
+        if traits.len() == t {
+            return Ok(fit);
         }
+        // back to every trait's column; the others stay zero
+        let group = ObservedGroup {
+            rows: (0..block.num_snps()).collect(),
+            cols: traits,
+        };
+        let mut full = BlockFitResult {
+            pip: DMatrix::zeros(block.num_snps(), t),
+            effect_mean: DMatrix::zeros(block.num_snps(), t),
+            effect_std: DMatrix::zeros(block.num_snps(), t),
+            avg_elbo: fit.avg_elbo,
+        };
+        group.scatter(&fit.pip, &mut full.pip);
+        group.scatter(&fit.effect_mean, &mut full.effect_mean);
+        group.scatter(&fit.effect_std, &mut full.effect_std);
+        Ok(full)
     })?;
 
-    report_top_hits(&results, &input.blocks, &input.zscores, &input.geno, t);
+    report_top_hits(
+        &results,
+        &input.blocks,
+        &input.zscores,
+        &input.geno,
+        &input.trait_names,
+    );
 
     let extra_params = serde_json::json!({
         "command": "fit-susie-rss",
