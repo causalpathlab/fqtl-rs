@@ -55,16 +55,6 @@ pub trait AnalyticalKL {
     }
 }
 
-/// Variational distribution with independent per-variable Bernoulli gates
-/// (spike-and-slab). Each variable is included/excluded independently.
-///
-/// Unlike SuSiE, there is no component structure —
-/// just per-variable inclusion indicators and effect sizes.
-pub trait IndependentGateVariational: VariationalDistribution {
-    /// KL divergence of Bernoulli gates from prior.
-    fn kl_bernoulli(&self, prior_inclusion: f64) -> Result<Tensor>;
-}
-
 /// Trait for models that support local reparameterization sampling.
 pub trait LocalReparamModel {
     /// Sample η in n-space using the local reparameterization trick.

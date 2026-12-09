@@ -1,43 +1,36 @@
 //! `fit-susie-rss`: SuSiE fine-mapping from GWAS summary statistics and an LD
-//! reference panel, fit by SGVB or MCMC on the RSS likelihood, or by the
+//! reference panel, fit by CAVI or MCMC on the RSS likelihood, or by the
 //! ridge-PRS route (`--prs`: predict phenotypes from z-scores, then fit SuSiE on
-//! them with CAVI or SGVB).
+//! them with CAVI).
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
-use fqtl_rs::engine::candle_core::Device;
 use log::info;
 use nalgebra::DMatrix;
 
 use fqtl_rs::linalg::dmatrix::subset_columns;
 
 use fqtl_rs::summary_stats::pipeline::{
-    block_genotypes, estimate_adaptive_prior_vars, fit_blocks, fit_blocks_with, observed_traits,
-    read_sumstat_input, run_blocks, write_sumstat_output, RssRunParams, SumstatInput,
-    SumstatInputParams,
+    block_genotypes, estimate_adaptive_prior_vars, fit_blocks, observed_traits, read_sumstat_input,
+    run_blocks, write_sumstat_output, RssRunParams, SumstatInput, SumstatInputParams,
 };
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
-use fqtl_rs::summary_stats::LdBlock;
+use fqtl_rs::susie::cavi::CaviSusieParams;
 use fqtl_rs::susie::{
-    fit_block_cavi, fit_block_rss, fit_block_sgvb, median_prior_var, refine_high_pip_variants,
-    BlockFitResult, McmcFitParams, McmcPriorType, McmcSampler, PerPriorFitResult, PriorType,
-    RefinementInput, RefinementParams, SgvbFitParams,
+    fit_block_cavi, median_prior_var, BlockFitResult, CaviRss, McmcFitParams, McmcSampler,
 };
 
 use super::common::{
-    num_iterations, skipped_json, DeviceArgs, GeneArgs, GenotypeArgs, LdBlockArgs, ModelArg,
-    RunArgs, SeedArgs, SgvbArgs, SusieModelArgs,
+    skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, RunArgs, SeedArgs, SusieModelArgs,
 };
 
 /// Inference algorithm for `fit-susie-rss`.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RssAlgorithm {
-    /// Stochastic-gradient variational Bayes
-    Sgvb,
+    /// Coordinate ascent (IBSS), as susieR's susie_rss
+    Cavi,
     /// Elliptical slice sampling (not with --prs)
     Mcmc,
-    /// Coordinate ascent (IBSS); only with --prs
-    Cavi,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -101,10 +94,11 @@ pub struct FitSusieRssArgs {
     #[arg(
         long,
         value_enum,
+        default_value = "cavi",
         help_heading = "Algorithm",
-        help = "Inference algorithm (default: sgvb; with --prs, cavi)"
+        help = "Inference algorithm"
     )]
-    pub algorithm: Option<RssAlgorithm>,
+    pub algorithm: RssAlgorithm,
 
     #[arg(
         long,
@@ -123,10 +117,11 @@ pub struct FitSusieRssArgs {
 
     #[arg(
         long,
+        default_value_t = 100,
         help_heading = "Algorithm",
-        help = "Max iterations (default: 1000 per block and prior for sgvb, 100 for cavi)"
+        help = "Max CAVI (IBSS) sweeps"
     )]
-    pub num_iterations: Option<usize>,
+    pub num_iterations: usize,
 
     #[arg(
         long,
@@ -135,35 +130,6 @@ pub struct FitSusieRssArgs {
         help = "ELBO convergence tolerance (cavi)"
     )]
     pub tol: f64,
-
-    #[command(flatten)]
-    pub sgvb: SgvbArgs,
-
-    #[arg(
-        long,
-        default_value_t = 0.0,
-        help_heading = "SGVB",
-        help = "Infinitesimal polygenic prior variance (0 = disabled)"
-    )]
-    pub sigma2_inf: f32,
-
-    #[arg(
-        long,
-        help_heading = "SGVB",
-        help = "Jointly refit high-PIP variants across blocks (sgvb without --prs)",
-        long_help = "Jointly refit high-PIP variants across blocks (sgvb without --prs).\n\
-                     The refit updates those variants' PIPs and effects; credible sets stay\n\
-                     those of the per-block fits, since a joint effect can span blocks."
-    )]
-    pub refine: bool,
-
-    #[arg(
-        long,
-        default_value_t = 3000,
-        help_heading = "SGVB",
-        help = "Max variants in the joint refinement"
-    )]
-    pub max_refine_variants: usize,
 
     #[arg(
         long,
@@ -209,9 +175,6 @@ pub struct FitSusieRssArgs {
     pub estimate_prior_var: bool,
 
     #[command(flatten)]
-    pub device: DeviceArgs,
-
-    #[command(flatten)]
     pub rng: SeedArgs,
 
     #[command(flatten)]
@@ -219,28 +182,12 @@ pub struct FitSusieRssArgs {
 }
 
 impl FitSusieRssArgs {
-    /// The algorithm to run, after checking it against `--prs`, `--model` and `--prior`.
+    /// The algorithm to run, after checking it against `--prs`.
     fn algorithm(&self) -> Result<RssAlgorithm> {
-        let algo = match (self.algorithm, self.prs) {
-            (None, false) => RssAlgorithm::Sgvb,
-            (None, true) => RssAlgorithm::Cavi,
-            (Some(RssAlgorithm::Cavi), false) => bail!("--algorithm cavi needs --prs"),
-            (Some(RssAlgorithm::Mcmc), true) => bail!("--prs runs cavi or sgvb, not mcmc"),
-            (Some(a), _) => a,
-        };
-        let sgvb_rss = !self.prs && algo == RssAlgorithm::Sgvb;
-        let needs = "--algorithm sgvb without --prs";
-        self.model.check_sgvb_only(sgvb_rss, needs)?;
-        if !sgvb_rss && self.sigma2_inf > 0.0 {
-            bail!("--sigma2-inf needs {needs}");
+        if self.prs && self.algorithm == RssAlgorithm::Mcmc {
+            bail!("--prs runs cavi, not mcmc");
         }
-        if !sgvb_rss && self.refine {
-            bail!("--refine needs {needs}");
-        }
-        if self.prs && self.model.model != ModelArg::Susie {
-            bail!("--prs fits --model susie only");
-        }
-        Ok(algo)
+        Ok(self.algorithm)
     }
 
     fn input_params(&self) -> SumstatInputParams {
@@ -258,7 +205,7 @@ pub fn run(args: &FitSusieRssArgs) -> Result<()> {
     args.run.init()?;
     info!("Starting fit-susie-rss");
     let algo = args.algorithm()?;
-    let (device, num_jobs) = args.device.resolve(&args.run, algo == RssAlgorithm::Sgvb)?;
+    let num_jobs = args.run.num_jobs();
     let run = RssRunParams {
         num_components: args.model.num_components,
         lambda: args.lambda,
@@ -279,13 +226,15 @@ pub fn run(args: &FitSusieRssArgs) -> Result<()> {
 
     let mut prior_vars = args.model.prior_vars()?;
     if prior_vars.is_empty() {
-        prior_vars = estimate_adaptive_prior_vars(&input, run.num_components, run.lambda);
+        // --prs fits predicted phenotypes, not z-scores
+        let z_scale = !args.prs;
+        prior_vars = estimate_adaptive_prior_vars(&input, run.num_components, run.lambda, z_scale);
     }
 
     let (results, mut extra_params) = match (algo, args.prs) {
         (RssAlgorithm::Mcmc, _) => fit_mcmc(args, &input, &run, &prior_vars)?,
-        (_, true) => fit_prs(args, algo, &input, &run, &prior_vars, &device)?,
-        _ => fit_sgvb(args, &input, &run, prior_vars, &device)?,
+        (_, true) => fit_prs(args, &input, &run, &prior_vars)?,
+        (RssAlgorithm::Cavi, false) => fit_cavi(args, &input, &run, &prior_vars)?,
     };
     extra_params["skipped_traits"] = skipped_json(&input.trait_names, &skipped);
 
@@ -333,126 +282,34 @@ fn assign_traits_to_blocks(
     Ok(assigned.skipped)
 }
 
-/// SGVB on the RSS likelihood, one fit per block and prior variance.
-fn fit_sgvb(
+/// CAVI on the RSS likelihood, at the median of the prior variance grid.
+fn fit_cavi(
     args: &FitSusieRssArgs,
     input: &SumstatInput,
     run: &RssRunParams,
-    prior_vars: Vec<f32>,
-    device: &Device,
+    prior_vars: &[f32],
 ) -> Result<(BlockResults, serde_json::Value)> {
-    let t = input.zscores.ncols();
-    let fit_config = SgvbFitParams {
-        sigma2_inf: args.sigma2_inf,
-        ..args.sgvb.to_params(
-            &args.model,
-            prior_vars,
-            num_iterations(args.num_iterations, true),
-            input.zscores.nrows(),
-            run.seed,
-        )
-    };
+    let prior_var = median_prior_var(prior_vars).context("empty prior variance grid")?;
     info!(
-        "Model: {:?}, prior: {:?}, L={}, prior_vars={:?}, σ²_inf={:.2e}",
-        fit_config.model_type,
-        fit_config.prior_type,
-        fit_config.num_components,
-        fit_config.prior_vars,
-        fit_config.sigma2_inf,
+        "CAVI: L={}, prior_var={:.4}, num_iterations={}, tol={}",
+        run.num_components, prior_var, args.num_iterations, args.tol
     );
-
-    let num_blocks = input.blocks.len();
-    info!(
-        "Fitting RSS SGVB models for {} blocks ({} jobs)",
-        num_blocks, run.num_jobs
-    );
-    let rss_params = run.rss_params(input.max_rank);
-    let num_priors = fit_config.num_prior_results();
-    let zeros = |_: usize, block: &LdBlock, elbo: f32| {
-        PerPriorFitResult::zeros(block.num_snps(), t, num_priors, elbo)
-    };
-    let sorted_results = fit_blocks_with(
-        &input.blocks,
-        run.num_jobs,
-        zeros,
-        |r| r.best_avg_elbo(),
-        |block_idx, block| {
-            let x_block = block_genotypes(&input.geno, block);
-            let z_block = input
-                .zscores
-                .rows(block.snp_start, block.num_snps())
-                .clone_owned();
-            let block_config = SgvbFitParams {
-                seed: fit_config.seed.wrapping_add(block_idx as u64),
-                ..fit_config.clone()
-            };
-            fit_block_rss(&x_block, &z_block, &block_config, &rss_params, device)
+    let fitter = CaviRss {
+        params: CaviSusieParams {
+            num_components: run.num_components,
+            max_iter: args.num_iterations,
+            tol: args.tol,
+            prior_variance: prior_var as f64,
+            ..CaviSusieParams::default()
         },
-    )?;
-
-    // Total ELBO per prior across blocks (logged); each block keeps its own best prior.
-    let mut global_elbos = vec![0.0f32; num_priors];
-    for (_idx, per_prior) in &sorted_results {
-        for (j, f) in per_prior.fits.iter().enumerate() {
-            global_elbos[j] += f.elbo;
-        }
-    }
-    if fit_config.prior_type == PriorType::Ash {
-        info!("Ash prior ELBO (total): {:.1}", global_elbos[0]);
-    } else {
-        info!(
-            "Prior grid ELBOs (total): {:?}",
-            fit_config
-                .prior_vars
-                .iter()
-                .zip(global_elbos.iter())
-                .map(|(v, e)| format!("{:.3}:{:.1}", v, e))
-                .collect::<Vec<_>>()
-        );
-    }
-    let results: BlockResults = sorted_results
-        .iter()
-        .map(|(idx, d)| (*idx, d.best_result()))
-        .collect();
-
-    input.report_top_hits(&results);
-
-    let results = if args.refine {
-        refine_high_pip_variants(
-            results,
-            &RefinementInput {
-                blocks: &input.blocks,
-                genotypes: &input.geno.genotypes,
-                zscores: &input.zscores,
-                snp_ids: &input.geno.snp_ids,
-                num_traits: t,
-            },
-            &fit_config,
-            &RefinementParams {
-                max_variants: args.max_refine_variants,
-                user_lambda: run.lambda,
-                ldsc_intercept: run.ldsc_intercept,
-            },
-            device,
-        )?
-    } else {
-        results
     };
-
+    let results = run_blocks(input, &fitter, run)?;
     let extra_params = serde_json::json!({
         "command": "fit-susie-rss",
-        "algorithm": "sgvb",
-        "model": format!("{:?}", fit_config.model_type),
-        "prior": format!("{:?}", fit_config.prior_type),
-        "prior_vars": &fit_config.prior_vars,
-        "num_mc_samples": fit_config.num_sgvb_samples,
-        "learning_rate": fit_config.learning_rate,
-        "num_iterations": fit_config.num_iterations,
-        "batch_size": fit_config.batch_size,
-        "elbo_window": fit_config.elbo_window,
-        "sigma2_inf": fit_config.sigma2_inf,
-        "refine": args.refine,
-        "max_refine_variants": args.max_refine_variants,
+        "algorithm": "cavi",
+        "prior_var": prior_var,
+        "num_iterations": args.num_iterations,
+        "tol": args.tol,
     });
     Ok((results, extra_params))
 }
@@ -467,22 +324,12 @@ fn fit_mcmc(
     let prior_var = median_prior_var(prior_vars).context("empty prior variance grid")?;
     info!("MCMC prior_var: {:.4}", prior_var);
 
-    let prior_type = match args.model.model {
-        ModelArg::SpikeSlab => McmcPriorType::SpikeSlab,
-        _ => McmcPriorType::Susie,
-    };
     info!(
-        "MCMC prior: {:?}, L={}, logit_var={}, num_mcmc_samples={}, warmup={}, thin={}",
-        prior_type,
-        run.num_components,
-        args.logit_var,
-        args.num_mcmc_samples,
-        args.warmup,
-        args.thin,
+        "MCMC: L={}, logit_var={}, num_mcmc_samples={}, warmup={}, thin={}",
+        run.num_components, args.logit_var, args.num_mcmc_samples, args.warmup, args.thin,
     );
 
     let fitter = McmcSampler::new(McmcFitParams {
-        prior_type,
         num_components: run.num_components,
         prior_var,
         logit_var: args.logit_var,
@@ -497,7 +344,6 @@ fn fit_mcmc(
     let extra_params = serde_json::json!({
         "command": "fit-susie-rss",
         "algorithm": "mcmc",
-        "model": format!("{:?}", prior_type),
         "prior_var": prior_var,
         "logit_var": args.logit_var,
         "num_mcmc_samples": args.num_mcmc_samples,
@@ -511,11 +357,9 @@ fn fit_mcmc(
 /// Ridge-PRS route: predict phenotypes from z-scores, then fit SuSiE on them.
 fn fit_prs(
     args: &FitSusieRssArgs,
-    algo: RssAlgorithm,
     input: &SumstatInput,
     run: &RssRunParams,
     prior_vars: &[f32],
-    device: &Device,
 ) -> Result<(BlockResults, serde_json::Value)> {
     let t = input.zscores.ncols();
     // a missing z-score counts as no association
@@ -533,8 +377,8 @@ fn fit_prs(
         args.ridge_lambda,
     );
     info!(
-        "Method: {:?}, L={}, prior_vars={:?}",
-        algo, run.num_components, prior_vars,
+        "CAVI: L={}, prior_vars={:?}",
+        run.num_components, prior_vars,
     );
     info!(
         "Fitting individual-level SuSiE for {} blocks ({} jobs)",
@@ -542,44 +386,20 @@ fn fit_prs(
         run.num_jobs,
     );
 
-    let sgvb = algo == RssAlgorithm::Sgvb;
-    let num_iterations = num_iterations(args.num_iterations, sgvb);
-    let sgvb_config = args.sgvb.to_params(
-        &args.model,
-        prior_vars.to_vec(),
-        num_iterations,
-        0,
-        run.seed,
-    );
-
-    let results = fit_blocks(&input.blocks, t, run.num_jobs, |block_idx, block| {
+    let results = fit_blocks(&input.blocks, t, run.num_jobs, |_, block| {
         // only the traits with z-scores in this block (all, without --genes)
         let traits = observed_traits(&input.zscores.rows(block.snp_start, block.num_snps()));
         let y = subset_columns(&yhat, traits.iter().copied())?;
         let x_block = block_genotypes(&input.geno, block);
-        let fit = match algo {
-            RssAlgorithm::Cavi => fit_block_cavi(
-                &x_block,
-                &y,
-                run.num_components,
-                num_iterations,
-                args.tol,
-                prior_vars,
-            )?,
-            _ => {
-                let config = SgvbFitParams {
-                    batch_size: args
-                        .sgvb
-                        .batch_size
-                        .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(block.num_snps())),
-                    seed: run.seed.wrapping_add(block_idx as u64),
-                    ..sgvb_config.clone()
-                };
-                fit_block_sgvb(&x_block, &y, None, &config, device)?
-            }
-        };
+        let mut fit = fit_block_cavi(
+            &x_block,
+            &y,
+            run.num_components,
+            args.num_iterations,
+            args.tol,
+            prior_vars,
+        )?;
         // back to every trait's column; the others stay zero
-        let mut fit = fit;
         let mut full = BlockFitResult::zeros(block.num_snps(), t, fit.avg_elbo);
         for (c, &k) in traits.iter().enumerate() {
             full.pip.set_column(k, &fit.pip.column(c));
@@ -595,7 +415,7 @@ fn fit_prs(
 
     let extra_params = serde_json::json!({
         "command": "fit-susie-rss",
-        "algorithm": format!("{:?}", algo).to_lowercase(),
+        "algorithm": "cavi",
         "prs": true,
         "ridge_lambda": args.ridge_lambda,
         "prior_vars": prior_vars,

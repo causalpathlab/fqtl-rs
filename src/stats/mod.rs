@@ -10,7 +10,7 @@ pub mod sigmoid;
 pub mod standardize;
 
 pub use credible_set::{credible_set, credible_sets, set_of_each_variable, CredibleSet};
-pub use log_weights::normalize_log_weights;
+pub use log_weights::{log_sum_exp, normalize_log_weights};
 pub use mixture::mixture_mean_se;
 pub use normal::chi2_2df_to_z;
 pub use pip::pip;

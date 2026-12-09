@@ -32,18 +32,10 @@ pub struct CredibleSet {
 /// first), as in susieR.
 const PURITY_MAX_MEMBERS: usize = 100;
 
-/// An effect whose weights on the variables sum to less than this (the rest
-/// on a null slot or an off gate) is more likely absent than present, and
-/// gets no credible set.
-pub const MIN_EFFECT_MASS: f32 = 0.5;
-
-/// Credible sets of the single effects `alpha[l][j]` at `coverage`.
-///
-/// An effect's weights may sum to less than 1 (a null slot, or a gate on the
-/// trait). An effect below [`MIN_EFFECT_MASS`] gets no set; otherwise its set
-/// is built from its weights normalized over the variables, so a set covers
-/// the effect's location given the effect is present, and members carry
-/// those normalized weights. Weights that already sum to 1 are unchanged.
+/// Credible sets of the single effects `alpha[l][j]` (each summing to 1) at
+/// `coverage`. An effect with non-finite weights (a failed fit) gets no
+/// set, and a set with the same members as an earlier effect's is reported
+/// once, under the earlier effect (as susieR).
 ///
 /// With `purity = Some((x, min))`, a set whose members' smallest absolute
 /// correlation in `x` (columns = variables) is below `min` is dropped: the
@@ -53,27 +45,30 @@ pub fn credible_sets(
     coverage: f32,
     purity_filter: Option<(&DMatrix<f32>, f32)>,
 ) -> Vec<CredibleSet> {
-    alpha
-        .iter()
-        .enumerate()
-        .filter_map(|(l, a)| {
-            let mass: f32 = a.iter().sum();
-            if mass.is_nan() || mass < MIN_EFFECT_MASS {
-                return None;
+    let mut seen: Vec<Vec<usize>> = Vec::new();
+    let mut sets = Vec::new();
+    for (l, a) in alpha.iter().enumerate() {
+        if a.iter().any(|v| !v.is_finite()) {
+            continue;
+        }
+        let cs = credible_set(a, coverage);
+        let mut key = cs.clone();
+        key.sort_unstable();
+        if cs.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        if let Some((x, min)) = purity_filter {
+            if !is_pure(x, &cs, min) {
+                continue;
             }
-            let a: Vec<f32> = a.iter().map(|&v| v / mass).collect();
-            let cs = credible_set(&a, coverage);
-            if let Some((x, min)) = purity_filter {
-                if !is_pure(x, &cs, min) {
-                    return None;
-                }
-            }
-            Some(CredibleSet {
-                effect: l,
-                members: cs.iter().map(|&j| (j, a[j])).collect(),
-            })
-        })
-        .collect()
+        }
+        sets.push(CredibleSet {
+            effect: l,
+            members: cs.iter().map(|&j| (j, a[j])).collect(),
+        });
+    }
+    sets
 }
 
 /// Whether every pair among the `members` columns of `x` (at most the first
@@ -133,16 +128,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sets_condition_on_the_effect_and_skip_likely_null_effects() {
-        // 0.08 of effect 0 sits on a null slot outside the variants
-        let present = vec![0.88, 0.02, 0.01, 0.01];
-        let absent = vec![0.1, 0.1, 0.05, 0.05];
-        let sets = credible_sets(&[present, absent], 0.95, None);
-        assert_eq!(sets.len(), 1);
-        assert_eq!(sets[0].effect, 0);
-        let members: Vec<usize> = sets[0].members.iter().map(|m| m.0).collect();
-        assert_eq!(members, vec![0]);
-        assert!((sets[0].members[0].1 - 0.88 / 0.92).abs() < 1e-6);
+    fn no_set_for_failed_effects_and_none_twice() {
+        let alpha = vec![
+            vec![0.9f32, 0.1, 0.0],
+            vec![f32::NAN; 3],     // a failed one
+            vec![0.88, 0.12, 0.0], // the same set as effect 0
+            vec![0.0, 0.05, 0.95],
+        ];
+        let sets = credible_sets(&alpha, 0.95, None);
+        let effects: Vec<usize> = sets.iter().map(|s| s.effect).collect();
+        assert_eq!(effects, vec![0, 3]);
     }
 
     #[test]

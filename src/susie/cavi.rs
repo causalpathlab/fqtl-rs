@@ -1,10 +1,11 @@
 //! Coordinate Ascent Variational Inference (CAVI) for SuSiE.
 //!
 //! Implements the Iterative Bayesian Stepwise Selection (IBSS) algorithm
-//! with closed-form Bayes factor updates. Unlike the SGVB SuSiE which uses
-//! gradient-based optimization, CAVI directly computes optimal variational
-//! parameters via conjugate Bayesian updates, giving reliable feature selection
-//! even when p is large.
+//! with closed-form Bayes factor updates: each single effect's optimal
+//! variational parameters come from conjugate updates, giving reliable
+//! feature selection even when p is large. The response is an
+//! individual-level outcome or, for summary statistics, z-scores projected
+//! into the LD eigen-space ([`CaviResponse`]).
 //!
 //! Reference: Wang, Sarber, Blei, Carbonetto, Stephens (2020).
 //! "Variational inference for the Sum of Single Effects model"
@@ -18,6 +19,7 @@ use crate::linalg::masked::{Masked, MaskedMatOps};
 use crate::linalg::traits::ConvertMatOps;
 
 /// Parameters for CAVI SuSiE.
+#[derive(Debug, Clone)]
 pub struct CaviSusieParams {
     /// Number of single-effect components L
     pub num_components: usize,
@@ -25,10 +27,16 @@ pub struct CaviSusieParams {
     pub max_iter: usize,
     /// ELBO convergence tolerance
     pub tol: f64,
-    /// Prior effect size variance σ²_0
+    /// Prior effect size variance σ²_0: each effect's starting value when
+    /// estimated, else its fixed value.
     pub prior_variance: f64,
-    /// Whether to estimate residual variance
-    pub estimate_residual_variance: bool,
+    /// Estimate each effect's prior variance by maximizing its evidence at
+    /// every update (susieR's default); an effect whose best variance is 0
+    /// is inactive.
+    pub estimate_prior_variance: bool,
+    /// What the response is: an individual-level outcome, or projected
+    /// z-scores (RSS).
+    pub response: CaviResponse,
     /// Prior inclusion weights π_j (length p). If None, uniform 1/p.
     /// Will be normalized to sum to 1.
     pub prior_weights: Option<Vec<f64>>,
@@ -41,23 +49,39 @@ impl Default for CaviSusieParams {
             max_iter: 100,
             tol: 1e-3,
             prior_variance: 0.2,
-            estimate_residual_variance: true,
+            estimate_prior_variance: true,
+            response: CaviResponse::Individual,
             prior_weights: None,
         }
     }
 }
 
-/// Results from CAVI SuSiE fit.
+/// The kind of response CAVI fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaviResponse {
+    /// An individual-level outcome: centred on its observed samples, with a
+    /// residual variance that starts at their variance and is estimated.
+    Individual,
+    /// Summary statistics: z-scores projected into the LD eigen-space
+    /// against its design ([`crate::summary_stats::rss::RssSvd`]), as in
+    /// susieR's `susie_rss`: not centred, residual variance fixed at 1.
+    Rss,
+}
+
+/// Results from CAVI SuSiE fit. Only the active effects are kept: those
+/// whose prior variance was not estimated at 0 (at most L).
 #[derive(Debug)]
 pub struct CaviSusieResult {
-    /// Selection probabilities, shape (L, p)
+    /// Selection probabilities, shape (effects, p)
     pub alpha: Vec<Vec<f64>>,
-    /// Posterior means, shape (L, p)
+    /// Posterior means, shape (effects, p)
     pub mu: Vec<Vec<f64>>,
-    /// Posterior variances, shape (L, p)
+    /// Posterior variances, shape (effects, p)
     pub s2: Vec<Vec<f64>>,
     /// Posterior inclusion probabilities, shape (p,)
     pub pip: Vec<f64>,
+    /// Each effect's prior variance
+    pub prior_variance: Vec<f64>,
     /// Estimated residual variance
     pub sigma2: f64,
     /// Estimated intercept
@@ -100,6 +124,8 @@ struct TraitFit {
     s2: Vec<Vec<f64>>,
     /// `sum_l alpha_l mu_l`, shape (p,).
     fitted: Vec<f64>,
+    /// Each effect's prior variance.
+    v: Vec<f64>,
     sigma2: f64,
     /// `d_j = sum_i x_ij^2` over the observed samples.
     d: Vec<f64>,
@@ -107,6 +133,40 @@ struct TraitFit {
     intercept: f64,
     elbo_trace: Vec<f64>,
     done: bool,
+}
+
+impl TraitFit {
+    /// The result, keeping the active effects only.
+    fn into_result(self, p: usize) -> CaviSusieResult {
+        let pip = self.pip(p);
+        let mut r = CaviSusieResult {
+            pip,
+            alpha: Vec::new(),
+            mu: Vec::new(),
+            s2: Vec::new(),
+            prior_variance: Vec::new(),
+            sigma2: self.sigma2,
+            intercept: self.intercept,
+            elbo_trace: self.elbo_trace,
+        };
+        let effects = self.alpha.into_iter().zip(self.mu).zip(self.s2).zip(self.v);
+        for (((alpha, mu), s2), v) in effects.filter(|e| e.1 > 0.0) {
+            r.alpha.push(alpha);
+            r.mu.push(mu);
+            r.s2.push(s2);
+            r.prior_variance.push(v);
+        }
+        r
+    }
+
+    /// PIPs over the active effects (prior variance above 0).
+    fn pip(&self, p: usize) -> Vec<f64> {
+        let active: Vec<&Vec<f64>> = (self.alpha.iter().zip(&self.v))
+            .filter(|(_, &v)| v > 0.0)
+            .map(|(a, _)| a)
+            .collect();
+        crate::stats::pip(&active, p)
+    }
 }
 
 /// Run CAVI SuSiE on every column of `y` (n × m; NaN = missing) with the same
@@ -137,6 +197,10 @@ pub fn fit_susie_cavi_traits(
         }
         None => vec![-(p as f64).ln(); p],
     };
+    // an inactive effect's weights (the prior)
+    let prior_weights: Vec<f64> = log_prior.iter().map(|lp| lp.exp()).collect();
+    // per-variable log Bayes factors of one effect (scratch)
+    let mut log_bf = vec![0.0f64; p];
     let x_t = x.t()?;
     let x_sq = x.sqr()?;
     let d_all: Vec<f64> = x_sq.sum(0)?.to_vec1()?;
@@ -147,7 +211,8 @@ pub fn fit_susie_cavi_traits(
     let means: Vec<f64> = ym.column_means()?.to_vec1()?;
     let sds: Vec<f64> = ym.column_sds()?.to_vec1()?;
     let constant = ym.constant_columns()?;
-    let Masked { values: yc, mask } = ym.center_columns()?;
+    let is_rss = params.response == CaviResponse::Rss;
+    let Masked { values: yc, mask } = if is_rss { ym } else { ym.center_columns()? };
     let mut fits: Vec<Result<TraitFit>> = (0..m)
         .map(|t| {
             ensure!(
@@ -161,10 +226,11 @@ pub fn fit_susie_cavi_traits(
                 mu: vec![vec![0.0; p]; l],
                 s2: vec![vec![0.0; p]; l],
                 fitted: vec![0.0; p],
-                sigma2: sds[t] * sds[t],
+                v: vec![params.prior_variance; l],
+                sigma2: if is_rss { 1.0 } else { sds[t] * sds[t] },
                 d: d_all.clone(),
                 num_obs: counts[t] as usize,
-                intercept: means[t],
+                intercept: if is_rss { 0.0 } else { means[t] },
                 elbo_trace: Vec::with_capacity(params.max_iter),
                 done: false,
             })
@@ -227,22 +293,32 @@ pub fn fit_susie_cavi_traits(
             }
             // row-major (p, k)
             let xtr: Vec<f64> = x_t.matmul(&residual(&net)?)?.flatten_all()?.to_vec1()?;
-            let sigma2_0 = params.prior_variance;
             for (a, f) in act.iter_mut().enumerate() {
                 let old: Vec<f64> = (0..p).map(|j| f.alpha[ll][j] * f.mu[ll][j]).collect();
                 // SER update (scalar: log/exp/branching, not worth tensorizing)
-                let mut log_bf = vec![0.0f64; p];
-                for j in 0..p {
-                    let dj = f.d[j];
-                    f.s2[ll][j] = 1.0 / (dj / f.sigma2 + 1.0 / sigma2_0);
-                    f.mu[ll][j] = f.s2[ll][j] * xtr[j * k + a] / f.sigma2;
-                    log_bf[j] = 0.5
-                        * (-(1.0 + dj * sigma2_0 / f.sigma2).ln()
-                            + f.mu[ll][j] * f.mu[ll][j] / f.s2[ll][j])
-                        + log_prior[j];
+                let ser = Ser {
+                    z: (0..p).map(|j| xtr[j * k + a] / f.sigma2).collect(),
+                    d: f.d.iter().map(|d| d / f.sigma2).collect(),
+                    log_prior: &log_prior,
+                };
+                if params.estimate_prior_variance {
+                    f.v[ll] = ser.best_prior_variance(params.prior_variance, &mut log_bf);
                 }
-                f.alpha[ll] = crate::stats::normalize_log_weights(&log_bf)
-                    .unwrap_or_else(|| vec![f64::NAN; p]);
+                let v = f.v[ll];
+                if v > 0.0 {
+                    ser.log_bf(v, &mut log_bf);
+                    for j in 0..p {
+                        f.s2[ll][j] = 1.0 / (ser.d[j] + 1.0 / v);
+                        f.mu[ll][j] = f.s2[ll][j] * ser.z[j];
+                    }
+                    f.alpha[ll] = crate::stats::normalize_log_weights(&log_bf)
+                        .unwrap_or_else(|| vec![f64::NAN; p]);
+                } else {
+                    // inactive: the posterior is the prior, with no effect
+                    f.alpha[ll].copy_from_slice(&prior_weights);
+                    f.mu[ll].fill(0.0);
+                    f.s2[ll].fill(0.0);
+                }
                 for j in 0..p {
                     f.fitted[j] += f.alpha[ll][j] * f.mu[ll][j] - old[j];
                 }
@@ -257,7 +333,7 @@ pub fn fit_susie_cavi_traits(
         }
         let rss: Vec<f64> = residual(&fitted)?.sqr()?.sum(0)?.to_vec1()?;
         for ((a, f), &t) in act.iter_mut().enumerate().zip(&active) {
-            if params.estimate_residual_variance {
+            if !is_rss {
                 let var_correction: f64 = (0..l)
                     .map(|ll| {
                         (0..p)
@@ -267,11 +343,12 @@ pub fn fit_susie_cavi_traits(
                     .sum();
                 f.sigma2 = (rss[a] + var_correction) / f.num_obs as f64;
             }
-            let elbo = elbo(f, rss[a], params.prior_variance, &log_prior);
+            let elbo = elbo(f, rss[a], &log_prior);
             f.elbo_trace.push(elbo);
 
-            if iter % 10 == 0 || iter == params.max_iter - 1 {
-                let pip = crate::stats::pip(&f.alpha, p);
+            let report = iter % 10 == 0 || iter == params.max_iter - 1;
+            if report && log::log_enabled!(level) {
+                let pip = f.pip(p);
                 let mut top: Vec<(usize, f64)> = pip.iter().copied().enumerate().collect();
                 top.sort_by(|a, b| b.1.total_cmp(&a.1));
                 let top_str: Vec<String> = top
@@ -304,22 +381,66 @@ pub fn fit_susie_cavi_traits(
 
     Ok(fits
         .into_iter()
-        .map(|f| {
-            f.map(|f| CaviSusieResult {
-                pip: crate::stats::pip(&f.alpha, p),
-                alpha: f.alpha,
-                mu: f.mu,
-                s2: f.s2,
-                sigma2: f.sigma2,
-                intercept: f.intercept,
-                elbo_trace: f.elbo_trace,
-            })
-        })
+        .map(|f| f.map(|f| f.into_result(p)))
         .collect())
 }
 
+/// One single-effect regression's statistics: `z_j = x_j'r / σ²`,
+/// `d_j = x_j'x_j / σ²` and the log prior weights.
+struct Ser<'a> {
+    z: Vec<f64>,
+    d: Vec<f64>,
+    log_prior: &'a [f64],
+}
+
+impl Ser<'_> {
+    /// Log prior weight plus log Bayes factor of each variable at prior
+    /// variance `v`, into `out`.
+    fn log_bf(&self, v: f64, out: &mut [f64]) {
+        for (j, o) in out.iter_mut().enumerate() {
+            let (z, d) = (self.z[j], self.d[j]);
+            *o = 0.5 * (z * z / (d + 1.0 / v) - (1.0 + d * v).ln()) + self.log_prior[j];
+        }
+    }
+
+    /// The prior variance maximizing the effect's evidence
+    /// `log sum_j pi_j BF_j(v)`: golden-section search on log v within e^±20
+    /// of `start`, to 1e-3, or 0 when no variance beats no effect (susieR's
+    /// `check_null_threshold = 0`). `scratch` holds p values.
+    fn best_prior_variance(&self, start: f64, scratch: &mut [f64]) -> f64 {
+        let mut ev = |t: f64| {
+            self.log_bf(t.exp(), scratch);
+            crate::stats::log_sum_exp(scratch)
+        };
+        let centre = start.max(f64::MIN_POSITIVE).ln();
+        let (mut lo, mut hi) = (centre - 20.0, centre + 20.0);
+        let g = (5f64.sqrt() - 1.0) / 2.0;
+        let (mut a, mut b) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        let (mut fa, mut fb) = (ev(a), ev(b));
+        while hi - lo > 1e-3 {
+            if fa > fb {
+                hi = b;
+                (b, fb) = (a, fa);
+                a = hi - g * (hi - lo);
+                fa = ev(a);
+            } else {
+                lo = a;
+                (a, fa) = (b, fb);
+                b = lo + g * (hi - lo);
+                fb = ev(b);
+            }
+        }
+        let (t, best) = if fa > fb { (a, fa) } else { (b, fb) };
+        if best > 0.0 {
+            t.exp()
+        } else {
+            0.0
+        }
+    }
+}
+
 /// ELBO of one response, given `rss = ||y - X fitted||^2` on its observed rows.
-fn elbo(f: &TraitFit, rss: f64, sigma2_0: f64, log_prior: &[f64]) -> f64 {
+fn elbo(f: &TraitFit, rss: f64, log_prior: &[f64]) -> f64 {
     let ln_2pi = (2.0 * std::f64::consts::PI).ln();
     let (alpha, mu, s2) = (&f.alpha, &f.mu, &f.s2);
 
@@ -336,8 +457,10 @@ fn elbo(f: &TraitFit, rss: f64, sigma2_0: f64, log_prior: &[f64]) -> f64 {
     // KL divergence (scalar — involves log/branching per element)
     let mut kl = 0.0f64;
     for ll in 0..alpha.len() {
+        // an inactive effect (prior variance 0) equals its prior
+        let sigma2_0 = f.v[ll];
         let mut kl_gauss = 0.0f64;
-        for j in 0..f.d.len() {
+        for j in (0..f.d.len()).filter(|_| sigma2_0 > 0.0) {
             let ratio = s2[ll][j] / sigma2_0;
             kl_gauss +=
                 alpha[ll][j] * 0.5 * (ratio + mu[ll][j] * mu[ll][j] / sigma2_0 - 1.0 - ratio.ln());
@@ -360,6 +483,65 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::SeedableRng;
     use rand_distr::{Distribution, StandardNormal};
+
+    #[test]
+    fn unused_effects_get_zero_prior_variance() {
+        // y0 has one causal variant; L = 4
+        let (x, y) = data(300, 40);
+        let params = CaviSusieParams {
+            num_components: 4,
+            ..CaviSusieParams::default()
+        };
+        let fit = fit_susie_cavi_traits(&tensor(&x), &y.columns(0, 1).into_owned(), &params)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fit.prior_variance.len(), 1, "{:?}", fit.prior_variance);
+        assert!(fit.alpha[0][5] > 0.99);
+        assert!(fit.pip[5] > 0.99);
+        let others = (0..40).filter(|&j| j != 5).map(|j| fit.pip[j]);
+        assert!(others.fold(0.0, f64::max) < 0.05);
+    }
+
+    #[test]
+    fn fixed_prior_variance_is_kept() {
+        let (x, y) = data(300, 40);
+        let params = CaviSusieParams {
+            num_components: 4,
+            estimate_prior_variance: false,
+            ..CaviSusieParams::default()
+        };
+        let fit = fit_susie_cavi_traits(&tensor(&x), &y.columns(0, 1).into_owned(), &params)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fit.prior_variance, vec![params.prior_variance; 4]);
+    }
+
+    #[test]
+    fn rss_response_is_neither_centred_nor_rescaled() {
+        let (x, y) = data(150, 30);
+        // an offset an individual-level fit would absorb in its intercept
+        let y = y.columns(0, 1).map(|v| v + 3.0);
+        let x = tensor(&x);
+        let fit = |response| {
+            let params = CaviSusieParams {
+                response,
+                ..CaviSusieParams::default()
+            };
+            fit_susie_cavi_traits(&x, &y, &params)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap()
+        };
+        let rss = fit(CaviResponse::Rss);
+        assert_eq!((rss.sigma2, rss.intercept), (1.0, 0.0));
+        let ind = fit(CaviResponse::Individual);
+        assert!((ind.intercept - 3.0).abs() < 0.5 && ind.sigma2 != 1.0);
+    }
 
     /// X (n × p) and three responses: `y0` from variant 5, `y1` from variants
     /// 20 and 3, `y2` = `y0` with every 3rd sample missing.
@@ -391,7 +573,9 @@ mod tests {
     fn assert_close(a: &CaviSusieResult, b: &CaviSusieResult) {
         let close = |u: &[f64], v: &[f64], what: &str| {
             for (s, t) in u.iter().zip(v) {
-                assert!((s - t).abs() < 1e-9, "{what}: {s} vs {t}");
+                // each effect's prior variance is a numerical maximum, so
+                // rounding differences of the joint products move it slightly
+                assert!((s - t).abs() < 1e-7, "{what}: {s} vs {t}");
             }
         };
         assert_eq!(a.elbo_trace.len(), b.elbo_trace.len(), "iterations");

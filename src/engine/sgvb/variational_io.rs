@@ -200,36 +200,6 @@ impl VariationalOutput for super::SusieVar {
     }
 }
 
-impl VariationalOutput for super::BiSusieVar {
-    fn to_melted_parquet(
-        &self,
-        file_path: &str,
-        row_names: (Option<&[Box<str>]>, Option<&str>),
-        column_names: (Option<&[Box<str>]>, Option<&str>),
-    ) -> Result<()> {
-        let mean = self.theta_mean()?;
-        let std = VariationalDistribution::var(self)?.sqrt()?;
-        let pip = self.pip()?;
-
-        let (mean_vals, row_idx, col_idx) = melt_tensor(&mean)?;
-        let (std_vals, _, _) = melt_tensor(&std)?;
-        let (pip_vals, _, _) = melt_tensor(&pip)?;
-
-        let rows = indices_to_names(&row_idx, row_names.0);
-        let cols = indices_to_names(&col_idx, column_names.0);
-
-        write_melted_parquet(
-            file_path,
-            "BiSusieVar",
-            row_names.1.unwrap_or("predictor"),
-            column_names.1.unwrap_or("outcome"),
-            &rows,
-            &cols,
-            &[("mean", &mean_vals), ("std", &std_vals), ("pip", &pip_vals)],
-        )
-    }
-}
-
 //
 // Tests
 //

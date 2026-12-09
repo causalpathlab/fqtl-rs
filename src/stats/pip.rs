@@ -3,13 +3,13 @@ use num_traits::Float;
 /// Posterior inclusion probability `PIP_j = 1 - prod_l (1 - alpha_lj)` from
 /// single-effect weights `alpha[l][j]` over `p` variables, accumulated in log
 /// space (each factor floored at `1e-15`).
-pub fn pip<T: Float>(alpha: &[Vec<T>], p: usize) -> Vec<T> {
+pub fn pip<T: Float>(alpha: &[impl AsRef<[T]>], p: usize) -> Vec<T> {
     let floor = T::from(1e-15).expect("representable");
     (0..p)
         .map(|j| {
-            let log_excl = alpha
-                .iter()
-                .fold(T::zero(), |acc, a| acc + (T::one() - a[j]).max(floor).ln());
+            let log_excl = alpha.iter().fold(T::zero(), |acc, a| {
+                acc + (T::one() - a.as_ref()[j]).max(floor).ln()
+            });
             T::one() - log_excl.exp()
         })
         .collect()

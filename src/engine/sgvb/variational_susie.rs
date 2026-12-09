@@ -1,7 +1,7 @@
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
-use super::categorical::{kl_categorical_uniform, kl_categorical_uniform_columns, pip_from_alpha};
+use super::categorical::pip_from_alpha;
 use super::traits::VariationalDistribution;
 
 /// Susie (Sum of Single Effects) variational distribution.
@@ -13,70 +13,19 @@ use super::traits::VariationalDistribution;
 /// Each output dimension k has its own independent feature selection.
 /// This can be used with RegressionSgvb for Susie regression.
 pub struct SusieVar {
-    /// Selection logits, shape (L, p_logits, k) where p_logits = p + has_null as usize.
-    /// When `has_null`, position p is the null (no-effect) absorber.
+    /// Selection logits, shape (L, p, k)
     logits: Tensor,
     /// Effect size means, shape (L, p, k)
     beta_mean: Tensor,
     /// Effect size log-stds, shape (L, p, k)
     beta_ln_std: Tensor,
-    /// Number of real features (excluding null)
-    p: usize,
-    /// Whether a null position is appended to the softmax
-    has_null: bool,
 }
 
 impl SusieVar {
-    /// Create a new Susie variational distribution (no null absorber).
+    /// Create a new Susie variational distribution.
     pub fn new(vb: VarBuilder, num_components: usize, p: usize, k: usize) -> Result<Self> {
-        Self::new_inner(vb, num_components, p, k, false)
-    }
-
-    /// Create a new Susie variational distribution with a null absorber.
-    ///
-    /// # Why null?
-    ///
-    /// Standard SuSiE softmax forces `Σ_j α_j = 1` per component, so every
-    /// component must select *some* SNP — even in LD blocks with no signal.
-    /// With gradient-based SGVB, this causes false positives: noise
-    /// correlations push α toward spurious concentration, and the Gaussian
-    /// KL penalty alone isn't enough to prevent it.
-    ///
-    /// # How it works
-    ///
-    /// Appends a (p+1)th "null" position to the softmax logits. The null has
-    /// no associated β parameters — selecting null means zero contribution to
-    /// the linear predictor. In the ELBO:
-    ///
-    /// - **Signal blocks**: causal SNPs get strong, consistent likelihood
-    ///   gradients that overcome the null. Mass concentrates on real SNPs.
-    /// - **Null blocks**: no SNP gets consistent positive gradient. The null
-    ///   is the lowest-cost option (no Gaussian KL for fitting noise), so
-    ///   mass naturally flows there.
-    ///
-    /// `alpha()` and `pip()` return only the p real positions; the null mass
-    /// is excluded.
-    pub fn new_with_null(
-        vb: VarBuilder,
-        num_components: usize,
-        p: usize,
-        k: usize,
-    ) -> Result<Self> {
-        Self::new_inner(vb, num_components, p, k, true)
-    }
-
-    /// Shared constructor. `has_null`: whether to append a null absorber
-    /// position to the softmax.
-    fn new_inner(
-        vb: VarBuilder,
-        num_components: usize,
-        p: usize,
-        k: usize,
-        has_null: bool,
-    ) -> Result<Self> {
-        let p_logits = p + has_null as usize;
         let logits = vb.get_with_hints(
-            (num_components, p_logits, k),
+            (num_components, p, k),
             "logits",
             candle_nn::Init::Const(0.0),
         )?;
@@ -100,48 +49,12 @@ impl SusieVar {
             logits,
             beta_mean,
             beta_ln_std,
-            p,
-            has_null,
         })
     }
 
-    /// Categorical KL of the selection distribution:
-    /// `Σ_l Σ_j Σ_k α_{l,j,k} (log α_{l,j,k} - log(prior_alpha/p))`.
-    ///
-    /// `prior_alpha` controls the categorical prior: uniform `1/p` per SNP
-    /// when `prior_alpha = 1`.
-    ///
-    /// Returns a scalar tensor.
-    pub fn kl_categorical(&self, prior_alpha: f64) -> Result<Tensor> {
-        kl_categorical_uniform(&self.logits, prior_alpha)
-    }
-
-    /// [`Self::kl_categorical`] of each output column, shape (k).
-    pub fn kl_categorical_columns(&self, prior_alpha: f64) -> Result<Tensor> {
-        kl_categorical_uniform_columns(&self.logits, prior_alpha)
-    }
-
-    /// Selection probabilities α = softmax(logits, dim=p) for the real features.
-    /// Shape (L, p, k). Sums to ≤ 1 over p (< 1 when the null absorbs mass).
+    /// Selection probabilities α = softmax(logits, dim=p), shape (L, p, k).
     pub fn alpha(&self) -> Result<Tensor> {
-        self.log_softmax_alpha()?.exp()
-    }
-
-    /// Raw log-softmax selection probabilities for real features (before gating).
-    /// Shape (L, p, k).
-    fn log_softmax_alpha(&self) -> Result<Tensor> {
-        let full = self.log_softmax_full()?;
-        if self.has_null {
-            full.narrow(1, 0, self.p)
-        } else {
-            Ok(full)
-        }
-    }
-
-    /// Full log-softmax over all positions including null.
-    /// Shape (L, p_logits, k) where p_logits = p + has_null.
-    fn log_softmax_full(&self) -> Result<Tensor> {
-        candle_nn::ops::log_softmax(&self.logits, 1)
+        candle_nn::ops::log_softmax(&self.logits, 1)?.exp()
     }
 
     /// Get the posterior inclusion probabilities (PIPs) for each feature and output.

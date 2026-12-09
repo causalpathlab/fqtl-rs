@@ -5,7 +5,7 @@ use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
 use crate::stats::mixture_mean_se;
 use crate::summary_stats::pipeline::BlockFitResult;
-use crate::susie::cavi::{fit_susie_cavi_traits, CaviSusieParams};
+use crate::susie::cavi::{fit_susie_cavi_traits, CaviSusieParams, CaviSusieResult};
 use crate::susie::susie_credible_sets;
 use anyhow::Result;
 use log::warn;
@@ -32,35 +32,30 @@ pub fn fit_block_cavi(
     tol: f64,
     prior_vars: &[f32],
 ) -> Result<BlockFitResult> {
-    let p = x_block.ncols();
-    let t = y_block.ncols();
-    let device = Device::Cpu;
-
-    let x_tensor = x_block.to_tensor(&device)?;
-
-    let prior_var = median_prior_var(prior_vars).unwrap_or(0.2) as f64;
-
     let params = CaviSusieParams {
         num_components,
         max_iter,
         tol,
-        prior_variance: prior_var,
-        estimate_residual_variance: true,
-        prior_weights: None,
+        prior_variance: median_prior_var(prior_vars).unwrap_or(0.2) as f64,
+        ..CaviSusieParams::default()
     };
+    let x = x_block.to_tensor(&Device::Cpu)?;
+    let fits = fit_susie_cavi_traits(&x, &y_block.map(f64::from), &params)?;
+    Ok(cavi_block_result(fits, x_block).0)
+}
 
-    let mut pip_mat = DMatrix::<f32>::zeros(p, t);
-    let mut eff_mean_mat = DMatrix::<f32>::zeros(p, t);
-    let mut eff_std_mat = DMatrix::<f32>::zeros(p, t);
-    let mut credible_sets = vec![Vec::new(); t];
-    let mut total_elbo = 0.0f32;
+/// Per-trait CAVI fits (a failed trait gets zero results, with a warning) as
+/// one block result, with credible sets pure in `x` (the genotypes of the
+/// fitted variants), and the number of traits fitted. The ELBO is the mean
+/// over the fitted traits.
+pub(crate) fn cavi_block_result(
+    fits: Vec<Result<CaviSusieResult>>,
+    x: &DMatrix<f32>,
+) -> (BlockFitResult, usize) {
+    let (p, t) = (x.ncols(), fits.len());
+    let mut out = BlockFitResult::zeros(p, t, 0.0);
     let mut num_fitted = 0;
-
-    let y = y_block.map(f64::from);
-    for (tt, result) in fit_susie_cavi_traits(&x_tensor, &y, &params)?
-        .into_iter()
-        .enumerate()
-    {
+    for (tt, result) in fits.into_iter().enumerate() {
         let result = match result {
             Ok(r) => r,
             Err(e) => {
@@ -75,27 +70,21 @@ pub fn fit_block_cavi(
             .collect();
         let (mean, se) = mixture_mean_se(p, &result.alpha, &result.mu, &sd);
         for j in 0..p {
-            pip_mat[(j, tt)] = result.pip[j] as f32;
-            eff_mean_mat[(j, tt)] = mean[j] as f32;
-            eff_std_mat[(j, tt)] = se[j] as f32;
+            out.pip[(j, tt)] = result.pip[j] as f32;
+            out.posterior_mean[(j, tt)] = mean[j] as f32;
+            out.posterior_se[(j, tt)] = se[j] as f32;
         }
         let alpha: Vec<Vec<f32>> = result
             .alpha
             .iter()
-            .map(|a| a.iter().map(|&v| v as f32).collect())
+            .map(|a| a.iter().map(|&w| w as f32).collect())
             .collect();
-        credible_sets[tt] = susie_credible_sets(&alpha, x_block);
+        out.credible_sets[tt] = susie_credible_sets(&alpha, x);
         if let Some(&last_elbo) = result.elbo_trace.last() {
-            total_elbo += last_elbo as f32;
+            out.avg_elbo += last_elbo as f32;
             num_fitted += 1;
         }
     }
-
-    Ok(BlockFitResult {
-        pip: pip_mat,
-        posterior_mean: eff_mean_mat,
-        posterior_se: eff_std_mat,
-        avg_elbo: total_elbo / num_fitted.max(1) as f32,
-        credible_sets,
-    })
+    out.avg_elbo /= num_fitted.max(1) as f32;
+    (out, num_fitted)
 }
