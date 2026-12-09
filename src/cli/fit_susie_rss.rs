@@ -347,8 +347,8 @@ fn fit_sgvb(
     // Total ELBO per prior across blocks (logged); each block keeps its own best prior.
     let mut global_elbos = vec![0.0f32; num_priors];
     for (_idx, per_prior) in &sorted_results {
-        for (j, &e) in per_prior.per_prior_elbos.iter().enumerate() {
-            global_elbos[j] += e;
+        for (j, f) in per_prior.fits.iter().enumerate() {
+            global_elbos[j] += f.elbo;
         }
     }
     if fit_config.prior_type == PriorType::Ash {

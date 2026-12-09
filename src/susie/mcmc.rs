@@ -5,9 +5,8 @@ use crate::engine::mcmc::sparse_regression::{
     fit_sparse_regression_mcmc, BernoulliNormalPrior, SoftmaxNormalPrior, SparseRegressionParams,
 };
 use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
-use crate::summary_stats::rss::{observed_groups, RssSvd};
+use crate::summary_stats::rss::{fittable_groups, RssSvd};
 use anyhow::Result;
-use log::debug;
 use nalgebra::DMatrix;
 
 /// MCMC prior type for sparse regression.
@@ -63,16 +62,12 @@ impl RssBlockFitter for McmcSampler {
 
         // Traits observing the same variants share one SVD; a trait's missing
         // variants are left out of its fit and get zero results.
-        for group in observed_groups(z_block) {
-            if !group.is_fittable() {
-                debug!(
-                    "traits {:?}: fewer than 2 z-scores in the block",
-                    group.cols
-                );
-                continue;
-            }
+        for group in fittable_groups(z_block) {
             let (x_obs, z_obs) = group.subset(x_block, z_block)?;
-            let p_obs = group.rows.len();
+            let (p_obs, t_obs) = z_obs.shape();
+            let mut pip = DMatrix::<f32>::zeros(p_obs, t_obs);
+            let mut eff_mean = DMatrix::<f32>::zeros(p_obs, t_obs);
+            let mut eff_std = DMatrix::<f32>::zeros(p_obs, t_obs);
 
             // RSS SVD projection into eigenspace
             let svd = RssSvd::from_genotypes(&x_obs, rss_params.max_rank, rss_params.lambda)?;
@@ -121,12 +116,15 @@ impl RssBlockFitter for McmcSampler {
                     p_obs,
                 );
 
-                for (r, &j) in group.rows.iter().enumerate() {
-                    pip_mat[(j, tt)] = result.pip[r];
-                    eff_mean_mat[(j, tt)] = result.posterior_mean_beta[r];
-                    eff_std_mat[(j, tt)] = std_beta[r];
-                }
+                pip.column_mut(c).copy_from_slice(&result.pip);
+                eff_mean
+                    .column_mut(c)
+                    .copy_from_slice(&result.posterior_mean_beta);
+                eff_std.column_mut(c).copy_from_slice(&std_beta);
             }
+            group.scatter(&pip, &mut pip_mat);
+            group.scatter(&eff_mean, &mut eff_mean_mat);
+            group.scatter(&eff_std, &mut eff_std_mat);
         }
 
         Ok(BlockFitResult {

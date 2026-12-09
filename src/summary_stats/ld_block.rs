@@ -5,7 +5,7 @@ use nalgebra::DMatrix;
 use rand::seq::index::sample;
 use rand::SeedableRng;
 
-use crate::genomics::annotations::{Gene, GeneId};
+use crate::genomics::annotations::{parse_ensembl_id, Gene, GeneId};
 use crate::genomics::coordinates::{chr_eq, chr_stripped};
 use rustc_hash::FxHashMap as HashMap;
 
@@ -410,8 +410,10 @@ pub fn assign_traits(
             skipped: Vec::new(),
         };
     };
-    let unversioned = |id: &str| -> Box<str> { id.split('.').next().unwrap_or(id).into() };
-    let mut by_name: HashMap<Box<str>, usize> = HashMap::default();
+    fn unversioned(id: &str) -> &str {
+        parse_ensembl_id(id).unwrap_or(id)
+    }
+    let mut by_name: HashMap<&str, usize> = HashMap::default();
     for (g, gene) in genes.iter().enumerate() {
         if let GeneId::Ensembl(id) = &gene.gene_id {
             by_name.entry(unversioned(id)).or_insert(g);
@@ -419,7 +421,7 @@ pub fn assign_traits(
     }
     for (g, gene) in genes.iter().enumerate() {
         if let Some(name) = &gene.gene_name {
-            by_name.entry(name.clone()).or_insert(g);
+            by_name.entry(name).or_insert(g);
         }
     }
     // variants of each chromosome, sorted by position: (position, variant)
@@ -437,8 +439,8 @@ pub fn assign_traits(
     };
     for (t, name) in trait_names.iter().enumerate() {
         let gene = by_name
-            .get(name)
-            .or_else(|| by_name.get(&unversioned(name)))
+            .get(name.as_ref())
+            .or_else(|| by_name.get(unversioned(name)))
             .map(|&g| &genes[g]);
         let Some(gene) = gene else {
             out.skipped.push((t, format!("no gene record for {name}")));

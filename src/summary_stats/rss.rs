@@ -278,11 +278,6 @@ pub struct ObservedGroup {
 }
 
 impl ObservedGroup {
-    /// At least two variants observed: enough to fit.
-    pub fn is_fittable(&self) -> bool {
-        self.rows.len() >= 2
-    }
-
     /// Genotypes `x` (n × variants) at the observed variants, and z-scores
     /// (variants × traits) at the observed variants and the group's traits.
     /// `x` is borrowed when every variant is observed.
@@ -312,6 +307,18 @@ impl ObservedGroup {
             }
         }
     }
+}
+
+/// [`observed_groups`] with at least two observed variants; the others are
+/// logged and left out.
+pub fn fittable_groups(z: &DMatrix<f32>) -> Vec<ObservedGroup> {
+    let (fit, skip): (Vec<_>, Vec<_>) = observed_groups(z)
+        .into_iter()
+        .partition(|g| g.rows.len() >= 2);
+    for g in skip {
+        log::debug!("traits {:?}: fewer than 2 z-scores in the block", g.cols);
+    }
+    fit
 }
 
 /// Group the traits (columns) of a block's z-scores (variants × traits, NaN =

@@ -135,7 +135,8 @@ pub fn fit_susie_cavi_traits(
         None => vec![-(p as f64).ln(); p],
     };
     let x_t = x.t()?;
-    let d_all: Vec<f64> = x.sqr()?.sum(0)?.to_vec1()?;
+    let x_sq = x.sqr()?;
+    let d_all: Vec<f64> = x_sq.sum(0)?.to_vec1()?;
 
     // centred responses and observed masks, row-major (n, m); 0 where missing
     let mut yc = vec![0.0f64; n * m];
@@ -175,7 +176,7 @@ pub fn fit_susie_cavi_traits(
     let mask = Tensor::from_vec(mask, (n, m), dev)?;
     if any_missing {
         // d over each response's observed rows: (X∘X)' M
-        let d_obs = x.sqr()?.t()?.matmul(&mask)?.to_vec2::<f64>()?;
+        let d_obs = x_sq.t()?.matmul(&mask)?.to_vec2::<f64>()?;
         for (t, f) in fits.iter_mut().enumerate() {
             if let Ok(f) = f {
                 if f.num_obs < n {
@@ -186,30 +187,33 @@ pub fn fit_susie_cavi_traits(
     }
 
     let level = if m == 1 { Level::Info } else { Level::Debug };
+    // responses still iterating, with their columns of y and the mask
+    let mut active: Vec<usize> = Vec::new();
+    let (mut y_a, mut mask_a) = (yc.clone(), mask.clone());
     for iter in 0..params.max_iter {
-        let active: Vec<usize> = (0..m)
-            .filter(|&t| fits[t].as_ref().is_ok_and(|f| !f.done))
-            .collect();
-        if active.is_empty() {
-            break;
-        }
-        let k = active.len();
-        let (y_a, mask_a) = if k == m {
-            (yc.clone(), mask.clone())
-        } else {
-            let idx = Tensor::from_vec(
-                active.iter().map(|&t| t as u32).collect::<Vec<u32>>(),
-                (k,),
-                dev,
-            )?;
-            (yc.index_select(&idx, 1)?, mask.index_select(&idx, 1)?)
-        };
-        let mut act: Vec<&mut TraitFit> = fits
+        let (now, mut act): (Vec<usize>, Vec<&mut TraitFit>) = fits
             .iter_mut()
             .enumerate()
-            .filter(|(t, _)| active.contains(t))
-            .map(|(_, f)| f.as_mut().expect("active responses are fitted"))
-            .collect();
+            .filter_map(|(t, f)| f.as_mut().ok().filter(|f| !f.done).map(|f| (t, f)))
+            .unzip();
+        if now.is_empty() {
+            break;
+        }
+        let k = now.len();
+        if now != active {
+            active = now;
+            if k < m {
+                let idx = Tensor::from_vec(
+                    active.iter().map(|&t| t as u32).collect::<Vec<u32>>(),
+                    (k,),
+                    dev,
+                )?;
+                y_a = yc.index_select(&idx, 1)?;
+                if any_missing {
+                    mask_a = mask.index_select(&idx, 1)?;
+                }
+            }
+        }
         // residual (n, k) of y - X b, with missing samples zeroed
         let residual = |b: &[f64]| -> Result<Tensor> {
             let r = (&y_a - x.matmul(&Tensor::from_slice(b, (p, k), dev)?)?)?;
@@ -224,7 +228,8 @@ pub fn fit_susie_cavi_traits(
                     net[j * k + a] = f.fitted[j] - f.alpha[ll][j] * f.mu[ll][j];
                 }
             }
-            let xtr = x_t.matmul(&residual(&net)?)?.to_vec2::<f64>()?;
+            // row-major (p, k)
+            let xtr: Vec<f64> = x_t.matmul(&residual(&net)?)?.flatten_all()?.to_vec1()?;
             let sigma2_0 = params.prior_variance;
             for (a, f) in act.iter_mut().enumerate() {
                 let old: Vec<f64> = (0..p).map(|j| f.alpha[ll][j] * f.mu[ll][j]).collect();
@@ -233,7 +238,7 @@ pub fn fit_susie_cavi_traits(
                 for j in 0..p {
                     let dj = f.d[j];
                     f.s2[ll][j] = 1.0 / (dj / f.sigma2 + 1.0 / sigma2_0);
-                    f.mu[ll][j] = f.s2[ll][j] * xtr[j][a] / f.sigma2;
+                    f.mu[ll][j] = f.s2[ll][j] * xtr[j * k + a] / f.sigma2;
                     log_bf[j] = 0.5
                         * (-(1.0 + dj * sigma2_0 / f.sigma2).ln()
                             + f.mu[ll][j] * f.mu[ll][j] / f.s2[ll][j])
