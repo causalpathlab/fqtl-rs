@@ -40,6 +40,68 @@ pub struct BlockFitResult {
     pub avg_elbo: f32,
 }
 
+impl BlockFitResult {
+    /// All-zero results for `p` variants and `k` traits.
+    pub fn zeros(p: usize, k: usize, avg_elbo: f32) -> Self {
+        Self {
+            pip: DMatrix::zeros(p, k),
+            effect_mean: DMatrix::zeros(p, k),
+            effect_std: DMatrix::zeros(p, k),
+            avg_elbo,
+        }
+    }
+}
+
+/// One block's results for the traits fitted there; column `c` of every
+/// matrix is trait `traits[c]`. The shape every fine-mapping command writes.
+pub struct BlockTraitFit {
+    /// Trait indices.
+    pub traits: Vec<usize>,
+    pub fit: BlockFitResult,
+    /// Marginal z-scores, shape (block variants, traits).
+    pub z: DMatrix<f32>,
+}
+
+impl BlockTraitFit {
+    /// The traits with a z-score in `block` out of a result over every trait.
+    pub fn observed(result: &BlockFitResult, block: &LdBlock, zscores: &DMatrix<f32>) -> Self {
+        let z_block = zscores.rows(block.snp_start, block.num_snps());
+        let traits = observed_traits(&z_block);
+        let pick = |m: &DMatrix<f32>| m.select_columns(&traits);
+        Self {
+            fit: BlockFitResult {
+                pip: pick(&result.pip),
+                effect_mean: pick(&result.effect_mean),
+                effect_std: pick(&result.effect_std),
+                avg_elbo: result.avg_elbo,
+            },
+            z: z_block.select_columns(&traits),
+            traits,
+        }
+    }
+}
+
+/// The columns of `z` (a block's z-scores) with at least one observed value.
+pub fn observed_traits<S: nalgebra::RawStorage<f32, nalgebra::Dyn, nalgebra::Dyn>>(
+    z: &nalgebra::Matrix<f32, nalgebra::Dyn, nalgebra::Dyn, S>,
+) -> Vec<usize> {
+    (0..z.ncols())
+        .filter(|&k| z.column(k).iter().any(|v| !v.is_nan()))
+        .collect()
+}
+
+/// [`BlockTraitFit::observed`] for every block of an RSS run.
+pub fn observed_results(
+    results: &[(usize, BlockFitResult)],
+    blocks: &[LdBlock],
+    zscores: &DMatrix<f32>,
+) -> Vec<(usize, BlockTraitFit)> {
+    results
+        .iter()
+        .map(|(b, r)| (*b, BlockTraitFit::observed(r, &blocks[*b], zscores)))
+        .collect()
+}
+
 /// RSS-specific parameters for per-block fitting.
 pub struct RssParams {
     pub max_rank: usize,
@@ -76,6 +138,18 @@ pub struct SumstatInputParams {
     pub max_rank: Option<usize>,
     /// Apply the PVE adjustment to z-scores.
     pub pve_adjust: bool,
+}
+
+impl SumstatInput {
+    /// [`report_top_hits`] for an RSS run's results over every trait.
+    pub fn report_top_hits(&self, results: &[(usize, BlockFitResult)]) {
+        report_top_hits(
+            &observed_results(results, &self.blocks, &self.zscores),
+            &self.blocks,
+            &self.trait_names,
+            &self.geno,
+        );
+    }
 }
 
 /// A PLINK BED region and the individuals to keep from it.
@@ -383,11 +457,8 @@ pub fn fit_blocks<F>(
 where
     F: Fn(usize, &LdBlock) -> Result<BlockFitResult> + Sync,
 {
-    let zeros = |_: usize, block: &LdBlock, avg_elbo: f32| BlockFitResult {
-        pip: DMatrix::<f32>::zeros(block.num_snps(), num_traits),
-        effect_mean: DMatrix::<f32>::zeros(block.num_snps(), num_traits),
-        effect_std: DMatrix::<f32>::zeros(block.num_snps(), num_traits),
-        avg_elbo,
+    let zeros = |_: usize, block: &LdBlock, avg_elbo: f32| {
+        BlockFitResult::zeros(block.num_snps(), num_traits, avg_elbo)
     };
     fit_blocks_with(blocks, num_jobs, zeros, |r| r.avg_elbo, fit)
 }
@@ -473,13 +544,7 @@ pub fn run_blocks<F: RssBlockFitter>(
         fitter.fit_block(&x_block, &z_block, &rss_params, seed)
     })?;
 
-    report_top_hits(
-        &block_results,
-        &input.blocks,
-        &input.zscores,
-        &input.geno,
-        &input.trait_names,
-    );
+    input.report_top_hits(&block_results);
     Ok(block_results)
 }
 
@@ -497,10 +562,9 @@ pub fn write_sumstat_output(
 ) -> Result<()> {
     let t = input.zscores.ncols();
 
-    let variant_rows = build_sumstat_variant_rows(
-        block_results,
+    let variant_rows = variant_rows(
+        &observed_results(block_results, &input.blocks, &input.zscores),
         &input.blocks,
-        &input.zscores,
         &input.trait_names,
     );
 
@@ -549,41 +613,34 @@ pub fn write_sumstat_output(
 /// Log the variants of each block with PIP >= 0.7 (at most 5 per block), by
 /// trait name.
 pub fn report_top_hits(
-    results: &[(usize, BlockFitResult)],
+    results: &[(usize, BlockTraitFit)],
     blocks: &[LdBlock],
-    zscores: &DMatrix<f32>,
-    geno: &GenotypeMatrix,
     trait_names: &[Box<str>],
+    geno: &GenotypeMatrix,
 ) {
-    let t = trait_names.len();
-    for (block_idx, result) in results {
+    for (block_idx, res) in results {
         let block = &blocks[*block_idx];
-        let block_m = block.num_snps();
         let mut hits: Vec<(f32, usize, usize)> = Vec::new();
-        for snp_j in 0..block_m {
-            for trait_k in 0..t {
-                let pip = result.pip[(snp_j, trait_k)];
+        for (c, col) in res.fit.pip.column_iter().enumerate() {
+            for (j, &pip) in col.iter().enumerate() {
                 if pip >= 0.7 {
-                    hits.push((pip, snp_j, trait_k));
+                    hits.push((pip, j, c));
                 }
             }
         }
-        if !hits.is_empty() {
-            hits.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let n_show = hits.len().min(5);
-            for &(pip, snp_j, trait_k) in &hits[..n_show] {
-                let global_snp = block.snp_start + snp_j;
-                let snp_id = &geno.snp_ids[global_snp];
-                let z = zscores[(global_snp, trait_k)];
-                let eff = result.effect_mean[(snp_j, trait_k)];
-                info!(
-                    "  ** {}: trait={}, pip={:.4}, z={:.2}, effect={:.4}",
-                    snp_id, trait_names[trait_k], pip, z, eff,
-                );
-            }
-            if hits.len() > 5 {
-                info!("  ... and {} more with pip >= 0.7", hits.len() - 5);
-            }
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for &(pip, j, c) in hits.iter().take(5) {
+            info!(
+                "  ** {}: trait={}, pip={:.4}, z={:.2}, effect={:.4}",
+                geno.snp_ids[block.snp_start + j],
+                trait_names[res.traits[c]],
+                pip,
+                res.z[(j, c)],
+                res.fit.effect_mean[(j, c)],
+            );
+        }
+        if hits.len() > 5 {
+            info!("  ... and {} more with pip >= 0.7", hits.len() - 5);
         }
     }
 }
@@ -635,36 +692,26 @@ pub fn filter_individuals(geno: &mut GenotypeMatrix, indices: &[usize]) {
         .collect();
 }
 
-/// Build variant result rows from block-level fine-mapping output.
-/// One row per variant and trait of each block, labelled by trait name. A
-/// trait with no z-score in a block (not measured there, or not assigned to it)
-/// has no rows for that block.
-pub fn build_sumstat_variant_rows(
-    sorted_results: &[(usize, BlockFitResult)],
+/// Result rows: one per variant and fitted trait of each block, labelled by
+/// trait name, by position and then trait (the order tabix needs; `results`
+/// are in block order).
+pub fn variant_rows(
+    results: &[(usize, BlockTraitFit)],
     blocks: &[LdBlock],
-    zscores: &DMatrix<f32>,
     trait_names: &[Box<str>],
 ) -> Vec<VariantRow> {
     let mut rows = Vec::new();
-    for (block_idx, result) in sorted_results {
+    for (block_idx, res) in results {
         let block = &blocks[*block_idx];
-        let block_m = block.num_snps();
-        let z_block = zscores.rows(block.snp_start, block_m);
-        let traits: Vec<usize> = (0..zscores.ncols())
-            .filter(|&k| z_block.column(k).iter().any(|z| !z.is_nan()))
-            .collect();
-        for snp_j in 0..block_m {
-            let global_snp = block.snp_start + snp_j;
-            for &trait_k in &traits {
-                rows.push(VariantRow {
-                    snp_idx: global_snp,
-                    labels: vec![trait_names[trait_k].clone()],
-                    pip: result.pip[(snp_j, trait_k)],
-                    effect_mean: result.effect_mean[(snp_j, trait_k)],
-                    effect_std: result.effect_std[(snp_j, trait_k)],
-                    z_marginal: zscores[(global_snp, trait_k)],
-                });
-            }
+        for j in 0..block.num_snps() {
+            rows.extend(res.traits.iter().enumerate().map(|(c, &t)| VariantRow {
+                snp_idx: block.snp_start + j,
+                labels: vec![trait_names[t].clone()],
+                pip: res.fit.pip[(j, c)],
+                effect_mean: res.fit.effect_mean[(j, c)],
+                effect_std: res.fit.effect_std[(j, c)],
+                z_marginal: res.z[(j, c)],
+            }));
         }
     }
     rows

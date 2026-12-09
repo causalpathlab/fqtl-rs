@@ -19,9 +19,9 @@ struct SumstatColumns {
     a1: Option<usize>,
     a2: Option<usize>,
     trait_idx: Option<usize>,
-    /// The trait column holds column indices (`trait_idx`, `phenotype_idx`)
-    /// rather than names (`trait`).
-    trait_is_index: bool,
+    /// The trait column is `trait`, holding names, rather than column indices
+    /// (`trait_idx`, `phenotype_idx`).
+    trait_named: bool,
     n: Option<usize>,
     z: usize,
 }
@@ -36,7 +36,7 @@ const DEFAULT_COLS: SumstatColumns = SumstatColumns {
     a1: Some(4),
     a2: Some(5),
     trait_idx: Some(6),
-    trait_is_index: true,
+    trait_named: false,
     n: Some(7),
     z: 10,
 };
@@ -51,7 +51,7 @@ const LEGACY_COLS: SumstatColumns = SumstatColumns {
     a1: None,
     a2: None,
     trait_idx: Some(4),
-    trait_is_index: true,
+    trait_named: false,
     n: Some(5),
     z: 8,
 };
@@ -83,7 +83,7 @@ fn parse_header(header: &str) -> Option<SumstatColumns> {
         a1: find(&["a1", "ea", "effect_allele", "alt"]),
         a2: find(&["a2", "nea", "non_effect_allele", "other_allele", "ref"]),
         trait_idx: find(&["trait_idx", "trait", "phenotype_idx"]),
-        trait_is_index: find(&["trait_idx", "phenotype_idx"]).is_some(),
+        trait_named: find(&["trait_idx", "phenotype_idx"]).is_none() && find(&["trait"]).is_some(),
         n: find(&["n", "sample_size", "nobs"]),
         z,
     })
@@ -274,9 +274,7 @@ pub fn read_sumstat_zscores_with_n(
 
     // keys of an index column (or the "0" of no trait column) that are all
     // integers are column indices; otherwise keys are names
-    let as_index = cols
-        .as_ref()
-        .is_none_or(|c| c.trait_is_index || c.trait_idx.is_none());
+    let as_index = !cols.as_ref().is_some_and(|c| c.trait_named);
     let indices: Option<Vec<usize>> = if as_index {
         trait_keys.iter().map(|k| k.parse().ok()).collect()
     } else {

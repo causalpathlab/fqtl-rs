@@ -406,6 +406,28 @@ pub fn read_gtf(
 ///
 /// Expected columns: `chr start end gene_id [gene_name [strand]]`.
 /// TSS is inferred from start/end based on strand (default: Forward -> start).
+/// Gene annotations from a BED file (a path ending in `.bed` or `.bed.gz`;
+/// the region bounds are not applied) or else a GTF/GFF file.
+pub fn read_gene_annotations(
+    path: &str,
+    chromosome_filter: Option<&str>,
+    start_filter: Option<u64>,
+    end_filter: Option<u64>,
+    cis_window: u64,
+) -> Result<GeneAnnotations> {
+    if path.ends_with(".bed") || path.ends_with(".bed.gz") {
+        read_bed_annotations(path, chromosome_filter, cis_window)
+    } else {
+        read_gtf(
+            path,
+            chromosome_filter,
+            start_filter,
+            end_filter,
+            cis_window,
+        )
+    }
+}
+
 pub fn read_bed_annotations(
     bed_path: &str,
     chromosome_filter: Option<&str>,

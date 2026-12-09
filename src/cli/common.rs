@@ -3,7 +3,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::Device;
-use fqtl_rs::genomics::annotations::{read_bed_annotations, read_gtf};
+use fqtl_rs::genomics::annotations::read_gene_annotations;
 use fqtl_rs::io::genotype::GenotypeMatrix;
 use fqtl_rs::io::text::{read_lines_of_words, read_lines_of_words_delim};
 use fqtl_rs::summary_stats::pipeline::{parse_prior_vars, GenotypeInputParams, LdBlockInputParams};
@@ -483,11 +483,7 @@ impl GeneArgs {
         let genes = match self.genes.as_deref() {
             None => None,
             Some(path) => {
-                let genes = if path.ends_with(".bed") || path.ends_with(".bed.gz") {
-                    read_bed_annotations(path, chromosome, 0)?.genes
-                } else {
-                    read_gtf(path, chromosome, None, None, 0)?.genes
-                };
+                let genes = read_gene_annotations(path, chromosome, None, None, 0)?.genes;
                 ensure!(
                     !genes.is_empty(),
                     "--genes {path}: no genes read{} (BED files must end in .bed or .bed.gz)",
@@ -528,23 +524,6 @@ pub fn skipped_json(names: &[Box<str>], skipped: &[(usize, String)]) -> serde_js
         .iter()
         .map(|(t, why)| serde_json::json!({"trait": names[*t], "reason": why}))
         .collect()
-}
-
-/// Log the variants of one block with PIP >= 0.7 (at most 5), by trait name.
-pub fn log_top_hits(block: &LdBlock, names: &[&str], pip: &DMatrix<f32>, geno: &GenotypeMatrix) {
-    let mut hits: Vec<(f32, usize, usize)> = Vec::new();
-    for (c, col) in pip.column_iter().enumerate() {
-        for (j, &v) in col.iter().enumerate() {
-            if v >= 0.7 {
-                hits.push((v, j, c));
-            }
-        }
-    }
-    hits.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for &(v, j, c) in hits.iter().take(5) {
-        let snp = &geno.snp_ids[block.snp_start + j];
-        info!("  ** {snp}: trait={}, pip={v:.4}", names[c]);
-    }
 }
 
 // ── Phenotypes ───────────────────────────────────────────────────────────────
@@ -653,8 +632,11 @@ impl PhenotypeArgs {
                 self.pheno
             );
         }
+        // each kept individual's table rows, looked up once
+        let ids = || keep.iter().map(|&i| &geno.individual_ids[i]);
+        let y_rows: Vec<&[f64]> = ids().map(|id| pheno.rows[id].as_slice()).collect();
         let y = DMatrix::from_fn(n, cols.len(), |r, c| {
-            let v = pheno.rows[&geno.individual_ids[keep[r]]][cols[c]];
+            let v = y_rows[r][cols[c]];
             if v.is_finite() {
                 v
             } else {
@@ -662,9 +644,10 @@ impl PhenotypeArgs {
             }
         });
         let w = match &covar {
-            Some(t) => DMatrix::from_fn(n, t.names.len(), |r, c| {
-                t.rows[&geno.individual_ids[keep[r]]][c]
-            }),
+            Some(t) => {
+                let w_rows: Vec<&[f64]> = ids().map(|id| t.rows[id].as_slice()).collect();
+                DMatrix::from_fn(n, t.names.len(), |r, c| w_rows[r][c])
+            }
             None => DMatrix::zeros(n, 0),
         };
         let names = cols.iter().map(|&c| pheno.names[c].clone()).collect();

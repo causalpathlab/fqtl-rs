@@ -3,12 +3,13 @@ use clap::Args;
 use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::parquet::{write_table, Column};
 use fqtl_rs::io::plink::BedReader;
-use fqtl_rs::io::results::{write_parameters, write_variant_results, VariantRow};
+use fqtl_rs::io::results::{write_parameters, write_variant_results};
 use fqtl_rs::linalg::dmatrix::subset_columns;
 use fqtl_rs::natto::rounds::{bonferroni_cutoff, NUM_CUTS};
 use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
 use fqtl_rs::summary_stats::pipeline::{
-    filter_individuals, read_genotypes, select_ld_blocks, GenotypeInputParams,
+    filter_individuals, read_genotypes, select_ld_blocks, variant_rows, BlockFitResult,
+    BlockTraitFit, GenotypeInputParams,
 };
 use fqtl_rs::summary_stats::LdBlock;
 use log::{info, warn};
@@ -158,10 +159,9 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
     );
 
     let w = pheno.w;
-    let all: Vec<usize> = (0..n).collect();
     let w = match &args.pc_bed {
         Some(prefix) => {
-            let pcs = ancestry_pcs(prefix, &geno, &all, args.num_pcs)?;
+            let pcs = ancestry_pcs(prefix, &geno, args.num_pcs)?;
             let mut wp = DMatrix::zeros(n, w.ncols() + pcs.ncols());
             wp.columns_mut(0, w.ncols()).copy_from(&w);
             wp.columns_mut(w.ncols(), pcs.ncols()).copy_from(&pcs);
@@ -169,13 +169,16 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
         }
         None => w,
     };
-    let g = dosage_matrix(&geno, &all);
     let blocks = select_ld_blocks(&geno, &args.ld.to_params(args.rng.seed))?;
     info!("Using {} LD blocks", blocks.len());
     let assigned =
         args.genes
             .assign(&blocks, &geno, names, args.genotypes.chromosome.as_deref())?;
     let mut skipped = assigned.skipped;
+    let mut is_skipped = vec![false; names.len()];
+    for (t, _) in &skipped {
+        is_skipped[*t] = true;
+    }
 
     // ── fit ─────────────────────────────────────────────────────────────
     let params = NattoParams {
@@ -196,6 +199,7 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
         ..NattoParams::default()
     };
     let mut fits: Vec<TraitFit> = Vec::new();
+    let mut n_rounded = 0usize;
     for (b, block) in blocks.iter().enumerate() {
         let traits = &assigned.per_block[b];
         if traits.is_empty() {
@@ -208,7 +212,8 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
             block.num_snps(),
             traits.len()
         );
-        let g_block = g.columns(block.snp_start, block.num_snps()).into_owned();
+        let (g_block, rounded) = dosage_matrix(&geno, block);
+        n_rounded += rounded;
         let y_block = subset_columns(&pheno.y, traits.iter().copied())?;
         let results = natto::fit_natto_traits(&y_block, &g_block, &w, &params)?;
         for (&t, res) in traits.iter().zip(results) {
@@ -220,33 +225,24 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
                 }),
                 // reported once per trait: without --genes a trait that cannot
                 // be fitted fails the same way in every block
-                Err(e) if !skipped.iter().any(|(s, _)| *s == t) => {
+                Err(e) if !is_skipped[t] => {
                     warn!("trait {} in block {b}: {e}; not fitted", names[t]);
                     skipped.push((t, format!("block {b}: {e}")));
+                    is_skipped[t] = true;
                 }
                 Err(_) => {}
             }
         }
     }
 
+    if n_rounded > 0 {
+        info!("rounded {n_rounded} imputed or non-integer genotype calls to 0/1/2");
+    }
+
     // ── output ──────────────────────────────────────────────────────────
     let out = &args.run.output;
     let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
-    // by position, then trait, so the file stays sorted for tabix
-    let mut rows: Vec<VariantRow> = Vec::new();
-    for block_fits in fits.chunk_by(|a, b| a.block == b.block) {
-        let block = &blocks[block_fits[0].block];
-        for j in 0..block.num_snps() {
-            rows.extend(block_fits.iter().map(|f| VariantRow {
-                snp_idx: block.snp_start + j,
-                labels: vec![names[f.trait_idx].clone()],
-                pip: f.res.pip[j] as f32,
-                effect_mean: f.res.last().theta[j] as f32,
-                effect_std: f.res.last().se[j] as f32,
-                z_marginal: f.res.first().z_wald[j] as f32,
-            }));
-        }
-    }
+    let rows = variant_rows(&block_results(&fits, &blocks), &blocks, names);
     write_variant_results(
         &format!("{out}.variants.bed.gz"),
         &["trait"],
@@ -310,12 +306,7 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
 /// Top `k` PCs of the genome-wide genotypes at `prefix`, for the kept
 /// individuals in order. Variants that are also being fine-mapped are dropped,
 /// since a PC built from them would reveal each one's own genotype.
-fn ancestry_pcs(
-    prefix: &str,
-    geno: &GenotypeMatrix,
-    keep: &[usize],
-    k: usize,
-) -> Result<DMatrix<f64>> {
+fn ancestry_pcs(prefix: &str, geno: &GenotypeMatrix, k: usize) -> Result<DMatrix<f64>> {
     let gw = BedReader::new(prefix)?.read(None, None)?;
     let row: HashMap<&str, usize> = gw
         .individual_ids
@@ -333,10 +324,10 @@ fn ancestry_pcs(
             gw.num_snps() - cols.len()
         );
     }
-    let rows = keep
+    let rows = geno
+        .individual_ids
         .iter()
-        .map(|&i| {
-            let id = &geno.individual_ids[i];
+        .map(|id| {
             row.get(id.as_ref())
                 .copied()
                 .with_context(|| format!("individual '{id}' missing from {prefix}"))
@@ -350,13 +341,14 @@ fn ancestry_pcs(
     Ok(pcs)
 }
 
-/// Dosages of the kept individuals as 0/1/2. The reader mean-imputes missing
-/// calls, leaving fractional dosages; those (and any NaN left) are rounded to
-/// the nearest genotype, since the cuts need hard 0/1/2 values.
-fn dosage_matrix(geno: &GenotypeMatrix, keep: &[usize]) -> DMatrix<f64> {
+/// A block's dosages as 0/1/2. The reader mean-imputes missing calls, leaving
+/// fractional dosages; those (and any NaN left) are rounded to the nearest
+/// genotype, since the cuts need hard 0/1/2 values.
+/// Also returns the number of calls rounded.
+fn dosage_matrix(geno: &GenotypeMatrix, block: &LdBlock) -> (DMatrix<f64>, usize) {
     let mut n_rounded = 0usize;
-    let g = DMatrix::from_fn(keep.len(), geno.num_snps(), |r, j| {
-        let v = geno.genotypes[(keep[r], j)] as f64;
+    let g = DMatrix::from_fn(geno.num_individuals(), block.num_snps(), |i, j| {
+        let v = geno.genotypes[(i, block.snp_start + j)] as f64;
         let h = if v.is_finite() {
             v.round().clamp(0.0, 2.0)
         } else {
@@ -367,10 +359,31 @@ fn dosage_matrix(geno: &GenotypeMatrix, keep: &[usize]) -> DMatrix<f64> {
         }
         h
     });
-    if n_rounded > 0 {
-        info!("rounded {n_rounded} imputed or non-integer genotype calls to 0/1/2");
-    }
-    g
+    (g, n_rounded)
+}
+
+/// The fits of each block (`fits` are in block order) as one result per block:
+/// final-round effect and se, and the round-1 Wald z.
+fn block_results(fits: &[TraitFit], blocks: &[LdBlock]) -> Vec<(usize, BlockTraitFit)> {
+    fits.chunk_by(|a, b| a.block == b.block)
+        .map(|fs| {
+            let m = blocks[fs[0].block].num_snps();
+            let col = |v: fn(&NattoResult) -> &[f64]| {
+                DMatrix::from_fn(m, fs.len(), |j, c| v(&fs[c].res)[j] as f32)
+            };
+            let fit = BlockTraitFit {
+                traits: fs.iter().map(|f| f.trait_idx).collect(),
+                fit: BlockFitResult {
+                    pip: col(|r| &r.pip),
+                    effect_mean: col(|r| &r.last().theta),
+                    effect_std: col(|r| &r.last().se),
+                    avg_elbo: f32::NAN,
+                },
+                z: col(|r| &r.first().z_wald),
+            };
+            (fs[0].block, fit)
+        })
+        .collect()
 }
 
 /// Long table: one row per trait × round × variant × {aggregate, cut 1, cut 2}. `z` is
