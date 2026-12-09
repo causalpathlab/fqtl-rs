@@ -44,6 +44,8 @@ pub struct NattoParams {
     pub max_eta_levels: usize,
     pub ridge: f64,
     pub seed: u64,
+    /// Backfitting sweeps after the forward rounds (0 = off, Algorithm 1).
+    pub backfit_sweeps: usize,
 }
 
 impl Default for NattoParams {
@@ -59,6 +61,7 @@ impl Default for NattoParams {
             max_eta_levels: 8,
             ridge: 1e-4,
             seed: 42,
+            backfit_sweeps: 0,
         }
     }
 }
@@ -83,12 +86,13 @@ pub struct RoundStats {
 pub struct NattoResult {
     /// One entry per round run; the last is the one reported.
     pub history: Vec<RoundStats>,
-    /// `alpha[l][j]`, one row per selecting round.
+    /// `alpha[l][j]`, one row per selected effect (after backfitting).
     pub alpha: Vec<Vec<f64>>,
-    /// Credible set of each selecting round (variant indices, by decreasing alpha).
+    /// Credible set of each effect (variant indices, by decreasing alpha).
     pub credible_sets: Vec<Vec<usize>>,
     pub pip: Vec<f64>,
     pub cutoff: f64,
+    pub backfit_sweeps_run: usize,
 }
 
 impl NattoResult {
@@ -119,6 +123,22 @@ impl Prediction {
     }
 }
 
+impl Prediction {
+    /// `coef = alpha * theta`, `total = g coef`.
+    fn new(g: &DMatrix<f64>, alpha: &[f64], theta: &[f64]) -> Self {
+        let coef: Vec<f64> = alpha.iter().zip(theta).map(|(a, t)| a * t).collect();
+        let total = (g * DVector::from_column_slice(&coef)).data.into();
+        Self { coef, total }
+    }
+}
+
+/// One selected single effect.
+struct Effect {
+    alpha: Vec<f64>,
+    cs: Vec<usize>,
+    pred: Prediction,
+}
+
 struct VariantFit {
     agg: Aggregate,
     cuts: [Option<Contrast>; NUM_CUTS],
@@ -133,32 +153,67 @@ pub fn exposed(g: f64, cut: usize) -> bool {
 /// Inputs shared by every variant's fit in a round.
 struct Ctx<'a> {
     y: &'a [f64],
+    g: &'a DMatrix<f64>,
     w: &'a DMatrix<f64>,
     folds: &'a Folds,
+    cut_ok: &'a [[bool; NUM_CUTS]],
     /// ABF prior variance.
     w0: f64,
     params: &'a NattoParams,
 }
 
-fn fit_variant(ctx: &Ctx, g_j: &[f64], etas: &[Vec<f64>], cut_ok: [bool; NUM_CUTS]) -> VariantFit {
-    let arms: [Option<Vec<bool>>; NUM_CUTS] =
-        std::array::from_fn(|c| cut_ok[c].then(|| g_j.iter().map(|&g| exposed(g, c)).collect()));
-    let props = crossfit_propensities(
-        arms.each_ref().map(|a| a.as_deref()),
-        ctx.w,
-        etas,
-        ctx.folds,
-        ctx.params.max_eta_levels,
-        ctx.params.ridge,
-    );
-    let clip = ctx.params.clip;
-    let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
-        let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
-        let e: Vec<f64> = e.iter().map(|v| v.clamp(clip, 1.0 - clip)).collect();
-        Some(hajek(ctx.y, a, &e))
-    });
-    let agg = aggregate(&cuts.each_ref().map(Option::as_ref), ctx.w0);
-    VariantFit { agg, cuts }
+impl Ctx<'_> {
+    fn col(&self, j: usize) -> &[f64] {
+        let n = self.g.nrows();
+        &self.g.as_slice()[j * n..(j + 1) * n]
+    }
+
+    /// Estimate every variant with the given effects' predictions (own term
+    /// left out) as extra propensity confounders.
+    fn round(&self, preds: &[&Prediction], prior: &[f64]) -> RoundStats {
+        let p = self.g.ncols();
+        let fits: Vec<VariantFit> = (0..p)
+            .into_par_iter()
+            .map(|j| {
+                let g_j = self.col(j);
+                let etas: Vec<Vec<f64>> = preds.iter().map(|pr| pr.without(j, g_j)).collect();
+                self.fit_variant(j, &etas)
+            })
+            .collect();
+        round_stats(&fits, prior)
+    }
+
+    /// Single-effect selection from a round's z-scores.
+    fn select(&self, stats: &RoundStats, prior: &[f64]) -> Effect {
+        let alpha = softmax_alpha(&stats.z, prior);
+        let cs = credible_set(&alpha, self.params.coverage);
+        let pred = Prediction::new(self.g, &alpha, &stats.theta);
+        Effect { alpha, cs, pred }
+    }
+
+    fn fit_variant(&self, j: usize, etas: &[Vec<f64>]) -> VariantFit {
+        let g_j = self.col(j);
+        let cut_ok = self.cut_ok[j];
+        let arms: [Option<Vec<bool>>; NUM_CUTS] = std::array::from_fn(|c| {
+            cut_ok[c].then(|| g_j.iter().map(|&g| exposed(g, c)).collect())
+        });
+        let props = crossfit_propensities(
+            arms.each_ref().map(|a| a.as_deref()),
+            self.w,
+            etas,
+            self.folds,
+            self.params.max_eta_levels,
+            self.params.ridge,
+        );
+        let clip = self.params.clip;
+        let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
+            let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
+            let e: Vec<f64> = e.iter().map(|v| v.clamp(clip, 1.0 - clip)).collect();
+            Some(hajek(self.y, a, &e))
+        });
+        let agg = aggregate(&cuts.each_ref().map(Option::as_ref), self.w0);
+        VariantFit { agg, cuts }
+    }
 }
 
 /// Which cuts have at least `min_arm` samples in both arms of every training fold.
@@ -205,12 +260,166 @@ pub fn credible_set(alpha: &[f64], coverage: f64) -> Vec<usize> {
 
 /// Run NATTO on one outcome `y` (n), dosages `g` (n × p, values 0/1/2) and
 /// measured confounders `w` (n × q; q may be 0).
+///
+/// Forward rounds select one effect each, as in Algorithm 1. With
+/// `backfit_sweeps > 0`, each selected effect is then revisited in turn: its
+/// selection is redone with the *other* effects' predictions in every
+/// variant's propensity covariates, so an early selection that only stood in
+/// for causal variants found later can be replaced (or dropped, if nothing
+/// clears the cutoff). Sweeps stop when no credible set changes. A final round
+/// with all effects gives the reported estimates.
 pub fn natto(
     y: &[f64],
     g: &DMatrix<f64>,
     w: &DMatrix<f64>,
     params: &NattoParams,
 ) -> Result<NattoResult> {
+    let (n, p) = g.shape();
+    validate(y, g, w, params)?;
+
+    let cutoff = params.cutoff.unwrap_or_else(|| {
+        Normal::new(0.0, 1.0)
+            .expect("standard normal")
+            .inverse_cdf(1.0 - 0.05 / (2.0 * p as f64))
+    });
+    let ybar = y.iter().sum::<f64>() / n as f64;
+    let ysd = (y.iter().map(|v| (v - ybar) * (v - ybar)).sum::<f64>() / n as f64).sqrt();
+    ensure!(ysd > 0.0, "outcome is constant");
+    let w0 = (params.prior_sd_ratio * ysd).powi(2);
+
+    let mut label: Vec<usize> = (0..n).map(|i| i % params.num_folds).collect();
+    label.shuffle(&mut StdRng::seed_from_u64(params.seed));
+    let folds = Folds::new(&label, params.num_folds);
+
+    // column-major: variant j's dosages are one contiguous slice
+    let col = |j: usize| &g.as_slice()[j * n..(j + 1) * n];
+    let cut_ok: Vec<[bool; NUM_CUTS]> = (0..p)
+        .map(|j| usable_cuts(col(j), &folds, params.min_arm))
+        .collect();
+    info!(
+        "natto: n={}, p={}, cutoff |z|={:.3}, cut1 usable {}, cut2 usable {}",
+        n,
+        p,
+        cutoff,
+        cut_ok.iter().filter(|c| c[0]).count(),
+        cut_ok.iter().filter(|c| c[1]).count()
+    );
+
+    let ctx = Ctx {
+        y,
+        g,
+        w,
+        folds: &folds,
+        cut_ok: &cut_ok,
+        w0,
+        params,
+    };
+    let mut history = Vec::new();
+    let mut effects: Vec<Effect> = Vec::new();
+
+    // ── forward rounds ──────────────────────────────────────────────────
+    for round in 1..=params.max_effects + 1 {
+        let prior = prior_excluding(p, effects.iter());
+        let preds: Vec<&Prediction> = effects.iter().map(|e| &e.pred).collect();
+        let stats = ctx.round(&preds, &prior);
+        let max_z = max_selectable_z(&stats);
+        info!("round {}: max selectable |z| = {:.3}", round, max_z);
+        history.push(stats);
+        if round == params.max_effects + 1 || max_z < cutoff {
+            break;
+        }
+        let stats = history.last().expect("pushed");
+        let eff = ctx.select(stats, &prior);
+        info!("round {}: credible set {:?}", round, eff.cs);
+        effects.push(eff);
+    }
+
+    // ── backfitting sweeps ──────────────────────────────────────────────
+    let mut sweeps_run = 0;
+    if params.backfit_sweeps > 0 && !effects.is_empty() {
+        for sweep in 1..=params.backfit_sweeps {
+            sweeps_run = sweep;
+            let mut changed = false;
+            let mut r = 0;
+            while r < effects.len() {
+                let others = effects
+                    .iter()
+                    .enumerate()
+                    .filter(|&(l, _)| l != r)
+                    .map(|(_, e)| e);
+                let prior = prior_excluding(p, others.clone());
+                let preds: Vec<&Prediction> = others.map(|e| &e.pred).collect();
+                let stats = ctx.round(&preds, &prior);
+                let max_z = max_selectable_z(&stats);
+                if max_z < cutoff {
+                    info!("backfit {sweep}: effect {r} dropped (max |z| {max_z:.3})");
+                    effects.remove(r);
+                    history.push(stats);
+                    changed = true;
+                    continue;
+                }
+                let eff = ctx.select(&stats, &prior);
+                if sorted(&eff.cs) != sorted(&effects[r].cs) {
+                    info!(
+                        "backfit {sweep}: effect {r} {:?} -> {:?}",
+                        effects[r].cs, eff.cs
+                    );
+                    changed = true;
+                }
+                effects[r] = eff;
+                history.push(stats);
+                r += 1;
+            }
+            if !changed {
+                break;
+            }
+        }
+        // final round: every variant adjusted for all effects
+        let prior = prior_excluding(p, effects.iter());
+        let preds: Vec<&Prediction> = effects.iter().map(|e| &e.pred).collect();
+        history.push(ctx.round(&preds, &prior));
+    }
+
+    let alpha: Vec<Vec<f64>> = effects.iter().map(|e| e.alpha.clone()).collect();
+    Ok(NattoResult {
+        history,
+        pip: compute_pip(&alpha, p),
+        alpha,
+        credible_sets: effects.into_iter().map(|e| e.cs).collect(),
+        cutoff,
+        backfit_sweeps_run: sweeps_run,
+    })
+}
+
+fn sorted(v: &[usize]) -> Vec<usize> {
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    s
+}
+
+/// Uniform prior, zero on every variant in the given effects' credible sets.
+fn prior_excluding<'a>(p: usize, effects: impl Iterator<Item = &'a Effect>) -> Vec<f64> {
+    let mut prior = vec![1.0 / p as f64; p];
+    for e in effects {
+        for &j in &e.cs {
+            prior[j] = 0.0;
+        }
+    }
+    prior
+}
+
+/// Largest |z| among selectable variants (0 if none, below any cutoff).
+fn max_selectable_z(stats: &RoundStats) -> f64 {
+    stats
+        .z
+        .iter()
+        .zip(&stats.selectable)
+        .filter(|(_, &s)| s)
+        .map(|(z, _)| z.abs())
+        .fold(0.0, f64::max)
+}
+
+fn validate(y: &[f64], g: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<()> {
     let (n, p) = g.shape();
     ensure!(y.len() == n, "y has {} samples, genotypes {}", y.len(), n);
     ensure!(
@@ -261,96 +470,7 @@ pub fn natto(
         params.max_eta_levels >= 2,
         "max_eta_levels must be at least 2"
     );
-
-    let cutoff = params.cutoff.unwrap_or_else(|| {
-        Normal::new(0.0, 1.0)
-            .expect("standard normal")
-            .inverse_cdf(1.0 - 0.05 / (2.0 * p as f64))
-    });
-    let ybar = y.iter().sum::<f64>() / n as f64;
-    let ysd = (y.iter().map(|v| (v - ybar) * (v - ybar)).sum::<f64>() / n as f64).sqrt();
-    ensure!(ysd > 0.0, "outcome is constant");
-    let w0 = (params.prior_sd_ratio * ysd).powi(2);
-
-    let mut label: Vec<usize> = (0..n).map(|i| i % params.num_folds).collect();
-    label.shuffle(&mut StdRng::seed_from_u64(params.seed));
-    let folds = Folds::new(&label, params.num_folds);
-
-    // column-major: variant j's dosages are one contiguous slice
-    let col = |j: usize| &g.as_slice()[j * n..(j + 1) * n];
-    let cut_ok: Vec<[bool; NUM_CUTS]> = (0..p)
-        .map(|j| usable_cuts(col(j), &folds, params.min_arm))
-        .collect();
-    info!(
-        "natto: n={}, p={}, cutoff |z|={:.3}, cut1 usable {}, cut2 usable {}",
-        n,
-        p,
-        cutoff,
-        cut_ok.iter().filter(|c| c[0]).count(),
-        cut_ok.iter().filter(|c| c[1]).count()
-    );
-
-    let ctx = Ctx {
-        y,
-        w,
-        folds: &folds,
-        w0,
-        params,
-    };
-    let mut prior = vec![1.0 / p as f64; p];
-    let mut preds: Vec<Prediction> = Vec::new();
-    let mut history = Vec::new();
-    let mut alpha_hist = Vec::new();
-    let mut cs_hist = Vec::new();
-
-    for round in 1..=params.max_effects + 1 {
-        let fits: Vec<VariantFit> = (0..p)
-            .into_par_iter()
-            .map(|j| {
-                let etas: Vec<Vec<f64>> = preds.iter().map(|pr| pr.without(j, col(j))).collect();
-                fit_variant(&ctx, col(j), &etas, cut_ok[j])
-            })
-            .collect();
-
-        let stats = round_stats(&fits, &prior);
-        // with nothing selectable this is 0, below the (positive) cutoff
-        let max_z = stats
-            .z
-            .iter()
-            .zip(&stats.selectable)
-            .filter(|(_, &s)| s)
-            .map(|(z, _)| z.abs())
-            .fold(0.0, f64::max);
-        info!("round {}: max selectable |z| = {:.3}", round, max_z);
-        if round == params.max_effects + 1 || max_z < cutoff {
-            history.push(stats);
-            break;
-        }
-
-        let alpha = softmax_alpha(&stats.z, &prior);
-        let cs = credible_set(&alpha, params.coverage);
-        info!(
-            "round {}: credible set {:?} (alpha top {:.3})",
-            round, cs, alpha[cs[0]]
-        );
-        for &j in &cs {
-            prior[j] = 0.0;
-        }
-        let coef: Vec<f64> = alpha.iter().zip(&stats.theta).map(|(a, t)| a * t).collect();
-        let total = (g * DVector::from_column_slice(&coef)).data.into();
-        preds.push(Prediction { coef, total });
-        history.push(stats);
-        alpha_hist.push(alpha);
-        cs_hist.push(cs);
-    }
-
-    Ok(NattoResult {
-        history,
-        pip: compute_pip(&alpha_hist, p),
-        alpha: alpha_hist,
-        credible_sets: cs_hist,
-        cutoff,
-    })
+    Ok(())
 }
 
 fn round_stats(fits: &[VariantFit], prior: &[f64]) -> RoundStats {

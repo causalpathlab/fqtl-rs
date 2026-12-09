@@ -14,6 +14,10 @@
 //!   `h2`, `pve_conf` and the rest. Confounding is a nonlinear function of the
 //!   standardized ancestry (`sin(2x)`, `x^2/2`, `x/2`, cycled); `pve_conf = 0`
 //!   removes the ancestry → outcome path.
+//! - Noise ([`NoiseModel`]): Gaussian; Student t (3 df, heavy tails);
+//!   centered chi-square with 1 df (skewed); or Gaussian whose sd depends on
+//!   `num_vqtl` null variants (variance QTLs: they change the spread of `Y`,
+//!   not its mean). Every model is scaled to the same noise variance.
 //! - Effects: one causal variant in the middle of each of the first
 //!   `n_causal` blocks, mode additive `b G`, dominant `b 1[G>=1]` or
 //!   recessive `b 1[G=2]`.
@@ -24,7 +28,7 @@ use anyhow::{ensure, Result};
 use nalgebra::DMatrix;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use rand_distr::{Beta, Distribution, Gamma, StandardNormal};
+use rand_distr::{Beta, Distribution, Gamma, StandardNormal, StudentT};
 use statrs::distribution::{ContinuousCDF, Normal};
 use std::str::FromStr;
 
@@ -66,6 +70,42 @@ impl FromStr for EffectMode {
     }
 }
 
+/// Distribution of the outcome noise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoiseModel {
+    Gaussian,
+    /// Student t with 3 degrees of freedom.
+    StudentT,
+    /// Centered chi-square with 1 degree of freedom.
+    Skewed,
+    /// Gaussian with sd `exp(vqtl_effect * sum_v (G_v - mean))`, rescaled.
+    VarianceQtl,
+}
+
+impl NoiseModel {
+    pub fn name(self) -> &'static str {
+        match self {
+            NoiseModel::Gaussian => "gaussian",
+            NoiseModel::StudentT => "t3",
+            NoiseModel::Skewed => "skewed",
+            NoiseModel::VarianceQtl => "vqtl",
+        }
+    }
+}
+
+impl FromStr for NoiseModel {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gaussian" | "normal" => Ok(NoiseModel::Gaussian),
+            "t" | "t3" | "student" => Ok(NoiseModel::StudentT),
+            "skewed" | "chisq" => Ok(NoiseModel::Skewed),
+            "vqtl" | "variance-qtl" => Ok(NoiseModel::VarianceQtl),
+            other => anyhow::bail!("unknown noise model '{other}' (gaussian, t3, skewed, vqtl)"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DosageSimParams {
     pub num_individuals: usize,
@@ -83,6 +123,14 @@ pub struct DosageSimParams {
     /// Cycled over the causal variants.
     pub modes: Vec<EffectMode>,
     pub num_noise_covar: usize,
+    /// Unlinked genome-wide variants from the same ancestry (for PCs; never causal).
+    pub num_background_snps: usize,
+    pub noise: NoiseModel,
+    /// Null variants that scale the noise sd (`NoiseModel::VarianceQtl` only),
+    /// one per block after the causal blocks.
+    pub num_vqtl: usize,
+    /// Log-sd change per allele of each variance QTL.
+    pub vqtl_effect: f64,
     pub chromosome: Box<str>,
     pub snp_spacing: u64,
     pub seed: u64,
@@ -109,6 +157,10 @@ impl Default for DosageSimParams {
                 EffectMode::Recessive,
             ],
             num_noise_covar: 0,
+            num_background_snps: 0,
+            noise: NoiseModel::Gaussian,
+            num_vqtl: 3,
+            vqtl_effect: 0.4,
             chromosome: "1".into(),
             snp_spacing: 1000,
             seed: 42,
@@ -129,6 +181,11 @@ pub struct DosageSim {
     pub beta: Vec<f64>,
     /// True Hájek targets of the two cuts (`G>=1`, `G>=2`), given the ancestry.
     pub theta_cut: Vec<[f64; 2]>,
+    /// Background dosages (n × `num_background_snps`), independent of the
+    /// tested variants given ancestry; empty when not requested.
+    pub background: DMatrix<f64>,
+    /// Variance-QTL variants (empty unless `NoiseModel::VarianceQtl`).
+    pub vqtl: Vec<usize>,
 }
 
 /// Mean and population standard deviation.
@@ -174,6 +231,17 @@ pub fn simulate_dosage_confounded(params: &DosageSimParams) -> Result<DosageSim>
     let causal: Vec<usize> = (0..params.num_causal)
         .map(|b| (b * bs + bs / 2).min(p - 1))
         .collect();
+    let vqtl: Vec<usize> = if params.noise == NoiseModel::VarianceQtl {
+        ensure!(
+            params.num_causal + params.num_vqtl <= p.div_ceil(bs),
+            "num_causal + num_vqtl must not exceed the number of blocks"
+        );
+        (params.num_causal..params.num_causal + params.num_vqtl)
+            .map(|b| (b * bs + bs / 2).min(p - 1))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // ── allele frequencies ──────────────────────────────────────────────
     let mut freq = DMatrix::<f64>::zeros(k, p); // population × variant
@@ -274,10 +342,34 @@ pub fn simulate_dosage_confounded(params: &DosageSimParams) -> Result<DosageSim>
         conf.iter_mut().for_each(|x| *x *= sc);
     }
     let noise_sd = (1.0 - params.h2 - params.pve_conf).sqrt();
+    // per-sample sd multiplier, mean square 1 (variance QTLs only)
+    let scale: Vec<f64> = if vqtl.is_empty() {
+        vec![1.0; n]
+    } else {
+        let mut ls = vec![0.0; n];
+        for &v in &vqtl {
+            let m = g.column(v).mean();
+            for (i, l) in ls.iter_mut().enumerate() {
+                *l += params.vqtl_effect * (g[(i, v)] - m);
+            }
+        }
+        let s: Vec<f64> = ls.iter().map(|l| l.exp()).collect();
+        let rms = (s.iter().map(|x| x * x).sum::<f64>() / n as f64).sqrt();
+        s.iter().map(|x| x / rms).collect()
+    };
+    let t3 = StudentT::new(3.0)?;
     let y: Vec<f64> = (0..n)
         .map(|i| {
-            let e: f64 = StandardNormal.sample(&mut rng);
-            genetic[i] + conf[i] + noise_sd * e
+            let e: f64 = match params.noise {
+                NoiseModel::Gaussian | NoiseModel::VarianceQtl => StandardNormal.sample(&mut rng),
+                // t_3 has variance 3
+                NoiseModel::StudentT => t3.sample(&mut rng) / 3f64.sqrt(),
+                NoiseModel::Skewed => {
+                    let z: f64 = StandardNormal.sample(&mut rng);
+                    (z * z - 1.0) / 2f64.sqrt()
+                }
+            };
+            genetic[i] + conf[i] + noise_sd * scale[i] * e
         })
         .collect();
 
@@ -315,6 +407,27 @@ pub fn simulate_dosage_confounded(params: &DosageSimParams) -> Result<DosageSim>
         covar_names.push(format!("noise{}", c + 1).into_boxed_str());
     }
 
+    // ── background variants (drawn last: the rest is unchanged by them) ─
+    let m = params.num_background_snps;
+    let mut background = DMatrix::<f64>::zeros(n, m);
+    for b in 0..m {
+        let f = rng.random_range(params.maf_min..params.maf_max);
+        let bn = if params.fst > 0.0 && k > 1 {
+            let c = (1.0 - params.fst) / params.fst;
+            Some(Beta::new(f * c, (1.0 - f) * c)?)
+        } else {
+            None
+        };
+        let fk: Vec<f64> = (0..k)
+            .map(|_| bn.map_or(f, |d| d.sample(&mut rng).clamp(0.01, 0.99)))
+            .collect();
+        for i in 0..n {
+            let pi: f64 = (0..k).map(|kk| q[(i, kk)] * fk[kk]).sum();
+            background[(i, b)] =
+                (rng.random::<f64>() < pi) as u8 as f64 + (rng.random::<f64>() < pi) as u8 as f64;
+        }
+    }
+
     let geno = GenotypeMatrix {
         genotypes: g.map(|x| x as f32),
         individual_ids: (0..n).map(|i| format!("id{}", i + 1).into()).collect(),
@@ -336,6 +449,8 @@ pub fn simulate_dosage_confounded(params: &DosageSimParams) -> Result<DosageSim>
         modes,
         beta,
         theta_cut,
+        background,
+        vqtl,
     })
 }
 

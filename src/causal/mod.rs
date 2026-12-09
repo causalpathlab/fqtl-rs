@@ -5,6 +5,8 @@
 pub mod abf;
 pub mod ipw;
 pub mod logistic;
+pub mod pcs;
 pub mod rounds;
 
+pub use pcs::genotype_pcs;
 pub use rounds::{natto, NattoParams, NattoResult, RoundStats};

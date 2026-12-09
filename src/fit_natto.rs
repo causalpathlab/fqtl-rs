@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use fqtl_rs::causal::rounds::NUM_CUTS;
-use fqtl_rs::causal::{natto, NattoParams, NattoResult};
+use fqtl_rs::causal::{genotype_pcs, natto, NattoParams, NattoResult};
 use fqtl_rs::genotype::{BedReader, GenomicRegion, GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::results::{write_parameters, write_variant_results, VariantRow};
 use fqtl_rs::matrix_util::common_io::{mkdir_parent, read_lines_of_words};
@@ -27,6 +27,15 @@ pub struct NattoArgs {
         help = "Confounder table: header, first column = individual id (omit = empty W)"
     )]
     pub covar: Option<Box<str>>,
+
+    #[arg(
+        long,
+        help = "Genome-wide PLINK prefix for ancestry PCs, appended to W (variants also in the tested set are dropped)"
+    )]
+    pub pc_bed: Option<Box<str>>,
+
+    #[arg(long, default_value = "5", help = "Number of PCs from --pc-bed")]
+    pub num_pcs: usize,
 
     #[arg(long, help = "Chromosome to analyze")]
     pub chromosome: Option<Box<str>>,
@@ -87,6 +96,13 @@ pub struct NattoArgs {
 
     #[arg(long, default_value = "42", help = "Random seed (fold assignment)")]
     pub seed: u64,
+
+    #[arg(
+        long,
+        default_value = "0",
+        help = "Backfitting sweeps after the forward rounds (0 = off); stops early when credible sets settle"
+    )]
+    pub backfit_sweeps: usize,
 
     #[arg(short, long, help = "Output prefix")]
     pub output: Box<str>,
@@ -181,6 +197,16 @@ pub fn fit_natto(args: &NattoArgs) -> Result<()> {
         }),
         None => DMatrix::zeros(n, 0),
     };
+    let w = match &args.pc_bed {
+        Some(prefix) => {
+            let pcs = ancestry_pcs(prefix, &geno, &keep, args.num_pcs)?;
+            let mut wp = DMatrix::zeros(n, w.ncols() + pcs.ncols());
+            wp.columns_mut(0, w.ncols()).copy_from(&w);
+            wp.columns_mut(w.ncols(), pcs.ncols()).copy_from(&pcs);
+            wp
+        }
+        None => w,
+    };
     let g = dosage_matrix(&geno, &keep);
 
     // ── fit ─────────────────────────────────────────────────────────────
@@ -194,6 +220,7 @@ pub fn fit_natto(args: &NattoArgs) -> Result<()> {
         min_arm: args.min_arm,
         max_eta_levels: args.max_eta_levels,
         seed: args.seed,
+        backfit_sweeps: args.backfit_sweeps,
         ..NattoParams::default()
     };
     let res = natto(&y, &g, &w, &params)?;
@@ -229,6 +256,7 @@ pub fn fit_natto(args: &NattoArgs) -> Result<()> {
             "covariates": w.ncols(),
             "rounds_run": res.history.len(),
             "cutoff": res.cutoff,
+            "backfit_sweeps_run": res.backfit_sweeps_run,
             "credible_sets": cs,
             "args": format!("{args:?}"),
         }),
@@ -239,6 +267,49 @@ pub fn fit_natto(args: &NattoArgs) -> Result<()> {
         cs
     );
     Ok(())
+}
+
+/// Top `k` PCs of the genome-wide genotypes at `prefix`, for the kept
+/// individuals in order. Variants that are also being fine-mapped are dropped,
+/// since a PC built from them would reveal each one's own genotype.
+fn ancestry_pcs(
+    prefix: &str,
+    geno: &GenotypeMatrix,
+    keep: &[usize],
+    k: usize,
+) -> Result<DMatrix<f64>> {
+    let gw = BedReader::new(prefix)?.read(None, None)?;
+    let row: HashMap<&str, usize> = gw
+        .individual_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_ref(), i))
+        .collect();
+    let tested: rustc_hash::FxHashSet<&str> = geno.snp_ids.iter().map(|s| s.as_ref()).collect();
+    let cols: Vec<usize> = (0..gw.num_snps())
+        .filter(|&j| !tested.contains(gw.snp_ids[j].as_ref()))
+        .collect();
+    if cols.len() < gw.num_snps() {
+        info!(
+            "--pc-bed: dropped {} variants that are also tested",
+            gw.num_snps() - cols.len()
+        );
+    }
+    let rows = keep
+        .iter()
+        .map(|&i| {
+            let id = &geno.individual_ids[i];
+            row.get(id.as_ref())
+                .copied()
+                .with_context(|| format!("individual '{id}' missing from {prefix}"))
+        })
+        .collect::<Result<Vec<usize>>>()?;
+    let g = DMatrix::from_fn(rows.len(), cols.len(), |r, c| {
+        gw.genotypes[(rows[r], cols[c])] as f64
+    });
+    let pcs = genotype_pcs(&g, k)?;
+    info!("--pc-bed: {k} PCs from {} variants", cols.len());
+    Ok(pcs)
 }
 
 /// Dosages of the kept individuals as 0/1/2. The reader mean-imputes missing

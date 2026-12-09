@@ -1,9 +1,10 @@
 use anyhow::Result;
 use clap::Args;
 use fqtl_rs::genotype::bed_writer::write_plink;
+use fqtl_rs::genotype::GenotypeMatrix;
 use fqtl_rs::matrix_util::common_io::{mkdir_parent, open_buf_writer};
 use fqtl_rs::simulation::dosage_confounded::{
-    simulate_dosage_confounded, DosageSimParams, EffectMode,
+    simulate_dosage_confounded, DosageSimParams, EffectMode, NoiseModel,
 };
 use log::info;
 use std::io::Write;
@@ -100,6 +101,34 @@ pub struct SimNattoArgs {
     )]
     pub num_noise_covar: usize,
 
+    #[arg(
+        long,
+        default_value = "0",
+        help = "Unlinked genome-wide variants for ancestry PCs, written to {out}.bg.bed"
+    )]
+    pub num_background_snps: usize,
+
+    #[arg(
+        long,
+        default_value = "gaussian",
+        help = "Outcome noise: gaussian, t3 (heavy tails), skewed (centered chi-square 1), vqtl (null variants scale the noise sd)"
+    )]
+    pub noise: NoiseModel,
+
+    #[arg(
+        long,
+        default_value = "3",
+        help = "Variance-QTL variants for --noise vqtl"
+    )]
+    pub num_vqtl: usize,
+
+    #[arg(
+        long,
+        default_value = "0.4",
+        help = "Log-sd change per allele of each variance QTL"
+    )]
+    pub vqtl_effect: f64,
+
     #[arg(long, default_value = "1", help = "Chromosome label")]
     pub chromosome: Box<str>,
 
@@ -129,6 +158,10 @@ pub fn sim_natto(args: &SimNattoArgs) -> Result<()> {
         pve_conf: args.pve_conf,
         modes,
         num_noise_covar: args.num_noise_covar,
+        num_background_snps: args.num_background_snps,
+        noise: args.noise,
+        num_vqtl: args.num_vqtl,
+        vqtl_effect: args.vqtl_effect,
         chromosome: args.chromosome.clone(),
         seed: args.seed,
         ..DosageSimParams::default()
@@ -138,6 +171,19 @@ pub fn sim_natto(args: &SimNattoArgs) -> Result<()> {
     let out = &args.output;
 
     write_plink(out, geno)?;
+    if sim.background.ncols() > 0 {
+        let m = sim.background.ncols();
+        let bg = GenotypeMatrix {
+            genotypes: sim.background.map(|x| x as f32),
+            individual_ids: geno.individual_ids.clone(),
+            snp_ids: (0..m).map(|b| format!("bg{}", b + 1).into()).collect(),
+            chromosomes: vec!["2".into(); m],
+            positions: (1..=m as u64).map(|b| b * 100_000).collect(),
+            allele1: vec!["A".into(); m],
+            allele2: vec!["G".into(); m],
+        };
+        write_plink(&format!("{out}.bg"), &bg)?;
+    }
 
     let mut w = open_buf_writer(&format!("{out}.pheno.tsv"))?;
     writeln!(w, "id\ty")?;
@@ -173,6 +219,7 @@ pub fn sim_natto(args: &SimNattoArgs) -> Result<()> {
                 sim.theta_cut[c][0],
                 sim.theta_cut[c][1]
             )?,
+            None if sim.vqtl.contains(&j) => writeln!(w, "{snp}\t0\tvqtl\t0\t0\t0")?,
             None => writeln!(w, "{snp}\t0\tnone\t0\t0\t0")?,
         }
     }

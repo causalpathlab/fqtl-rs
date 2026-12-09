@@ -73,3 +73,42 @@ fn natto_recovers_causal_dosage_variants() {
         "expected proxies to be significant in round 1 (the problem the rounds solve)"
     );
 }
+
+/// Backfitting under strong LD keeps the causal variants and no null one,
+/// and its sweeps stop within the cap.
+#[test]
+fn natto_backfit_recovers_under_strong_ld() {
+    let sim = simulate_dosage_confounded(&DosageSimParams {
+        num_individuals: 3000,
+        num_snps: 40,
+        block_size: 10,
+        num_causal: 3,
+        h2: 0.25,
+        pve_conf: 0.25,
+        fst: 0.15,
+        ld_rho: 0.9,
+        seed: 12,
+        ..Default::default()
+    })
+    .unwrap();
+    let g = sim.geno.genotypes.map(|x| x as f64);
+    let params = NattoParams {
+        backfit_sweeps: 5,
+        ..Default::default()
+    };
+    let res = natto(&sim.y, &g, &sim.covar, &params).unwrap();
+    eprintln!(
+        "sweeps run {}, credible sets {:?}",
+        res.backfit_sweeps_run, res.credible_sets
+    );
+    assert!((1..=5).contains(&res.backfit_sweeps_run));
+    assert_eq!(res.alpha.len(), res.credible_sets.len());
+    for &j in &sim.causal {
+        assert!(res.pip[j] > 0.8, "causal rs{} PIP {}", j + 1, res.pip[j]);
+    }
+    let max_null_pip = (0..g.ncols())
+        .filter(|j| !sim.causal.contains(j))
+        .map(|j| res.pip[j])
+        .fold(0.0, f64::max);
+    assert!(max_null_pip < 0.5, "max null PIP {max_null_pip}");
+}
