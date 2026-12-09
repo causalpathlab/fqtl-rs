@@ -17,5 +17,5 @@ pub use mcmc::{McmcFitParams, McmcPriorType, McmcSampler};
 pub use prs::fit_block_cavi;
 pub use rss::{fit_block_rss, refine_high_pip_variants, RefinementInput, RefinementParams};
 pub use sgvb::{
-    fit_block_sgvb, BlockFitResultDetailed, ComputeDevice, ModelType, PriorType, SgvbFitParams,
+    fit_block_sgvb, ComputeDevice, ModelType, PerPriorFitResult, PriorType, SgvbFitParams,
 };
