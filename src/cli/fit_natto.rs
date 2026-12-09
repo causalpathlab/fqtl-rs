@@ -274,9 +274,11 @@ fn dosage_matrix(geno: &GenotypeMatrix, keep: &[usize]) -> DMatrix<f64> {
 }
 
 /// Long table: one row per round × variant × {aggregate, cut 1, cut 2}. `z` is
-/// theta / se on every row (on aggregate rows, of the ABF-weighted effect);
-/// `z_wald` is the joint Wald z of the cuts used for selection, on aggregate
-/// rows only (NaN on cut rows).
+/// theta / se on every row (0 where the variance is degenerate). On aggregate
+/// rows it is that of the ABF-weighted effect, which is anti-conservative under
+/// the null (the weights favour the cut with the larger |z|): test with `z_wald`,
+/// the joint Wald z of the cuts used for selection, on aggregate rows only (NaN
+/// on cut rows).
 fn write_history(path: &str, res: &NattoResult, geno: &GenotypeMatrix) -> Result<()> {
     let mut round = Vec::new();
     let mut variant: Vec<Box<str>> = Vec::new();

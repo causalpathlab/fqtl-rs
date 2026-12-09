@@ -30,9 +30,9 @@ pub struct Aggregate {
 /// Combine the available cuts (`None` = dropped): weights `w_c ∝ ABF_c`, held
 /// fixed; `theta = sum w_c theta_c`; combined influence function
 /// `psi = sum w_c psi_c`, so the IJ variance accounts for the cut covariance.
-/// The z is the joint Wald z of the available cuts (those with a positive,
+/// `z_wald` is the joint Wald z of the available cuts (those with a positive,
 /// finite variance), with the sign of `theta`. With no cut available, the
-/// variant gets `z = 0`.
+/// variant gets `theta = 0`, infinite variance and `z_wald = 0`.
 pub fn aggregate(cuts: &[Option<&Contrast>], w0: f64) -> Aggregate {
     // per cut, its IJ variance when positive and finite; cuts without one carry
     // no weight and are not tested
