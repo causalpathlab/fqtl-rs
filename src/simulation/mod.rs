@@ -1,5 +1,6 @@
 pub mod cell_type_effects;
 pub mod confounder_model;
+pub mod dosage_confounded;
 pub mod gene_annotations;
 pub mod genotype_sim;
 pub mod mediation_model;

@@ -1,17 +1,21 @@
+mod fit_natto;
 mod fit_prs_susie;
 mod fit_regression;
 mod fit_sumstat_mcmc;
 mod fit_sumstat_sgvb;
 mod sim_geno;
 mod sim_mediation;
+mod sim_natto;
 mod sim_sumstat;
 
+use fit_natto::*;
 use fit_prs_susie::*;
 use fit_regression::*;
 use fit_sumstat_mcmc::*;
 use fit_sumstat_sgvb::*;
 use sim_geno::*;
 use sim_mediation::*;
+use sim_natto::*;
 use sim_sumstat::*;
 
 use anyhow::Result;
@@ -59,6 +63,10 @@ enum Commands {
     SimSumstat(SimSumstatArgs),
     /// Simulate mediation analysis data: SNP → Expression → Phenotype with confounders
     SimMediation(SimMediationArgs),
+    /// Simulate 0/1/2 dosages with ancestry confounding, LD and non-additive effects (for natto)
+    SimNatto(SimNattoArgs),
+    /// NATTO: Nuisance-Adjusted Treatment-To-Outcome causal selection of 0/1/2 variants
+    Natto(NattoArgs),
     /// Fine-map causal variants from GWAS summary statistics using variational SuSiE
     FitSumstatSgvb(FitSumstatSgvbArgs),
     /// Fine-map causal variants from GWAS summary statistics using MCMC (ESS)
@@ -95,6 +103,12 @@ fn main() -> Result<()> {
         }
         Commands::SimMediation(args) => {
             sim_mediation(args)?;
+        }
+        Commands::SimNatto(args) => {
+            sim_natto(args)?;
+        }
+        Commands::Natto(args) => {
+            fit_natto(args)?;
         }
         Commands::FitSumstatSgvb(args) => {
             fit_sumstat_sgvb(args)?;

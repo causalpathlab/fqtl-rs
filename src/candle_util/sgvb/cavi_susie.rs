@@ -286,7 +286,7 @@ pub fn cavi_susie(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<Ca
 }
 
 /// Compute PIP = 1 - Π_l(1 - α_l) for each feature.
-fn compute_pip(alpha: &[Vec<f64>], p: usize) -> Vec<f64> {
+pub(crate) fn compute_pip(alpha: &[Vec<f64>], p: usize) -> Vec<f64> {
     let mut pip = vec![0.0f64; p];
     for j in 0..p {
         let mut log_one_minus = 0.0f64;

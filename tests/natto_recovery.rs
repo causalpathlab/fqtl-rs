@@ -1,0 +1,75 @@
+//! Does NATTO recover causal 0/1/2 variants under confounding?
+//!
+//! Ancestry acts on both the genotypes (population structure) and the outcome
+//! directly; variants come in LD blocks (proxies); the causal variants are
+//! additive, dominant and recessive. The method is given the ancestry.
+//!
+//! Run: cargo test --release --test natto_recovery -- --nocapture
+
+use fqtl_rs::causal::{natto, NattoParams};
+use fqtl_rs::simulation::dosage_confounded::{simulate_dosage_confounded, DosageSimParams};
+
+#[test]
+fn natto_recovers_causal_dosage_variants() {
+    let sim = simulate_dosage_confounded(&DosageSimParams {
+        num_individuals: 3000,
+        num_snps: 40,
+        block_size: 10,
+        num_causal: 3,
+        h2: 0.25,
+        pve_conf: 0.25,
+        fst: 0.15,
+        seed: 12,
+        ..Default::default()
+    })
+    .unwrap();
+    let g = sim.geno.genotypes.map(|x| x as f64);
+    let res = natto(&sim.y, &g, &sim.covar, &NattoParams::default()).unwrap();
+
+    let first = res.first();
+    let last = res.last();
+    eprintln!(
+        "rounds run: {}, cutoff {:.2}",
+        res.history.len(),
+        res.cutoff
+    );
+    eprintln!("credible sets: {:?}", res.credible_sets);
+    for (c, &j) in sim.causal.iter().enumerate() {
+        eprintln!(
+            "causal rs{} {:>9}: beta {:+.3} cut-truth [{:+.3}, {:+.3}] | round1 z {:+.2} | final theta1 {:+.3} theta2 {:+.3} z {:+.2} | PIP {:.3}",
+            j + 1,
+            sim.modes[c].name(),
+            sim.beta[c],
+            sim.theta_cut[c][0],
+            sim.theta_cut[c][1],
+            first.z[j],
+            last.theta_cut[0][j],
+            last.theta_cut[1][j],
+            last.z[j],
+            res.pip[j]
+        );
+    }
+    let null: Vec<usize> = (0..g.ncols()).filter(|j| !sim.causal.contains(j)).collect();
+    let max_null_pip = null.iter().map(|&j| res.pip[j]).fold(0.0, f64::max);
+    let n_null_r1 = null
+        .iter()
+        .filter(|&&j| first.z[j].abs() > res.cutoff)
+        .count();
+    let max_null_final_z = null.iter().map(|&j| last.z[j].abs()).fold(0.0, f64::max);
+    eprintln!(
+        "null: round-1 |z| > cutoff: {} / {}; final max |z| {:.2}; max PIP {:.3}",
+        n_null_r1,
+        null.len(),
+        max_null_final_z,
+        max_null_pip
+    );
+
+    for &j in &sim.causal {
+        assert!(res.pip[j] > 0.8, "causal rs{} PIP {}", j + 1, res.pip[j]);
+    }
+    assert!(max_null_pip < 0.5, "max null PIP {max_null_pip}");
+    assert!(
+        n_null_r1 > 0,
+        "expected proxies to be significant in round 1 (the problem the rounds solve)"
+    );
+}
