@@ -209,6 +209,10 @@ impl Ctx<'_> {
         let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
             let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
             let e: Vec<f64> = e.iter().map(|v| v.clamp(clip, 1.0 - clip)).collect();
+            // No arm regressions: the Hájek contrast. A cross-fitted linear ridge
+            // mu_a(W) was benchmarked and rejected (with a nonlinear W -> Y and an
+            // imperfect propensity it inflated null z and doubled false
+            // selections); the slot is kept for a non-parametric learner.
             Some(estimate_aipw(self.y, a, &e, None))
         });
         let agg = aggregate(&cuts.each_ref().map(Option::as_ref), self.w0);

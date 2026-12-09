@@ -6,11 +6,6 @@
 //! arm regressions `mu_a(W) = E[Y | A = a, W]` are correct. With any constant
 //! `mu_a` it is exactly the Hájek contrast, which by Proposition 1 of the
 //! chickpea paper is unbiased whenever the propensity is correct.
-//!
-//! NATTO currently passes no arm regressions (`mu = None`, the Hájek contrast):
-//! a linear ridge `mu_a(W)` was benchmarked and rejected, because with a
-//! nonlinear effect of `W` on `Y` and an imperfect propensity it inflated the
-//! null z-scores and doubled false selections.
 
 /// Effect estimate of one binary exposure with its influence function.
 #[derive(Debug, Clone)]
@@ -52,8 +47,9 @@ pub fn z_score(theta: f64, var: f64) -> f64 {
 /// `psi_i = (mu1_i - mu0_i - mean(mu1 - mu0))
 ///        + (A_i/e_i)(Y_i - mu1_i - R1)/s1 - ((1-A_i)/(1-e_i))(Y_i - mu0_i - R0)/s0`.
 ///
-/// `mu = None` stands for `mu_1 = mu_0 = 0`; this is the Hájek contrast,
-/// computed with the same floating-point operations as before AIPW was added.
+/// `mu = None` stands for `mu_1 = mu_0 = 0`: the Hájek contrast, computed with
+/// the same floating-point operations as the Hájek formula (identical values,
+/// up to the sign of a zero).
 ///
 /// `mu` must be cross-fitted (each sample predicted out of fold), or `psi`,
 /// which treats it as fixed, understates the variance. Both arms must be
@@ -110,8 +106,7 @@ mod tests {
     use rand::{RngExt, SeedableRng};
     use rand_distr::{Distribution, StandardNormal};
 
-    /// Reference Hájek contrast (the estimator before AIPW), written out
-    /// independently: `m1 - m0` with weighted arm means and
+    /// Reference Hájek contrast, written out independently: `m1 - m0` with weighted arm means and
     /// `psi_i = (A_i/e_i)(Y_i - m1)/s1 - ((1-A_i)/(1-e_i))(Y_i - m0)/s0`.
     fn hajek(y: &[f64], a: &[bool], e: &[f64]) -> (f64, f64, Contrast) {
         let n = y.len();
@@ -148,29 +143,33 @@ mod tests {
         )
     }
 
-    /// W -> A (through `e`) and W -> Y; true effect `effect`.
+    /// W -> A (through `e`) and W -> Y; true effect `effect`. `mu1`, `mu0` are
+    /// the true arm regressions `mu_a(W) = w_to_y W + a effect`.
     struct Confounded {
-        w: Vec<f64>,
         y: Vec<f64>,
         a: Vec<bool>,
         e: Vec<f64>,
+        mu1: Vec<f64>,
+        mu0: Vec<f64>,
     }
 
     fn confounded(n: usize, w_to_y: f64, noise_sd: f64, effect: f64, seed: u64) -> Confounded {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut d = Confounded {
-            w: vec![0.0; n],
             y: vec![0.0; n],
             a: vec![false; n],
             e: vec![0.0; n],
+            mu1: vec![0.0; n],
+            mu0: vec![0.0; n],
         };
         for i in 0..n {
             let w: f64 = StandardNormal.sample(&mut rng);
-            d.w[i] = w;
             d.e[i] = sigmoid(1.2 * w);
             d.a[i] = rng.random::<f64>() < d.e[i];
+            d.mu0[i] = w_to_y * w;
+            d.mu1[i] = d.mu0[i] + effect;
             let eps: f64 = StandardNormal.sample(&mut rng);
-            d.y[i] = w_to_y * w + if d.a[i] { effect } else { 0.0 } + noise_sd * eps;
+            d.y[i] = if d.a[i] { d.mu1[i] } else { d.mu0[i] } + noise_sd * eps;
         }
         d
     }
@@ -216,21 +215,13 @@ mod tests {
         assert!(naive.theta > 2.0, "naive {}", naive.theta);
     }
 
-    /// The true arm regressions of [`confounded`]: `mu_a(W) = w_to_y W + a effect`.
-    fn oracle_mu(d: &Confounded, w_to_y: f64, effect: f64) -> (Vec<f64>, Vec<f64>) {
-        let mu0: Vec<f64> = d.w.iter().map(|&w| w_to_y * w).collect();
-        let mu1 = mu0.iter().map(|m| m + effect).collect();
-        (mu1, mu0)
-    }
-
     #[test]
     fn doubly_robust_under_wrong_propensity() {
         // W -> A and W -> Y, true effect 1; the propensity used is wrong (0.5),
         // the arm regressions are right.
         let d = confounded(20_000, 2.0, 1.0, 1.0, 7);
         let wrong = vec![0.5; d.y.len()];
-        let (mu1, mu0) = oracle_mu(&d, 2.0, 1.0);
-        let c = estimate_aipw(&d.y, &d.a, &wrong, Some((&mu1, &mu0)));
+        let c = estimate_aipw(&d.y, &d.a, &wrong, Some((&d.mu1, &d.mu0)));
         let se = c.ij_var().sqrt();
         // the residual terms carry the noise: without them se would collapse to 0
         assert!(se > 1e-3, "se {se}");
@@ -248,8 +239,7 @@ mod tests {
     #[test]
     fn smaller_se_when_w_explains_y() {
         let d = confounded(5_000, 3.0, 0.5, 1.0, 11);
-        let (mu1, mu0) = oracle_mu(&d, 3.0, 1.0);
-        let se = estimate_aipw(&d.y, &d.a, &d.e, Some((&mu1, &mu0)))
+        let se = estimate_aipw(&d.y, &d.a, &d.e, Some((&d.mu1, &d.mu0)))
             .ij_var()
             .sqrt();
         let se_hajek = estimate_aipw(&d.y, &d.a, &d.e, None).ij_var().sqrt();
