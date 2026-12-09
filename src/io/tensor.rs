@@ -68,7 +68,7 @@ pub trait IoOps {
     ) -> anyhow::Result<MatWithNames<Self::Mat>>;
 }
 
-/// intput data matrix `mat` with `rows` and `cols`
+/// Input data matrix `mat` with `rows` and `cols`
 pub struct MatWithNames<M> {
     pub rows: Vec<Box<str>>,
     pub cols: Vec<Box<str>>,

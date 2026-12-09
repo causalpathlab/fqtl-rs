@@ -174,8 +174,8 @@ pub fn fit_block_sgvb(
     config: &SgvbFitParams,
     device: &Device,
 ) -> Result<BlockFitResult> {
-    let detailed = fit_block_inner(x_block, y_block, None, confounders, config, device)?;
-    Ok(detailed.best_result())
+    let per_prior = fit_block_inner(x_block, y_block, None, confounders, config, device)?;
+    Ok(per_prior.best_result())
 }
 
 type PriorFactory = Box<dyn Fn(&VarBuilder) -> anyhow::Result<PriorKind>>;
