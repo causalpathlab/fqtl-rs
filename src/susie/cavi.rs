@@ -9,9 +9,10 @@
 //! Reference: Wang, Sarber, Blei, Carbonetto, Stephens (2020).
 //! "Variational inference for the Sum of Single Effects model"
 
-use anyhow::Result;
-use candle_core::{DType, Device, Tensor};
-use log::info;
+use anyhow::{ensure, Result};
+use candle_core::{DType, Tensor};
+use log::{log, Level};
+use nalgebra::DMatrix;
 
 /// Parameters for CAVI SuSiE.
 pub struct CaviSusieParams {
@@ -44,6 +45,7 @@ impl Default for CaviSusieParams {
 }
 
 /// Results from CAVI SuSiE fit.
+#[derive(Debug)]
 pub struct CaviSusieResult {
     /// Selection probabilities, shape (L, p)
     pub alpha: Vec<Vec<f64>>,
@@ -75,27 +77,54 @@ impl CaviSusieResult {
     }
 }
 
-/// Run CAVI SuSiE on pre-loaded data.
+/// Run CAVI SuSiE on one response: the one-column case of
+/// [`fit_susie_cavi_traits`].
 ///
-/// # Arguments
-/// * `x` - Design matrix tensor, shape (n, p), f32 on CPU
-/// * `y` - Response tensor, shape (n,) or (n, 1), f32 on CPU
-/// * `params` - Algorithm parameters
-///
-/// # Returns
-/// CaviSusieResult with fitted variational parameters
+/// * `x` - design matrix, shape (n, p)
+/// * `y` - response, shape (n,) or (n, 1); NaN = missing
 pub fn fit_susie_cavi(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<CaviSusieResult> {
+    let y: Vec<f64> = y.flatten_all()?.to_dtype(DType::F64)?.to_vec1()?;
+    let y = DMatrix::from_column_slice(y.len(), 1, &y);
+    fit_susie_cavi_traits(x, &y, params)?
+        .pop()
+        .expect("one result per response")
+}
+
+/// One response's variational state.
+struct TraitFit {
+    alpha: Vec<Vec<f64>>,
+    mu: Vec<Vec<f64>>,
+    s2: Vec<Vec<f64>>,
+    /// `sum_l alpha_l mu_l`, shape (p,).
+    fitted: Vec<f64>,
+    sigma2: f64,
+    /// `d_j = sum_i x_ij^2` over the observed samples.
+    d: Vec<f64>,
+    num_obs: usize,
+    intercept: f64,
+    elbo_trace: Vec<f64>,
+    done: bool,
+}
+
+/// Run CAVI SuSiE on every column of `y` (n × m; NaN = missing) with the same
+/// design `x` (n × p), as [`fit_susie_cavi`] would one column at a time.
+///
+/// `X'` and `d` are computed once, and each component update is one matrix
+/// product over every response still iterating; each response keeps its own
+/// residual variance and converges on its own. A response's missing samples
+/// are left out of its residuals and of its `d`, so it gets the fit of its
+/// observed rows. A response with fewer than 2 observed values, or a constant
+/// one, gets its own error; the others are unaffected.
+pub fn fit_susie_cavi_traits(
+    x: &Tensor,
+    y: &DMatrix<f64>,
+    params: &CaviSusieParams,
+) -> Result<Vec<Result<CaviSusieResult>>> {
     let dev = x.device();
     let x = x.to_dtype(DType::F64)?;
-    let y_tensor = if y.dims().len() == 2 && y.dim(1)? == 1 {
-        y.squeeze(1)?
-    } else {
-        y.clone()
-    };
-    let y_tensor = y_tensor.to_dtype(DType::F64)?;
-
-    let n = x.dim(0)?;
-    let p = x.dim(1)?;
+    let (n, p) = x.dims2()?;
+    let m = y.ncols();
+    ensure!(y.nrows() == n, "y has {} samples, x {}", y.nrows(), n);
     let l = params.num_components;
 
     let log_prior: Vec<f64> = match &params.prior_weights {
@@ -105,203 +134,308 @@ pub fn fit_susie_cavi(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Resul
         }
         None => vec![-(p as f64).ln(); p],
     };
-
-    // Center y
-    let y_mean = y_tensor.mean_all()?.to_scalar::<f64>()?;
-    let y_centered = (y_tensor - y_mean)?;
-
-    // Precompute d_j = ||x_j||² (column norms squared) — tensor op
-    let d_tensor = x.sqr()?.sum(0)?;
-    let d: Vec<f64> = d_tensor.to_vec1()?;
-
-    // x_t = X' precomputed for X'r products
     let x_t = x.t()?;
+    let d_all: Vec<f64> = x.sqr()?.sum(0)?.to_vec1()?;
 
-    // Initialize variational parameters
-    let mut alpha = vec![vec![1.0 / p as f64; p]; l];
-    let mut mu = vec![vec![0.0f64; p]; l];
-    let mut s2 = vec![vec![0.0f64; p]; l];
-
-    let y_var: f64 = y_centered.sqr()?.mean_all()?.to_scalar()?;
-    let mut sigma2 = y_var;
-
-    // Pre-shape y as column vector for matmul residual computation
-    let y_col = y_centered.reshape((n, 1))?;
-
-    let mut fitted = vec![0.0f64; p];
-
-    let mut elbo_trace = Vec::with_capacity(params.max_iter);
-    let mut prev_elbo = f64::NEG_INFINITY;
-
-    /// Helper: &[f64] → Tensor column vector [len, 1]
-    fn to_col(v: &[f64], dev: &Device) -> Result<Tensor> {
-        Ok(Tensor::from_slice(v, (v.len(), 1), dev)?)
+    // centred responses and observed masks, row-major (n, m); 0 where missing
+    let mut yc = vec![0.0f64; n * m];
+    let mut mask = vec![0.0f64; n * m];
+    let mut fits: Vec<Result<TraitFit>> = Vec::with_capacity(m);
+    for t in 0..m {
+        let obs: Vec<usize> = (0..n).filter(|&i| !y[(i, t)].is_nan()).collect();
+        let fit = (|| -> Result<TraitFit> {
+            ensure!(obs.len() >= 2, "only {} observed values", obs.len());
+            let vals: Vec<f64> = obs.iter().map(|&i| y[(i, t)]).collect();
+            let yt = Tensor::from_slice(&vals, (vals.len(),), dev)?;
+            let mean = yt.mean_all()?.to_scalar::<f64>()?;
+            let centred = (yt - mean)?;
+            let var: f64 = centred.sqr()?.mean_all()?.to_scalar()?;
+            ensure!(var > 0.0, "outcome is constant");
+            for (&i, v) in obs.iter().zip(centred.to_vec1::<f64>()?) {
+                yc[i * m + t] = v;
+                mask[i * m + t] = 1.0;
+            }
+            Ok(TraitFit {
+                alpha: vec![vec![1.0 / p as f64; p]; l],
+                mu: vec![vec![0.0; p]; l],
+                s2: vec![vec![0.0; p]; l],
+                fitted: vec![0.0; p],
+                sigma2: var,
+                d: d_all.clone(),
+                num_obs: obs.len(),
+                intercept: mean,
+                elbo_trace: Vec::with_capacity(params.max_iter),
+                done: false,
+            })
+        })();
+        fits.push(fit);
+    }
+    let yc = Tensor::from_vec(yc, (n, m), dev)?;
+    let any_missing = fits.iter().any(|f| f.as_ref().is_ok_and(|f| f.num_obs < n));
+    let mask = Tensor::from_vec(mask, (n, m), dev)?;
+    if any_missing {
+        // d over each response's observed rows: (X∘X)' M
+        let d_obs = x.sqr()?.t()?.matmul(&mask)?.to_vec2::<f64>()?;
+        for (t, f) in fits.iter_mut().enumerate() {
+            if let Ok(f) = f {
+                if f.num_obs < n {
+                    f.d = d_obs.iter().map(|row| row[t]).collect();
+                }
+            }
+        }
     }
 
+    let level = if m == 1 { Level::Info } else { Level::Debug };
     for iter in 0..params.max_iter {
-        for ll in 0..l {
-            let old_contrib: Vec<f64> = (0..p).map(|j| alpha[ll][j] * mu[ll][j]).collect();
-
-            // r = y - X @ (fitted - old_contrib): fuse into one matmul
-            let net: Vec<f64> = (0..p).map(|j| fitted[j] - old_contrib[j]).collect();
-            let r = (&y_col - x.matmul(&to_col(&net, dev)?)?)?;
-
-            // xtr = X' @ r  [p, 1] → Vec
-            let xtr: Vec<f64> = x_t.matmul(&r)?.flatten_all()?.to_vec1()?;
-
-            // SER update (scalar — involves log/exp/branching, not worth tensorizing)
-            let sigma2_0 = params.prior_variance;
-            let mut log_bf = vec![0.0f64; p];
-
-            for j in 0..p {
-                s2[ll][j] = 1.0 / (d[j] / sigma2 + 1.0 / sigma2_0);
-                mu[ll][j] = s2[ll][j] * xtr[j] / sigma2;
-                log_bf[j] = 0.5
-                    * (-(1.0 + d[j] * sigma2_0 / sigma2).ln() + mu[ll][j] * mu[ll][j] / s2[ll][j])
-                    + log_prior[j];
-            }
-
-            // Softmax: α_l = softmax(log_bf)
-            alpha[ll] =
-                crate::stats::normalize_log_weights(&log_bf).unwrap_or_else(|| vec![f64::NAN; p]);
-
-            // Update fitted
-            for j in 0..p {
-                fitted[j] += alpha[ll][j] * mu[ll][j] - old_contrib[j];
-            }
-        }
-
-        // Update σ²
-        if params.estimate_residual_variance {
-            let residual = (&y_col - x.matmul(&to_col(&fitted, dev)?)?)?;
-            let rss: f64 = residual.sqr()?.sum_all()?.to_scalar()?;
-
-            let var_correction: f64 = (0..l)
-                .map(|ll| {
-                    d.iter()
-                        .enumerate()
-                        .map(|(j, &dj)| alpha[ll][j] * s2[ll][j] * dj)
-                        .sum::<f64>()
-                })
-                .sum();
-
-            sigma2 = (rss + var_correction) / n as f64;
-        }
-
-        // ELBO
-        let elbo = compute_elbo_cavi(
-            &x,
-            &y_col,
-            n,
-            l,
-            sigma2,
-            params.prior_variance,
-            &alpha,
-            &mu,
-            &s2,
-            &d,
-            &fitted,
-            &log_prior,
-        )?;
-        elbo_trace.push(elbo);
-
-        if iter % 10 == 0 || iter == params.max_iter - 1 {
-            let pip = crate::stats::pip(&alpha, p);
-            let mut top: Vec<(usize, f64)> = pip.iter().enumerate().map(|(j, &v)| (j, v)).collect();
-            top.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let top_str: Vec<String> = top
-                .iter()
-                .take(5)
-                .map(|(j, v)| format!("{}:{:.3}", j, v))
-                .collect();
-            info!(
-                "CAVI iter {:4}: ELBO = {:12.4}, σ² = {:.6}, top PIPs: {}",
-                iter,
-                elbo,
-                sigma2,
-                top_str.join(" ")
-            );
-        }
-
-        if iter > 0 && (elbo - prev_elbo).abs() < params.tol {
-            info!(
-                "CAVI converged at iteration {} (ΔELBO = {:.2e})",
-                iter,
-                (elbo - prev_elbo).abs()
-            );
+        let active: Vec<usize> = (0..m)
+            .filter(|&t| fits[t].as_ref().is_ok_and(|f| !f.done))
+            .collect();
+        if active.is_empty() {
             break;
         }
-        prev_elbo = elbo;
+        let k = active.len();
+        let (y_a, mask_a) = if k == m {
+            (yc.clone(), mask.clone())
+        } else {
+            let idx = Tensor::from_vec(
+                active.iter().map(|&t| t as u32).collect::<Vec<u32>>(),
+                (k,),
+                dev,
+            )?;
+            (yc.index_select(&idx, 1)?, mask.index_select(&idx, 1)?)
+        };
+        let mut act: Vec<&mut TraitFit> = fits
+            .iter_mut()
+            .enumerate()
+            .filter(|(t, _)| active.contains(t))
+            .map(|(_, f)| f.as_mut().expect("active responses are fitted"))
+            .collect();
+        // residual (n, k) of y - X b, with missing samples zeroed
+        let residual = |b: &[f64]| -> Result<Tensor> {
+            let r = (&y_a - x.matmul(&Tensor::from_slice(b, (p, k), dev)?)?)?;
+            Ok(if any_missing { (r * &mask_a)? } else { r })
+        };
+
+        for ll in 0..l {
+            // b = fitted without component ll, row-major (p, k)
+            let mut net = vec![0.0f64; p * k];
+            for (a, f) in act.iter().enumerate() {
+                for j in 0..p {
+                    net[j * k + a] = f.fitted[j] - f.alpha[ll][j] * f.mu[ll][j];
+                }
+            }
+            let xtr = x_t.matmul(&residual(&net)?)?.to_vec2::<f64>()?;
+            let sigma2_0 = params.prior_variance;
+            for (a, f) in act.iter_mut().enumerate() {
+                let old: Vec<f64> = (0..p).map(|j| f.alpha[ll][j] * f.mu[ll][j]).collect();
+                // SER update (scalar: log/exp/branching, not worth tensorizing)
+                let mut log_bf = vec![0.0f64; p];
+                for j in 0..p {
+                    let dj = f.d[j];
+                    f.s2[ll][j] = 1.0 / (dj / f.sigma2 + 1.0 / sigma2_0);
+                    f.mu[ll][j] = f.s2[ll][j] * xtr[j][a] / f.sigma2;
+                    log_bf[j] = 0.5
+                        * (-(1.0 + dj * sigma2_0 / f.sigma2).ln()
+                            + f.mu[ll][j] * f.mu[ll][j] / f.s2[ll][j])
+                        + log_prior[j];
+                }
+                f.alpha[ll] = crate::stats::normalize_log_weights(&log_bf)
+                    .unwrap_or_else(|| vec![f64::NAN; p]);
+                for j in 0..p {
+                    f.fitted[j] += f.alpha[ll][j] * f.mu[ll][j] - old[j];
+                }
+            }
+        }
+
+        let mut fitted = vec![0.0f64; p * k];
+        for (a, f) in act.iter().enumerate() {
+            for j in 0..p {
+                fitted[j * k + a] = f.fitted[j];
+            }
+        }
+        let rss: Vec<f64> = residual(&fitted)?.sqr()?.sum(0)?.to_vec1()?;
+        for ((a, f), &t) in act.iter_mut().enumerate().zip(&active) {
+            if params.estimate_residual_variance {
+                let var_correction: f64 = (0..l)
+                    .map(|ll| {
+                        (0..p)
+                            .map(|j| f.alpha[ll][j] * f.s2[ll][j] * f.d[j])
+                            .sum::<f64>()
+                    })
+                    .sum();
+                f.sigma2 = (rss[a] + var_correction) / f.num_obs as f64;
+            }
+            let elbo = elbo(f, rss[a], params.prior_variance, &log_prior);
+            f.elbo_trace.push(elbo);
+
+            if iter % 10 == 0 || iter == params.max_iter - 1 {
+                let pip = crate::stats::pip(&f.alpha, p);
+                let mut top: Vec<(usize, f64)> = pip.iter().copied().enumerate().collect();
+                top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let top_str: Vec<String> = top
+                    .iter()
+                    .take(5)
+                    .map(|(j, v)| format!("{}:{:.3}", j, v))
+                    .collect();
+                log!(
+                    level,
+                    "CAVI response {t} iter {:4}: ELBO = {:12.4}, σ² = {:.6}, top PIPs: {}",
+                    iter,
+                    elbo,
+                    f.sigma2,
+                    top_str.join(" ")
+                );
+            }
+            if let [.., prev, last] = f.elbo_trace[..] {
+                if (last - prev).abs() < params.tol {
+                    log!(
+                        level,
+                        "CAVI response {t} converged at iteration {} (ΔELBO = {:.2e})",
+                        iter,
+                        (last - prev).abs()
+                    );
+                    f.done = true;
+                }
+            }
+        }
     }
 
-    let pip = crate::stats::pip(&alpha, p);
-    let intercept = y_mean;
-
-    Ok(CaviSusieResult {
-        alpha,
-        mu,
-        s2,
-        pip,
-        sigma2,
-        intercept,
-        elbo_trace,
-    })
+    Ok(fits
+        .into_iter()
+        .map(|f| {
+            f.map(|f| CaviSusieResult {
+                pip: crate::stats::pip(&f.alpha, p),
+                alpha: f.alpha,
+                mu: f.mu,
+                s2: f.s2,
+                sigma2: f.sigma2,
+                intercept: f.intercept,
+                elbo_trace: f.elbo_trace,
+            })
+        })
+        .collect())
 }
 
-/// Compute ELBO for CAVI SuSiE.
-#[allow(clippy::too_many_arguments)]
-fn compute_elbo_cavi(
-    x: &Tensor,
-    y_col: &Tensor,
-    n: usize,
-    l: usize,
-    sigma2: f64,
-    sigma2_0: f64,
-    alpha: &[Vec<f64>],
-    mu: &[Vec<f64>],
-    s2: &[Vec<f64>],
-    d: &[f64],
-    fitted: &[f64],
-    log_prior: &[f64],
-) -> Result<f64> {
-    let dev = x.device();
+/// ELBO of one response, given `rss = ||y - X fitted||^2` on its observed rows.
+fn elbo(f: &TraitFit, rss: f64, sigma2_0: f64, log_prior: &[f64]) -> f64 {
     let ln_2pi = (2.0 * std::f64::consts::PI).ln();
-
-    // RSS via tensor matmul: ||y - X @ fitted||²
-    let fitted_t = Tensor::from_slice(fitted, (fitted.len(), 1), dev)?;
-    let residual = (y_col - x.matmul(&fitted_t)?)?;
-    let rss: f64 = residual.sqr()?.sum_all()?.to_scalar()?;
+    let (alpha, mu, s2) = (&f.alpha, &f.mu, &f.s2);
 
     // E[||y - Xβ||²] correction terms (scalar — small per-component work)
     let mut expected_rss = rss;
-    for ll in 0..l {
-        for (j, &dj) in d.iter().enumerate() {
+    for ll in 0..alpha.len() {
+        for (j, &dj) in f.d.iter().enumerate() {
             expected_rss += alpha[ll][j] * (s2[ll][j] + mu[ll][j] * mu[ll][j]) * dj;
             expected_rss -= (alpha[ll][j] * mu[ll][j]).powi(2) * dj;
         }
     }
-
-    let ell = -0.5 * n as f64 * (ln_2pi + sigma2.ln()) - 0.5 / sigma2 * expected_rss;
+    let ell = -0.5 * f.num_obs as f64 * (ln_2pi + f.sigma2.ln()) - 0.5 / f.sigma2 * expected_rss;
 
     // KL divergence (scalar — involves log/branching per element)
     let mut kl = 0.0f64;
-    for ll in 0..l {
+    for ll in 0..alpha.len() {
         let mut kl_gauss = 0.0f64;
-        for j in 0..d.len() {
+        for j in 0..f.d.len() {
             let ratio = s2[ll][j] / sigma2_0;
             kl_gauss +=
                 alpha[ll][j] * 0.5 * (ratio + mu[ll][j] * mu[ll][j] / sigma2_0 - 1.0 - ratio.ln());
         }
-
         let mut kl_cat = 0.0f64;
         for (j, &lp) in log_prior.iter().enumerate() {
             if alpha[ll][j] > 1e-15 {
                 kl_cat += alpha[ll][j] * (alpha[ll][j].ln() - lp);
             }
         }
-
         kl += kl_gauss + kl_cat;
     }
+    ell - kl
+}
 
-    Ok(ell - kl)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+    use rand_distr::{Distribution, StandardNormal};
+
+    /// X (n × p) and three responses: `y0` from variant 5, `y1` from variants
+    /// 20 and 3, `y2` = `y0` with every 3rd sample missing.
+    fn data(n: usize, p: usize) -> (DMatrix<f64>, DMatrix<f64>) {
+        let mut rng = StdRng::seed_from_u64(3);
+        let x = DMatrix::from_fn(n, p, |_, _| StandardNormal.sample(&mut rng));
+        let y = DMatrix::from_fn(n, 3, |i, t| {
+            let e: f64 = StandardNormal.sample(&mut rng);
+            match t {
+                0 => x[(i, 5)] + e,
+                1 => -0.8 * x[(i, 20)] + 0.6 * x[(i, 3)] + e,
+                _ if i % 3 == 0 => f64::NAN,
+                _ => x[(i, 5)] + e,
+            }
+        });
+        (x, y)
+    }
+
+    fn tensor(m: &DMatrix<f64>) -> Tensor {
+        let rows: Vec<f64> = m.transpose().iter().copied().collect();
+        Tensor::from_vec(rows, m.shape(), &Device::Cpu).unwrap()
+    }
+
+    fn column_fit(x: &DMatrix<f64>, y: &[f64]) -> CaviSusieResult {
+        let yt = Tensor::from_slice(y, (y.len(),), &Device::Cpu).unwrap();
+        fit_susie_cavi(&tensor(x), &yt, &CaviSusieParams::default()).unwrap()
+    }
+
+    fn assert_close(a: &CaviSusieResult, b: &CaviSusieResult) {
+        let close = |u: &[f64], v: &[f64], what: &str| {
+            for (s, t) in u.iter().zip(v) {
+                assert!((s - t).abs() < 1e-9, "{what}: {s} vs {t}");
+            }
+        };
+        assert_eq!(a.elbo_trace.len(), b.elbo_trace.len(), "iterations");
+        close(&a.pip, &b.pip, "pip");
+        close(&a.beta_mean(), &b.beta_mean(), "beta");
+        close(&a.elbo_trace, &b.elbo_trace, "elbo");
+        close(
+            &[a.sigma2, a.intercept],
+            &[b.sigma2, b.intercept],
+            "sigma2, intercept",
+        );
+    }
+
+    #[test]
+    fn traits_fitted_together_equal_each_alone() {
+        let (x, y) = data(300, 30);
+        let res = fit_susie_cavi_traits(&tensor(&x), &y, &CaviSusieParams::default()).unwrap();
+        for (t, r) in res.iter().take(2).enumerate() {
+            let y_t: Vec<f64> = y.column(t).iter().copied().collect();
+            assert_close(r.as_ref().unwrap(), &column_fit(&x, &y_t));
+        }
+        assert!(res[0].as_ref().unwrap().pip[5] > 0.9);
+    }
+
+    #[test]
+    fn missing_values_equal_a_fit_on_the_observed_rows() {
+        let (x, y) = data(300, 30);
+        let res = fit_susie_cavi_traits(&tensor(&x), &y, &CaviSusieParams::default()).unwrap();
+        let obs: Vec<usize> = (0..300).filter(|i| i % 3 != 0).collect();
+        let x_obs = x.select_rows(&obs);
+        let y_obs: Vec<f64> = obs.iter().map(|&i| y[(i, 2)]).collect();
+        assert_close(res[2].as_ref().unwrap(), &column_fit(&x_obs, &y_obs));
+    }
+
+    #[test]
+    fn unusable_responses_are_skipped_without_stopping_the_others() {
+        let (x, mut y) = data(300, 30);
+        y.column_mut(1).fill(1.5);
+        y.column_mut(2).fill(f64::NAN);
+        y[(0, 2)] = 1.0;
+        let res = fit_susie_cavi_traits(&tensor(&x), &y, &CaviSusieParams::default()).unwrap();
+        let y0: Vec<f64> = y.column(0).iter().copied().collect();
+        assert_close(res[0].as_ref().unwrap(), &column_fit(&x, &y0));
+        let e1 = res[1].as_ref().unwrap_err().to_string();
+        assert!(e1.contains("constant"), "{e1}");
+        let e2 = res[2].as_ref().unwrap_err().to_string();
+        assert!(e2.contains("observed"), "{e2}");
+    }
 }

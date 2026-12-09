@@ -1,11 +1,12 @@
 //! Per-block fine-mapping for the ridge-PRS route: runs CAVI SuSiE (`susie::cavi`) on
-//! each trait of an LD block and returns a `BlockFitResult`.
+//! every trait of an LD block at once and returns a `BlockFitResult`.
 
 use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
 use crate::summary_stats::pipeline::BlockFitResult;
-use crate::susie::cavi::{fit_susie_cavi, CaviSusieParams};
+use crate::susie::cavi::{fit_susie_cavi_traits, CaviSusieParams};
 use anyhow::Result;
+use log::warn;
 use nalgebra::DMatrix;
 
 /// Median of a prior-variance grid (the upper middle value for an even count), or
@@ -16,7 +17,9 @@ pub fn median_prior_var(prior_vars: &[f32]) -> Option<f32> {
     sorted.get(sorted.len() / 2).copied()
 }
 
-/// Fit a single block using CAVI SuSiE on individual-level data.
+/// Fit a single block using CAVI SuSiE on individual-level data: every column of
+/// `y_block` (NaN = missing) at once, sharing the work on `x_block`. A column that
+/// cannot be fitted gets zero PIPs and effects, with a warning.
 ///
 /// Uses median of `prior_vars` grid (CAVI is deterministic, no grid search needed).
 pub fn fit_block_cavi(
@@ -48,18 +51,21 @@ pub fn fit_block_cavi(
     let mut eff_mean_mat = DMatrix::<f32>::zeros(p, t);
     let mut eff_std_mat = DMatrix::<f32>::zeros(p, t);
     let mut total_elbo = 0.0f32;
+    let mut num_fitted = 0;
 
-    for tt in 0..t {
-        let y_col = y_block.column(tt);
-        let y_tensor = crate::engine::candle_core::Tensor::from_slice(
-            y_col.as_slice(),
-            (y_col.len(),),
-            &device,
-        )?;
-
-        let result = fit_susie_cavi(&x_tensor, &y_tensor, &params)?;
+    let y = y_block.map(f64::from);
+    for (tt, result) in fit_susie_cavi_traits(&x_tensor, &y, &params)?
+        .into_iter()
+        .enumerate()
+    {
+        let result = match result {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("CAVI: trait {tt} skipped: {e}");
+                continue;
+            }
+        };
         let beta = result.beta_mean();
-
         for j in 0..p {
             pip_mat[(j, tt)] = result.pip[j] as f32;
             eff_mean_mat[(j, tt)] = beta[j] as f32;
@@ -70,9 +76,9 @@ pub fn fit_block_cavi(
             var_j -= (beta[j]).powi(2);
             eff_std_mat[(j, tt)] = var_j.max(0.0).sqrt() as f32;
         }
-
         if let Some(&last_elbo) = result.elbo_trace.last() {
             total_elbo += last_elbo as f32;
+            num_fitted += 1;
         }
     }
 
@@ -80,6 +86,6 @@ pub fn fit_block_cavi(
         pip: pip_mat,
         effect_mean: eff_mean_mat,
         effect_std: eff_std_mat,
-        avg_elbo: total_elbo / t as f32,
+        avg_elbo: total_elbo / num_fitted.max(1) as f32,
     })
 }
