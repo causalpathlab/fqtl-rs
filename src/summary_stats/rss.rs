@@ -25,6 +25,7 @@ use crate::linalg::dmatrix::{subset_columns, subset_rows};
 use crate::linalg::traits::RandomizedAlgs;
 use anyhow::Result;
 use nalgebra::{DMatrix, DVector};
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 
 /// The λ-independent half of the RSS eigendecomposition: `D` and `V`.
@@ -317,14 +318,18 @@ impl ObservedGroup {
 /// missing) by the variants they observe, in order of each group's first trait.
 pub fn observed_groups(z: &DMatrix<f32>) -> Vec<ObservedGroup> {
     let mut groups: Vec<ObservedGroup> = Vec::new();
+    let mut index: FxHashMap<Vec<usize>, usize> = FxHashMap::default();
     for (t, col) in z.column_iter().enumerate() {
         let rows: Vec<usize> = (0..col.len()).filter(|&j| !col[j].is_nan()).collect();
-        match groups.iter_mut().find(|g| g.rows == rows) {
-            Some(g) => g.cols.push(t),
-            None => groups.push(ObservedGroup {
-                rows,
-                cols: vec![t],
-            }),
+        match index.get(&rows) {
+            Some(&g) => groups[g].cols.push(t),
+            None => {
+                index.insert(rows.clone(), groups.len());
+                groups.push(ObservedGroup {
+                    rows,
+                    cols: vec![t],
+                });
+            }
         }
     }
     groups

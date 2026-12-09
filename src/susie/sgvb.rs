@@ -12,7 +12,7 @@ use crate::engine::sgvb::{
 use crate::linalg::traits::ConvertMatOps;
 use crate::summary_stats::pipeline::BlockFitResult;
 use crate::summary_stats::rss::ObservedGroup;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use log::{info, warn};
 use nalgebra::DMatrix;
 use rand::prelude::*;
@@ -203,13 +203,16 @@ impl PerPriorFitResult {
             }
             out
         };
-        let avg_elbo = if best.iter().all(|&i| i == best[0]) {
-            self.per_prior_elbos.get(best[0]).copied().unwrap_or(0.0)
-        } else {
-            best.iter()
+        let avg_elbo = match best.first() {
+            Some(&b) if best.iter().any(|&i| i != b) => best
+                .iter()
                 .enumerate()
                 .map(|(t, &i)| self.per_prior_column_elbos[i][t])
-                .sum()
+                .sum(),
+            b => {
+                let b = b.copied().unwrap_or(0);
+                self.per_prior_elbos.get(b).copied().unwrap_or(0.0)
+            }
         };
         BlockFitResult {
             pip: pick(&self.per_prior_pips),
@@ -344,9 +347,12 @@ fn fit_block_inner(
     for &t in &unusable {
         warn!("SGVB: column {t} has fewer than 2 observed values or is constant; not fitted");
     }
-    let mask = y_block
-        .iter()
-        .any(|v| v.is_nan())
+    let any_missing = y_block.iter().any(|v| v.is_nan());
+    ensure!(
+        !(any_missing && var_block.is_some()),
+        "missing values in y are not supported with a variance block"
+    );
+    let mask = any_missing
         .then(|| y_block.map(|v| if v.is_nan() { 0.0f32 } else { 1.0 }))
         .map(|m| -> Result<_> { Ok(m.to_tensor(device)?.contiguous()?) })
         .transpose()?;
@@ -752,6 +758,12 @@ mod tests {
             prior_vars: vec![0.001, 1.0],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_block_without_columns_gives_empty_results() {
+        let best = PerPriorFitResult::zeros(5, 0, 2, 1.0).best_result();
+        assert_eq!(best.pip.shape(), (5, 0));
     }
 
     #[test]

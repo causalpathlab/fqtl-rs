@@ -15,7 +15,7 @@ use super::ipw::{estimate_aipw, z_score, Contrast};
 use super::logistic::{crossfit_propensities, Folds};
 use crate::stats::{credible_set, mean_sd, normalize_log_weights, pip};
 use anyhow::{ensure, Result};
-use log::info;
+use log::{debug, info};
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -238,6 +238,8 @@ struct Outcome {
     obs: Option<Vec<usize>>,
     /// ABF prior variance.
     w0: f64,
+    /// Fewest observed samples in each arm of a cut that is estimated.
+    min_arm: usize,
 }
 
 impl Outcome {
@@ -261,11 +263,13 @@ impl Outcome {
             y: y_obs,
             obs: (obs.len() < y.len()).then_some(obs),
             w0: (params.prior_sd_ratio * ysd).powi(2),
+            min_arm: params.min_arm,
         })
     }
 
     /// Both cut contrasts of one variant on the observed samples, and their
-    /// aggregate.
+    /// aggregate. A cut usable on all samples is left out when either arm has
+    /// fewer than `min_arm` observed samples.
     fn fit(
         &self,
         arms: &[Option<Vec<bool>>; NUM_CUTS],
@@ -281,6 +285,10 @@ impl Outcome {
                 None => estimate_aipw(&self.y, a, e, None),
                 Some(obs) => {
                     let a: Vec<bool> = obs.iter().map(|&i| a[i]).collect();
+                    let exposed = a.iter().filter(|&&x| x).count();
+                    if exposed.min(a.len() - exposed) < self.min_arm {
+                        return None;
+                    }
                     let e: Vec<f64> = obs.iter().map(|&i| e[i]).collect();
                     estimate_aipw(&self.y, &a, &e, None)
                 }
@@ -298,9 +306,19 @@ impl Outcome {
 struct Ctx<'a> {
     shared: &'a Shared<'a>,
     out: &'a Outcome,
+    /// Trait index when several traits are fitted together: their round logs
+    /// are labelled and go to Debug; a lone trait's go to Info.
+    trait_idx: Option<usize>,
 }
 
 impl Ctx<'_> {
+    fn log(&self, msg: std::fmt::Arguments) {
+        match self.trait_idx {
+            None => info!("{msg}"),
+            Some(t) => debug!("trait {t}: {msg}"),
+        }
+    }
+
     /// Estimate every variant with the given effects' predictions (own term
     /// left out) as extra propensity confounders.
     fn round(&self, preds: &[&Prediction], prior: &[f64]) -> RoundStats {
@@ -329,6 +347,9 @@ impl Ctx<'_> {
 /// Round 1 of every trait: no selections yet, so each variant's propensities
 /// depend on `W` only and are fitted once for all traits.
 fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> Vec<RoundStats> {
+    if outs.is_empty() {
+        return Vec::new();
+    }
     let p = shared.g.ncols();
     let per_variant: Vec<Vec<VariantFit>> = (0..p)
         .into_par_iter()
@@ -440,13 +461,16 @@ pub fn fit_natto_traits(
         .into_iter()
         .map(|o| o.map(|o| (o, firsts.next().expect("one round per fitted trait"))))
         .collect();
+    let several = y.ncols() > 1;
     Ok(jobs
         .into_par_iter()
-        .map(|job| {
+        .enumerate()
+        .map(|(trait_idx, job)| {
             let (out, first) = job?;
             let ctx = Ctx {
                 shared: &shared,
                 out: &out,
+                trait_idx: several.then_some(trait_idx),
             };
             Ok(run(&ctx, first))
         })
@@ -470,14 +494,17 @@ fn run(ctx: &Ctx, first: RoundStats) -> NattoResult {
             None => ctx.round(&preds, &prior),
         };
         let max_z = max_selectable_z(&stats);
-        info!("round {}: max selectable |z| = {:.3}", round, max_z);
+        ctx.log(format_args!(
+            "round {}: max selectable |z| = {:.3}",
+            round, max_z
+        ));
         history.push(stats);
         if round == params.num_components + 1 || max_z < ctx.shared.cutoff {
             break;
         }
         let stats = history.last().expect("pushed");
         let eff = ctx.select(stats, &prior);
-        info!("round {}: credible set {:?}", round, eff.cs);
+        ctx.log(format_args!("round {}: credible set {:?}", round, eff.cs));
         effects.push(eff);
     }
 
@@ -499,7 +526,9 @@ fn run(ctx: &Ctx, first: RoundStats) -> NattoResult {
                 let stats = ctx.round(&preds, &prior);
                 let max_z = max_selectable_z(&stats);
                 if max_z < ctx.shared.cutoff {
-                    info!("backfit {sweep}: effect {r} dropped (max |z| {max_z:.3})");
+                    ctx.log(format_args!(
+                        "backfit {sweep}: effect {r} dropped (max |z| {max_z:.3})"
+                    ));
                     effects.remove(r);
                     history.push(stats);
                     changed = true;
@@ -507,10 +536,10 @@ fn run(ctx: &Ctx, first: RoundStats) -> NattoResult {
                 }
                 let eff = ctx.select(&stats, &prior);
                 if sorted(&eff.cs) != sorted(&effects[r].cs) {
-                    info!(
+                    ctx.log(format_args!(
                         "backfit {sweep}: effect {r} {:?} -> {:?}",
                         effects[r].cs, eff.cs
-                    );
+                    ));
                     changed = true;
                 }
                 effects[r] = eff;
@@ -744,6 +773,29 @@ mod tests {
                 assert_eq!(first.se_cut[c][j], want.ij_var().sqrt());
             }
         }
+    }
+
+    #[test]
+    fn a_cut_with_a_thin_observed_arm_is_left_out() {
+        let (mut y, g, w) = three_traits(600, 20);
+        // variant 0's usable cut with the fewest exposed samples
+        let prm = params();
+        let shared = Shared::new(&g, &w, &prm);
+        let c = (0..NUM_CUTS).rev().find(|&c| shared.cut_ok[0][c]).unwrap();
+        // trait 2 is missing at every exposed sample of that cut
+        for i in 0..600 {
+            if exposed(g[(i, 0)], c) {
+                y[(i, 2)] = f64::NAN;
+            }
+        }
+        let res = fit_natto_traits(&y, &g, &w, &prm).unwrap();
+        let res = res[2].as_ref().unwrap();
+        for st in &res.history {
+            assert!(st.theta_cut[c][0].is_nan(), "cut {c} kept");
+            assert!(st.theta.iter().all(|v| v.is_finite()));
+            assert!(st.z_wald.iter().all(|v| v.is_finite()));
+        }
+        assert!(res.pip.iter().all(|v| v.is_finite()));
     }
 
     #[test]
