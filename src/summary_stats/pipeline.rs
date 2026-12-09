@@ -1,16 +1,15 @@
 //! Shared pipeline infrastructure for summary-statistics fine-mapping.
 //!
-//! `fit-sumstat-sgvb`, `fit-sumstat-mcmc` and `fit-prs-susie` share the same
-//! input parsing, LD block estimation and z-score adjustment. The per-block
-//! fitting strategy is abstracted via [`RssBlockFitter`], which the two
-//! fine-mappers implement.
+//! `fit-susie-rss` (SGVB, MCMC and the ridge-PRS route) and `fit-susie` share
+//! the input parsing, LD block selection and the per-block runner
+//! ([`fit_blocks`]). The RSS fitting strategy is abstracted via
+//! [`RssBlockFitter`].
 
 use rustc_hash::FxHashSet as HashSet;
 
 use crate::io::text::read_lines;
 use crate::linalg::traits::MatOps;
 use anyhow::{ensure, Result};
-use clap::Args;
 use log::info;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
@@ -61,229 +60,61 @@ pub fn adaptive_prior_grid(h2_estimate: f32, num_components: usize, n: Option<u6
     grid
 }
 
-// ── Common CLI arguments ────────────────────────────────────────────────────
+// ── Settings ────────────────────────────────────────────────────────────────
 
-/// CLI arguments shared between SGVB and MCMC summary-statistics fine-mapping.
-#[derive(Args, Debug, Clone)]
-pub struct CommonSumstatArgs {
-    // ── Input ────────────────────────────────────────────────────────────
-    #[arg(
-        long,
-        help_heading = "Input",
-        help = "GWAS summary statistics file (.sumstats.bed.gz)",
-        long_help = "BGZF-compressed summary statistics file in BED-like format.\n\
-                     Required columns: chr, end (or pos), z (or zscore). Optional columns:\n\
-                     start, snp_id, a1/ea, a2/nea, trait_idx, n, beta, se, pvalue.\n\
-                     SNPs are matched to the reference panel by chr+position.\n\
-                     Strand-ambiguous alleles (A/T, C/G) are automatically dropped."
-    )]
-    pub sumstat_file: Box<str>,
-
-    #[arg(
-        long,
-        help_heading = "Input",
-        help = "PLINK BED file prefix for LD reference panel (without .bed/.bim/.fam)",
-        long_help = "Path prefix for PLINK binary genotype files used as the LD reference panel.\n\
-                     Reads {prefix}.bed, {prefix}.bim, and {prefix}.fam.\n\
-                     The LD matrix R = X'X/n is computed from these genotypes.\n\
-                     SNP positions in .bim are used to match against summary statistics."
-    )]
-    pub bed_prefix: Box<str>,
-
-    #[arg(
-        long,
-        help_heading = "Input",
-        help = "Chromosome to analyze (must match chr column in .bim and sumstats)"
-    )]
-    pub chromosome: Box<str>,
-
-    #[arg(
-        long,
-        help_heading = "Input",
-        help = "Left genomic position bound in bp (inclusive, filters SNPs)"
-    )]
-    pub left_bound: Option<u64>,
-
-    #[arg(
-        long,
-        help_heading = "Input",
-        help = "Right genomic position bound in bp (inclusive, filters SNPs)"
-    )]
-    pub right_bound: Option<u64>,
-
-    // ── Individual filtering ─────────────────────────────────────────────
-    #[arg(
-        long,
-        help_heading = "Individual Filtering",
-        help = "Subsample to at most N individuals from the reference panel"
-    )]
-    pub max_individuals: Option<usize>,
-
-    #[arg(
-        long,
-        help_heading = "Individual Filtering",
-        conflicts_with = "remove",
-        help = "Keep only these individuals in the reference panel",
-        long_help = "Keep only these individuals in the LD reference panel (like plink --keep).\n\n\
-            Accepts a file path or a comma-separated list of IIDs.\n\
-            File format: one individual per line.\n\
-            Each line is either \"FID IID\", two columns, or just \"IID\".\n\
-            Lines starting with # are skipped.\n\
-            Gzipped files (.gz) are supported.\n\n\
-            Examples:\n  \
-              --keep samples.txt\n  \
-              --keep ind1,ind2,ind3"
-    )]
-    pub keep: Option<Box<str>>,
-
-    #[arg(
-        long,
-        help_heading = "Individual Filtering",
-        conflicts_with = "keep",
-        help = "Remove these individuals from the reference panel",
-        long_help = "Remove these individuals from the LD reference panel (like plink --remove).\n\n\
-            Accepts a file path or a comma-separated list of IIDs.\n\
-            File format: one individual per line.\n\
-            Each line is either \"FID IID\", two columns, or just \"IID\".\n\
-            Lines starting with # are skipped.\n\
-            Gzipped files (.gz) are supported.\n\n\
-            Examples:\n  \
-              --remove samples.txt\n  \
-              --remove ind1,ind2,ind3"
-    )]
-    pub remove: Option<Box<str>>,
-
-    // ── LD block parameters ──────────────────────────────────────────────
-    #[arg(
-        long,
-        help_heading = "LD Blocks",
-        help = "External LD block boundary file (BED: chr, start, end)",
-        long_help = "External LD block file in BED format (chr, start, end).\n\
-                     Each block defines an independent fine-mapping region. If omitted,\n\
-                     LD blocks are estimated automatically.\n\
-                     Estimation uses the reference genotypes,\n\
-                     via Nystrom and rSVD embedding distances."
-    )]
-    pub ld_block_file: Option<Box<str>>,
-
-    #[arg(
-        long,
-        help_heading = "LD Blocks",
-        default_value = "500",
-        help = "Number of landmark SNPs for Nystrom LD block estimation"
-    )]
-    pub num_landmarks: usize,
-
-    #[arg(
-        long,
-        help_heading = "LD Blocks",
-        default_value = "20",
-        help = "Number of rSVD components for LD block estimation"
-    )]
-    pub num_ld_components: usize,
-
-    #[arg(
-        long,
-        help_heading = "LD Blocks",
-        default_value = "200",
-        help = "Minimum LD block size in SNPs (smaller blocks are merged)"
-    )]
-    pub min_block_snps: usize,
-
-    #[arg(
-        long,
-        help_heading = "LD Blocks",
-        default_value = "5000",
-        help = "Maximum LD block size in SNPs (larger blocks are split)",
-        long_help = "Maximum LD block size in SNPs. Larger estimated blocks are split.\n\
-                     Blocks bound the per-block eigendecomposition and, for models\n\
-                     that select among variants within a block, the size of that choice.\n\
-                     Only applies when blocks are estimated, not to --ld-block-file."
-    )]
-    pub max_block_snps: usize,
-
-    // ── RSS SVD parameters ───────────────────────────────────────────────
-    #[arg(
-        long,
-        help_heading = "RSS Eigenspace",
-        help = "Max rank for per-block rSVD (default: reference panel sample size n)"
-    )]
+/// Where the inputs for summary-statistics fine-mapping come from, and how
+/// they are prepared (individual filtering, LD blocks, PVE adjustment).
+#[derive(Debug, Clone)]
+pub struct SumstatInputParams {
+    /// GWAS summary statistics file (`.sumstats.bed.gz`).
+    pub sumstat: Box<str>,
+    /// LD reference panel: PLINK BED prefix and region.
+    pub reference: GenotypeInputParams,
+    /// LD blocks: read from a BED file, or estimated from the reference.
+    pub ld_blocks: LdBlockInputParams,
+    /// Max rank for the per-block rSVD (default: reference sample size).
     pub max_rank: Option<usize>,
+    /// Apply the PVE adjustment to z-scores.
+    pub pve_adjust: bool,
+}
 
-    #[arg(
-        long,
-        help_heading = "RSS Eigenspace",
-        help = "SVD regularization lambda (default: 0.1 / max_rank)"
-    )]
-    pub lambda: Option<f64>,
+/// A PLINK BED region and the individuals to keep from it.
+#[derive(Debug, Clone)]
+pub struct GenotypeInputParams {
+    pub bed_prefix: Box<str>,
+    pub chromosome: Option<Box<str>>,
+    pub left_bound: Option<u64>,
+    pub right_bound: Option<u64>,
+    /// Subsample to at most this many individuals.
+    pub max_individuals: Option<usize>,
+    /// Keep only these individuals (file path or comma-separated IIDs).
+    pub keep: Option<Box<str>>,
+    /// Remove these individuals (file path or comma-separated IIDs).
+    pub remove: Option<Box<str>>,
+}
 
-    // ── Model parameters ─────────────────────────────────────────────────
-    #[arg(
-        long,
-        help_heading = "Model",
-        default_value = "10",
-        help = "Number of sparse components L (max causal SNPs per block)",
-        long_help = "Number of sparse components (L) in the model.\n\
-                     Each component can select one causal SNP.\n\
-                     L is therefore the maximum number of causal variants, per LD block.\n\
-                     Used by both SGVB (SuSiE) and MCMC. Default: 10."
-    )]
+/// LD blocks: an external BED file, or estimation settings.
+#[derive(Debug, Clone)]
+pub struct LdBlockInputParams {
+    /// External LD block file (BED: chr, start, end); estimated when `None`.
+    pub file: Option<Box<str>>,
+    /// Settings for estimating blocks from genotypes.
+    pub estimate: LdBlockParams,
+}
+
+/// Settings for running a fitter over LD blocks.
+#[derive(Debug, Clone)]
+pub struct RssRunParams {
+    /// Number of sparse components L.
     pub num_components: usize,
-
-    #[arg(
-        long,
-        help_heading = "Model",
-        default_value = "",
-        help = "Prior variance for effect sizes (comma-separated, empty = adaptive)",
-        long_help = "Prior variance(s) for the effect size distribution.\n\
-                     \n\
-                     If empty (default), an adaptive grid is built from LDSC h² estimation.\n\
-                     - SGVB: fits each grid value and selects the best by ELBO.\n\
-                     - MCMC: uses the median of the grid as a single prior variance\n\
-                     A single given value is used as-is.\n\
-                     Pass --estimate-prior-var to let the chain learn it from data."
-    )]
-    pub prior_var: Box<str>,
-
-    // ── Z-score adjustments ─────────────────────────────────────────────
-    #[arg(
-        long,
-        help_heading = "Z-score Adjustments",
-        default_value_t = false,
-        help = "Disable PVE adjustment on z-scores"
-    )]
-    pub no_pve_adjust: bool,
-
-    #[arg(
-        long,
-        help_heading = "Z-score Adjustments",
-        default_value_t = false,
-        help = "Disable per-block LDSC intercept correction on z-scores"
-    )]
-    pub no_ldsc_intercept: bool,
-
-    // ── Misc ─────────────────────────────────────────────────────────────
-    #[arg(long, default_value = "42", help = "Random seed for reproducibility")]
+    /// SVD regularization (default: 0.1 / max_rank).
+    pub lambda: Option<f64>,
+    /// Apply the per-block LDSC intercept correction.
+    pub ldsc_intercept: bool,
+    /// Base seed; block `b` uses `seed + b`.
     pub seed: u64,
-
-    #[arg(
-        short,
-        long,
-        help = "Output file prefix",
-        long_help = "Prefix for every file this run writes.\n\
-                     \n\
-                     Parent directories are created if they do not exist.\n\
-                     Which files appear depends on the subcommand.\n\
-                     Every subcommand writes {prefix}.parameters.json."
-    )]
-    pub output: Box<str>,
-
-    #[arg(
-        long,
-        default_value_t = 0,
-        help = "Number of parallel block-fitting jobs (0 = auto)"
-    )]
-    pub jobs: usize,
+    /// Number of parallel block-fitting jobs.
+    pub num_jobs: usize,
 }
 
 // ── Block fitter trait ──────────────────────────────────────────────────────
@@ -323,13 +154,67 @@ pub struct SumstatInput {
 // ── Shared pipeline functions ───────────────────────────────────────────────
 
 /// Read genotypes, summary statistics, apply PVE adjustment, estimate LD blocks.
-pub fn read_sumstat_input(args: &CommonSumstatArgs) -> Result<SumstatInput> {
-    // ── Read reference panel genotypes ────────────────────────────────────
-    let region = GenomicRegion::new(
-        Some(args.chromosome.clone()),
-        args.left_bound,
-        args.right_bound,
+pub fn read_sumstat_input(args: &SumstatInputParams) -> Result<SumstatInput> {
+    let geno = read_genotypes(&args.reference)?;
+
+    let n = geno.num_individuals();
+    let m = geno.num_snps();
+    let max_rank = args.max_rank.unwrap_or(n);
+
+    info!("Reference panel: {} individuals x {} SNPs", n, m);
+
+    // ── Read summary statistics ──────────────────────────────────────────
+    let (zscores, median_n) = read_sumstat_zscores_with_n(
+        &args.sumstat,
+        &geno.snp_ids,
+        &geno.chromosomes,
+        &geno.positions,
+        &geno.allele1,
+        &geno.allele2,
+    )?;
+    let t = zscores.ncols();
+    info!(
+        "Z-scores: {} SNPs x {} traits, median N={}",
+        zscores.nrows(),
+        t,
+        median_n,
     );
+
+    // ── PVE-adjusted z-scores ────────────────────────────────────────────
+    let mut zscores = zscores;
+    if args.pve_adjust && median_n > 2 {
+        let max_z_before = zscores.iter().map(|z| z.abs()).fold(0.0f32, f32::max);
+        let nf = median_n as f32;
+        zscores.iter_mut().for_each(|z| {
+            let z2 = *z * *z;
+            *z *= ((nf - 1.0) / (z2 + nf - 2.0)).sqrt();
+        });
+        let max_z_after = zscores.iter().map(|z| z.abs()).fold(0.0f32, f32::max);
+        info!(
+            "PVE adjustment: max|z| {:.2} -> {:.2} (median_n={})",
+            max_z_before, max_z_after, median_n,
+        );
+    } else if !args.pve_adjust {
+        info!("PVE adjustment: disabled (--no-pve-adjust)");
+    } else {
+        info!("PVE adjustment: skipped (median_n={} <= 2)", median_n);
+    }
+
+    let blocks = select_ld_blocks(&geno, &args.ld_blocks)?;
+    info!("Using {} LD blocks", blocks.len());
+
+    Ok(SumstatInput {
+        geno,
+        zscores,
+        blocks,
+        median_n,
+        max_rank,
+    })
+}
+
+/// Read a PLINK BED region, then apply `keep` / `remove` individual filtering.
+pub fn read_genotypes(args: &GenotypeInputParams) -> Result<GenotypeMatrix> {
+    let region = GenomicRegion::new(args.chromosome.clone(), args.left_bound, args.right_bound);
 
     let mut reader = BedReader::new(&args.bed_prefix)?;
     let mut geno = reader.read(args.max_individuals, Some(region))?;
@@ -368,82 +253,30 @@ pub fn read_sumstat_input(args: &CommonSumstatArgs) -> Result<SumstatInput> {
             n_before,
         );
     }
+    Ok(geno)
+}
 
-    let n = geno.num_individuals();
+/// LD blocks for `geno`: read from `args.file`, else estimated from the
+/// genotypes (a single block when there are too few variants to split).
+pub fn select_ld_blocks(geno: &GenotypeMatrix, args: &LdBlockInputParams) -> Result<Vec<LdBlock>> {
     let m = geno.num_snps();
-    let max_rank = args.max_rank.unwrap_or(n);
-
-    info!("Reference panel: {} individuals x {} SNPs", n, m);
-
-    // ── Read summary statistics ──────────────────────────────────────────
-    let (zscores, median_n) = read_sumstat_zscores_with_n(
-        &args.sumstat_file,
-        &geno.snp_ids,
-        &geno.chromosomes,
-        &geno.positions,
-        &geno.allele1,
-        &geno.allele2,
-    )?;
-    let t = zscores.ncols();
-    info!(
-        "Z-scores: {} SNPs x {} traits, median N={}",
-        zscores.nrows(),
-        t,
-        median_n,
-    );
-
-    // ── PVE-adjusted z-scores ────────────────────────────────────────────
-    let mut zscores = zscores;
-    if !args.no_pve_adjust && median_n > 2 {
-        let max_z_before = zscores.iter().map(|z| z.abs()).fold(0.0f32, f32::max);
-        let nf = median_n as f32;
-        zscores.iter_mut().for_each(|z| {
-            let z2 = *z * *z;
-            *z *= ((nf - 1.0) / (z2 + nf - 2.0)).sqrt();
-        });
-        let max_z_after = zscores.iter().map(|z| z.abs()).fold(0.0f32, f32::max);
-        info!(
-            "PVE adjustment: max|z| {:.2} -> {:.2} (median_n={})",
-            max_z_before, max_z_after, median_n,
-        );
-    } else if args.no_pve_adjust {
-        info!("PVE adjustment: disabled (--no-pve-adjust)");
-    } else {
-        info!("PVE adjustment: skipped (median_n={} <= 2)", median_n);
-    }
-
-    // ── Determine LD blocks ──────────────────────────────────────────────
-    let blocks: Vec<LdBlock> = if let Some(ref block_file) = args.ld_block_file {
+    let min_block_snps = args.estimate.min_block_snps.unwrap_or(0);
+    let blocks = if let Some(ref block_file) = args.file {
         info!("Loading LD blocks from {}", block_file);
         read_ld_blocks(block_file, &geno.positions, &geno.chromosomes)?
-    } else if m > args.min_block_snps * 2 {
+    } else if m > min_block_snps * 2 {
         info!("Estimating LD blocks via Nystrom + rSVD");
         estimate_ld_blocks(
             &geno.genotypes,
             &geno.positions,
             &geno.chromosomes,
-            &LdBlockParams {
-                num_landmarks: args.num_landmarks,
-                num_components: args.num_ld_components,
-                min_block_snps: Some(args.min_block_snps),
-                max_block_snps: Some(args.max_block_snps),
-                seed: args.seed,
-            },
+            &args.estimate,
         )?
     } else {
         info!("Too few SNPs for block estimation, using single block");
         compute_uniform_ld_blocks(m, m, &geno.positions, &geno.chromosomes)
     };
-
-    info!("Using {} LD blocks", blocks.len());
-
-    Ok(SumstatInput {
-        geno,
-        zscores,
-        blocks,
-        median_n,
-        max_rank,
-    })
+    Ok(blocks)
 }
 
 /// Parse comma-separated prior variance string, or return empty vec for adaptive.
@@ -477,12 +310,7 @@ pub fn estimate_adaptive_prior_vars(
         if block_m < 10 {
             continue;
         }
-        let mut x_block = input
-            .geno
-            .genotypes
-            .columns(block.snp_start, block_m)
-            .clone_owned();
-        x_block.scale_columns_inplace();
+        let x_block = block_genotypes(&input.geno, block);
         let z_block = input.zscores.rows(block.snp_start, block_m).clone_owned();
         if let Ok(slopes) =
             RssSvd::estimate_block_h2(&x_block, &z_block, input.max_rank, block_lambda)
@@ -513,69 +341,36 @@ pub fn estimate_adaptive_prior_vars(
     adaptive_prior_grid(h2_est, num_components, Some(input.median_n))
 }
 
-/// Run per-block fitting in parallel and return sorted results.
-pub fn run_blocks<F: RssBlockFitter>(
-    input: &SumstatInput,
-    fitter: &F,
-    args: &CommonSumstatArgs,
-) -> Result<Vec<(usize, BlockFitResult)>> {
-    let num_blocks = input.blocks.len();
-    let t = input.zscores.ncols();
-    let num_jobs = if args.jobs == 0 {
-        rayon::current_num_threads()
-    } else {
-        args.jobs
+/// Fit every LD block with `fit` and return `(block index, result)` in block order.
+///
+/// Blocks with fewer than 10 variants are skipped (all-zero result, ELBO 0); a block
+/// whose fit fails is logged and gets an all-zero result with ELBO `-inf`. Runs
+/// `num_jobs` blocks at a time.
+pub fn fit_blocks<F>(
+    blocks: &[LdBlock],
+    num_traits: usize,
+    num_jobs: usize,
+    fit: F,
+) -> Result<Vec<(usize, BlockFitResult)>>
+where
+    F: Fn(usize, &LdBlock) -> Result<BlockFitResult> + Sync,
+{
+    let num_blocks = blocks.len();
+    let zeros = |block_m: usize, avg_elbo: f32| BlockFitResult {
+        pip: DMatrix::<f32>::zeros(block_m, num_traits),
+        effect_mean: DMatrix::<f32>::zeros(block_m, num_traits),
+        effect_std: DMatrix::<f32>::zeros(block_m, num_traits),
+        avg_elbo,
     };
-
-    info!(
-        "Fitting {} models for {} blocks ({} jobs)",
-        fitter.method_name(),
-        num_blocks,
-        num_jobs,
-    );
-
     let fit_block_fn = |(block_idx, block): (usize, &LdBlock)| -> (usize, BlockFitResult) {
         let block_m = block.num_snps();
         if block_m < 10 {
-            let empty = BlockFitResult {
-                pip: DMatrix::<f32>::zeros(block_m, t),
-                effect_mean: DMatrix::<f32>::zeros(block_m, t),
-                effect_std: DMatrix::<f32>::zeros(block_m, t),
-                avg_elbo: 0.0,
-            };
-            return (block_idx, empty);
+            return (block_idx, zeros(block_m, 0.0));
         }
-
-        let mut x_block = input
-            .geno
-            .genotypes
-            .columns(block.snp_start, block_m)
-            .clone_owned();
-        x_block.scale_columns_inplace();
-
-        let z_block = input.zscores.rows(block.snp_start, block_m).clone_owned();
-
-        let block_lambda = args.lambda.unwrap_or(0.1 / input.max_rank as f64);
-        let rss_params = RssParams {
-            max_rank: input.max_rank,
-            lambda: block_lambda,
-            ldsc_intercept: !args.no_ldsc_intercept,
-        };
-
-        let seed = args.seed.wrapping_add(block_idx as u64);
-
-        let result = fitter
-            .fit_block(&x_block, &z_block, &rss_params, seed)
-            .unwrap_or_else(|e| {
-                log::warn!("Block {} failed: {}, using zeros", block_idx, e);
-                BlockFitResult {
-                    pip: DMatrix::<f32>::zeros(block_m, t),
-                    effect_mean: DMatrix::<f32>::zeros(block_m, t),
-                    effect_std: DMatrix::<f32>::zeros(block_m, t),
-                    avg_elbo: f32::NEG_INFINITY,
-                }
-            });
-
+        let result = fit(block_idx, block).unwrap_or_else(|e| {
+            log::warn!("Block {} failed: {}, using zeros", block_idx, e);
+            zeros(block_m, f32::NEG_INFINITY)
+        });
         info!(
             "Block {}/{}: {} SNPs, avg_elbo={:.2}",
             block_idx + 1,
@@ -583,29 +378,59 @@ pub fn run_blocks<F: RssBlockFitter>(
             block_m,
             result.avg_elbo,
         );
-
         (block_idx, result)
     };
 
     let mut block_results: Vec<(usize, BlockFitResult)> = if num_jobs <= 1 {
-        input.blocks.iter().enumerate().map(fit_block_fn).collect()
+        blocks.iter().enumerate().map(fit_block_fn).collect()
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(num_jobs)
             .build()?;
-        pool.install(|| {
-            input
-                .blocks
-                .par_iter()
-                .enumerate()
-                .map(fit_block_fn)
-                .collect()
-        })
+        pool.install(|| blocks.par_iter().enumerate().map(fit_block_fn).collect())
     };
-
     block_results.sort_by_key(|(idx, _)| *idx);
+    Ok(block_results)
+}
 
-    // Report top hits
+/// Standardized genotypes of one LD block, shape (n, block variants).
+pub fn block_genotypes(geno: &GenotypeMatrix, block: &LdBlock) -> DMatrix<f32> {
+    let mut x_block = geno
+        .genotypes
+        .columns(block.snp_start, block.num_snps())
+        .clone_owned();
+    x_block.scale_columns_inplace();
+    x_block
+}
+
+/// Run an RSS fitter over every LD block, report top hits, and return sorted results.
+pub fn run_blocks<F: RssBlockFitter>(
+    input: &SumstatInput,
+    fitter: &F,
+    run: &RssRunParams,
+) -> Result<Vec<(usize, BlockFitResult)>> {
+    let t = input.zscores.ncols();
+    info!(
+        "Fitting {} models for {} blocks ({} jobs)",
+        fitter.method_name(),
+        input.blocks.len(),
+        run.num_jobs,
+    );
+    let rss_params = RssParams {
+        max_rank: input.max_rank,
+        lambda: run.lambda.unwrap_or(0.1 / input.max_rank as f64),
+        ldsc_intercept: run.ldsc_intercept,
+    };
+    let block_results = fit_blocks(&input.blocks, t, run.num_jobs, |block_idx, block| {
+        let x_block = block_genotypes(&input.geno, block);
+        let z_block = input
+            .zscores
+            .rows(block.snp_start, block.num_snps())
+            .clone_owned();
+        let seed = run.seed.wrapping_add(block_idx as u64);
+        fitter.fit_block(&x_block, &z_block, &rss_params, seed)
+    })?;
+
     report_top_hits(
         &block_results,
         &input.blocks,
@@ -613,15 +438,19 @@ pub fn run_blocks<F: RssBlockFitter>(
         &input.geno,
         t,
     );
-
     Ok(block_results)
 }
 
-/// Write block-level results and parameters JSON.
+/// Write `{output}.results.bed.gz` and `{output}.parameters.json` for an RSS run.
+///
+/// The parameters JSON holds the shared input and run settings, merged with
+/// `extra_params` (method-specific settings).
 pub fn write_sumstat_output(
     input: &SumstatInput,
     block_results: &[(usize, BlockFitResult)],
-    args: &CommonSumstatArgs,
+    input_params: &SumstatInputParams,
+    run: &RssRunParams,
+    output: &str,
     extra_params: serde_json::Value,
 ) -> Result<()> {
     let t = input.zscores.ncols();
@@ -632,7 +461,7 @@ pub fn write_sumstat_output(
     let tpool = ThreadPool::new(num_threads)?;
 
     write_variant_results(
-        &format!("{}.results.bed.gz", args.output),
+        &format!("{}.results.bed.gz", output),
         &["trait_idx"],
         &variant_rows,
         &input.geno,
@@ -640,20 +469,20 @@ pub fn write_sumstat_output(
     )?;
 
     let mut params = serde_json::json!({
-        "sumstat_file": args.sumstat_file,
-        "bed_prefix": args.bed_prefix,
-        "chromosome": args.chromosome,
+        "sumstat_file": input_params.sumstat,
+        "bed_prefix": input_params.reference.bed_prefix,
+        "chromosome": input_params.reference.chromosome,
         "num_individuals": input.geno.num_individuals(),
         "num_snps": input.geno.num_snps(),
         "num_traits": t,
         "median_n": input.median_n,
         "num_blocks": input.blocks.len(),
-        "num_components": args.num_components,
+        "num_components": run.num_components,
         "max_rank": input.max_rank,
-        "lambda": args.lambda.unwrap_or(0.1 / input.max_rank as f64),
-        "seed": args.seed,
-        "pve_adjust": !args.no_pve_adjust,
-        "ldsc_intercept": !args.no_ldsc_intercept,
+        "lambda": run.lambda.unwrap_or(0.1 / input.max_rank as f64),
+        "seed": run.seed,
+        "pve_adjust": input_params.pve_adjust,
+        "ldsc_intercept": run.ldsc_intercept,
     });
 
     if let (Some(base), Some(extra)) = (params.as_object_mut(), extra_params.as_object()) {
@@ -662,20 +491,9 @@ pub fn write_sumstat_output(
         }
     }
 
-    write_parameters(&format!("{}.parameters.json", args.output), &params)?;
+    write_parameters(&format!("{}.parameters.json", output), &params)?;
 
     Ok(())
-}
-
-/// Convenience: run blocks + write output in one call.
-pub fn run_blocks_and_write<F: RssBlockFitter>(
-    input: &SumstatInput,
-    fitter: &F,
-    args: &CommonSumstatArgs,
-    extra_params: serde_json::Value,
-) -> Result<()> {
-    let block_results = run_blocks(input, fitter, args)?;
-    write_sumstat_output(input, &block_results, args, extra_params)
 }
 
 // ── Helper functions ────────────────────────────────────────────────────────
@@ -754,7 +572,7 @@ pub(crate) fn parse_individual_ids(value: &str) -> Result<HashSet<Box<str>>> {
 }
 
 /// Subset a GenotypeMatrix to keep only the specified individual (row) indices.
-pub(crate) fn filter_individuals(geno: &mut GenotypeMatrix, indices: &[usize]) {
+pub fn filter_individuals(geno: &mut GenotypeMatrix, indices: &[usize]) {
     let m = geno.genotypes.ncols();
     geno.genotypes = DMatrix::from_fn(indices.len(), m, |i, j| geno.genotypes[(indices[i], j)]);
     geno.individual_ids = indices

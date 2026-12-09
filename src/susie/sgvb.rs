@@ -12,31 +12,10 @@ use crate::engine::sgvb::{
 use crate::linalg::traits::ConvertMatOps;
 use crate::summary_stats::pipeline::BlockFitResult;
 use anyhow::Result;
-use clap::ValueEnum;
 use log::info;
 use nalgebra::DMatrix;
 use rand::prelude::*;
 use std::collections::VecDeque;
-
-/// Compute device selection for SGVB fitting.
-#[derive(ValueEnum, Clone, Debug, PartialEq)]
-#[clap(rename_all = "lowercase")]
-pub enum ComputeDevice {
-    Cpu,
-    Cuda,
-    Metal,
-}
-
-impl ComputeDevice {
-    /// Create a candle `Device` from this enum.
-    pub fn to_device(&self, device_no: usize) -> Result<Device> {
-        Ok(match self {
-            ComputeDevice::Metal => Device::new_metal(device_no)?,
-            ComputeDevice::Cuda => Device::new_cuda(device_no)?,
-            ComputeDevice::Cpu => Device::Cpu,
-        })
-    }
-}
 
 /// Prior type for effect sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,35 +27,12 @@ pub enum PriorType {
     Ash,
 }
 
-impl std::str::FromStr for PriorType {
-    type Err = anyhow::Error;
-    fn from_str(s: &str) -> Result<Self> {
-        match s.to_lowercase().as_str() {
-            "single" | "fixed" => Ok(Self::Single),
-            "ash" | "mixture" | "mix" => Ok(Self::Ash),
-            _ => anyhow::bail!("Unknown prior type: {} (expected: single, ash)", s),
-        }
-    }
-}
-
 /// Model type for SGVB fine-mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelType {
     Susie,
     BiSusie,
     SpikeSlab,
-}
-
-impl std::str::FromStr for ModelType {
-    type Err = anyhow::Error;
-    fn from_str(s: &str) -> Result<Self> {
-        match s.to_lowercase().as_str() {
-            "susie" => Ok(Self::Susie),
-            "bisusie" => Ok(Self::BiSusie),
-            "spike-slab" | "spikeslab" | "ss" => Ok(Self::SpikeSlab),
-            _ => anyhow::bail!("Unknown model type: {}", s),
-        }
-    }
 }
 
 /// Configuration for SGVB fine-mapping.

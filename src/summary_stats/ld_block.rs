@@ -25,6 +25,7 @@ impl LdBlock {
 }
 
 /// Configuration for LD block estimation
+#[derive(Debug, Clone)]
 pub struct LdBlockParams {
     pub num_landmarks: usize,
     pub num_components: usize,

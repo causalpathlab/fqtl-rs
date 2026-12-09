@@ -41,13 +41,15 @@ existing code in line with them; new code follows them from the start.
   | learning rate | `--learning-rate` |
   | Monte Carlo draws | `--num-mc-samples` (MCMC: `--num-mcmc-samples`) |
   | device | `--device cpu\|cuda\|metal`, `--device-id` |
-  | threads | `--jobs` (every command) |
+  | threads | `--jobs` (every fit command; sizes the thread pool) |
+  | random seed | `--seed`, only where the randomness can be seeded |
   | model / likelihood / prior | `--model` (fine-mapping model), `--likelihood` (regression), `--prior` (prior family) |
   | input files | no `-file` suffix: `--sumstat`, `--ld-blocks`, `--gff` |
   | output prefix | `-o, --output` (required) |
 
 - Every choice is a `value_enum`; every flag has help text; every argument group
-  has a `help_heading`.
+  has a `help_heading`. Groups used by more than one command live in
+  `src/cli/common.rs`.
 
 ## Outputs
 
