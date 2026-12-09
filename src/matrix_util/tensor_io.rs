@@ -8,32 +8,6 @@ impl IoOps for Tensor {
     type Scalar = f32;
     type Mat = Self;
 
-    fn read_data(
-        file_path: &str,
-        delim: impl Into<Delimiter>,
-        skip: Option<usize>,
-        row_name_index: Option<usize>,
-        column_indices: Option<&[usize]>,
-        column_names: Option<&[Box<str>]>,
-    ) -> anyhow::Result<MatWithNames<Self::Mat>> {
-        let (rows, cols, data) = Self::read_data_vec_with_indices_names(
-            file_path,
-            delim,
-            skip,
-            row_name_index,
-            column_indices,
-            column_names,
-        )?;
-
-        let nrows = rows.len();
-        let ncols = cols.len();
-        Ok(MatWithNames {
-            rows,
-            cols,
-            mat: Tensor::from_vec(data, (nrows, ncols), &Device::Cpu)?,
-        })
-    }
-
     fn read_file_delim(
         tsv_file: &str,
         delim: impl Into<Delimiter>,

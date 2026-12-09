@@ -21,9 +21,6 @@ pub trait VariationalOutput {
     /// Write mean parameters to file (format detected from extension).
     fn write_mean(&self, path: &str) -> Result<()>;
 
-    /// Write variance parameters to file.
-    fn write_var(&self, path: &str) -> Result<()>;
-
     /// Write standard deviation parameters to file.
     fn write_std(&self, path: &str) -> Result<()>;
 
@@ -215,10 +212,6 @@ impl VariationalOutput for super::GaussianVar {
         write_tensor(&VariationalDistribution::mean(self)?, path)
     }
 
-    fn write_var(&self, path: &str) -> Result<()> {
-        write_tensor(&VariationalDistribution::var(self)?, path)
-    }
-
     fn write_std(&self, path: &str) -> Result<()> {
         write_tensor(&self.std()?, path)
     }
@@ -262,10 +255,6 @@ impl VariationalOutput for super::GaussianVar {
 impl VariationalOutput for super::SusieVar {
     fn write_mean(&self, path: &str) -> Result<()> {
         write_tensor(&self.theta_mean()?, path)
-    }
-
-    fn write_var(&self, path: &str) -> Result<()> {
-        write_tensor(&VariationalDistribution::var(self)?, path)
     }
 
     fn write_std(&self, path: &str) -> Result<()> {
@@ -332,10 +321,6 @@ impl SparseVariationalOutput for super::SusieVar {
 impl VariationalOutput for super::BiSusieVar {
     fn write_mean(&self, path: &str) -> Result<()> {
         write_tensor(&self.theta_mean()?, path)
-    }
-
-    fn write_var(&self, path: &str) -> Result<()> {
-        write_tensor(&VariationalDistribution::var(self)?, path)
     }
 
     fn write_std(&self, path: &str) -> Result<()> {

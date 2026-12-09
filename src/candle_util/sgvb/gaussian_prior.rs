@@ -42,16 +42,6 @@ impl GaussianPrior {
             .to_scalar()?;
         Ok(val)
     }
-
-    /// Get the device of the parameters.
-    pub fn device(&self) -> &Device {
-        self.ln_tau.device()
-    }
-
-    /// Get the dtype of the parameters.
-    pub fn dtype(&self) -> DType {
-        self.ln_tau.dtype()
-    }
 }
 
 impl Prior for GaussianPrior {
@@ -135,11 +125,6 @@ impl FixedGaussianPrior {
     /// * `tau` - Prior scale τ
     pub fn new(tau: f32) -> Self {
         Self { tau }
-    }
-
-    /// Get the prior scale τ.
-    pub fn tau(&self) -> f32 {
-        self.tau
     }
 }
 

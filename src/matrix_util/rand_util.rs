@@ -34,20 +34,6 @@ pub fn mix_seed(base: u64, salt: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Base seed mixed with the FNV-1a hash of `name`, giving a stable, portable
-/// sub-stream seed keyed by a string identity. Distinct names yield distinct
-/// (well-separated) streams automatically, so callers do not have to hand-
-/// assign disjoint integer salts.
-#[inline]
-pub fn name_seed(base: u64, name: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a offset basis
-    for &b in name.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3); // FNV-1a prime
-    }
-    mix_seed(base, h)
-}
-
 /// Draw `n` i.i.d. `f32` samples from `dist`, deterministically given `seed`
 /// and independent of the thread schedule. See the module docs for why this is
 /// reproducible where `into_par_iter().map_init(rand::rng, ...)` is not.
@@ -95,12 +81,6 @@ where
 #[inline]
 pub fn entropy_seed() -> u64 {
     rand::rng().random()
-}
-
-/// `n` draws from `N(0, stdev²)` under `seed`, as `f32`.
-pub fn normal_f32_seeded(n: usize, stdev: f32, seed: u64) -> Vec<f32> {
-    let dist = rand_distr::Normal::new(0.0f32, stdev).expect("finite stdev");
-    collect_f32_seeded(n, dist, seed)
 }
 
 #[cfg(test)]

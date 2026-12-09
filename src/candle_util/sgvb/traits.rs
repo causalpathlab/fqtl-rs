@@ -55,35 +55,12 @@ pub trait AnalyticalKL {
     fn kl_from_gaussian(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor>;
 }
 
-/// Variational distribution with L mixture components, each with selection
-/// probabilities and per-component effect sizes.
-///
-/// Extends `VariationalDistribution` with the structure needed by the
-/// multilevel regression model.
-pub trait ComponentVariational: VariationalDistribution {
-    /// Selection probabilities per component, shape (L, p, k).
-    fn alpha(&self) -> Result<Tensor>;
-    /// Effect size means per component, shape (L, p, k).
-    /// May be computed (e.g. broadcast from scalar effects), hence `Result<Tensor>`.
-    fn beta_mean(&self) -> Result<Tensor>;
-    /// Effect size standard deviations per component, shape (L, p, k).
-    fn beta_std(&self) -> Result<Tensor>;
-    /// Number of mixture components L.
-    fn num_components(&self) -> usize;
-}
-
 /// Variational distribution with independent per-variable Bernoulli gates
 /// (spike-and-slab). Each variable is included/excluded independently.
 ///
 /// Unlike `ComponentVariational` (SuSiE), there is no component structure —
 /// just per-variable inclusion indicators and effect sizes.
 pub trait IndependentGateVariational: VariationalDistribution {
-    /// Per-variable inclusion probabilities, shape (p, k).
-    fn inclusion_prob(&self) -> Result<Tensor>;
-    /// Per-variable effect size means, shape (p, k).
-    fn effect_mean(&self) -> Result<Tensor>;
-    /// Per-variable effect size stds, shape (p, k).
-    fn effect_std(&self) -> Result<Tensor>;
     /// KL divergence of Bernoulli gates from prior.
     fn kl_bernoulli(&self, prior_inclusion: f64) -> Result<Tensor>;
 }

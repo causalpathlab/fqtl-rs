@@ -6,7 +6,6 @@ use super::traits::{
     AnalyticalKL, LocalReparamModel, LocalReparamSample, Prior, VariationalDistribution,
 };
 use super::variational_gaussian::GaussianVar;
-use super::variational_susie::SusieVar;
 
 /// Generic linear model SGVB: η = X * θ where θ ~ q(θ)
 ///
@@ -114,9 +113,6 @@ impl<V: VariationalDistribution, P: Prior + AnalyticalKL> LocalReparamModel
 
 /// Linear regression SGVB model with Gaussian variational distribution.
 pub type GaussianRegressionSGVB<P> = RegressionSGVB<GaussianVar, P>;
-
-/// SuSiE regression SGVB model with sparse mixture variational distribution.
-pub type SusieRegressionSGVB<P> = RegressionSGVB<SusieVar, P>;
 
 impl<P: Prior> GaussianRegressionSGVB<P> {
     /// Create a new linear regression SGVB model with Gaussian variational distribution.

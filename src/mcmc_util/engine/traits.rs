@@ -9,7 +9,6 @@ pub trait EssParam: Clone {
 /// Optional trait enabling summary statistics (mean, variance, quantile).
 pub trait EssParamSummary: EssParam {
     fn as_slice(&self) -> &[f32];
-    fn dim(&self) -> usize;
 }
 
 impl EssParam for DVector<f32> {
@@ -22,10 +21,6 @@ impl EssParamSummary for DVector<f32> {
     fn as_slice(&self) -> &[f32] {
         self.as_slice()
     }
-
-    fn dim(&self) -> usize {
-        self.nrows()
-    }
 }
 
 impl EssParam for DMatrix<f32> {
@@ -37,10 +32,6 @@ impl EssParam for DMatrix<f32> {
 impl EssParamSummary for DMatrix<f32> {
     fn as_slice(&self) -> &[f32] {
         self.as_slice()
-    }
-
-    fn dim(&self) -> usize {
-        self.nrows() * self.ncols()
     }
 }
 

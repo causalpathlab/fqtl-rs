@@ -42,9 +42,6 @@ pub trait ComponentPrior: Clone + Send + Sync {
 
     /// Prior variance on effect size (used by regression sampler for conjugate updates).
     fn effect_var(&self) -> f32;
-
-    /// Zero-valued theta for initialization.
-    fn zero_theta(&self, p: usize) -> Self::Theta;
 }
 
 /// SuSiE-style prior: logits ~ N(0, logit_var * I), alpha = softmax(logits).
@@ -125,10 +122,6 @@ impl ComponentPrior for SoftmaxNormalPrior {
 
     fn effect_var(&self) -> f32 {
         self.effect_var
-    }
-
-    fn zero_theta(&self, p: usize) -> DVector<f32> {
-        DVector::from_element(p, 0.0f32)
     }
 }
 
@@ -242,9 +235,5 @@ impl ComponentPrior for BernoulliNormalPrior {
 
     fn effect_var(&self) -> f32 {
         self.effect_var
-    }
-
-    fn zero_theta(&self, p: usize) -> DVector<f32> {
-        DVector::from_element(p, 0.0f32)
     }
 }

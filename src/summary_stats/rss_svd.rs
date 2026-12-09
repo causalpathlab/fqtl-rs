@@ -56,11 +56,6 @@ impl RssEigenBasis {
         })
     }
 
-    /// Squared singular values d²_k — the eigenvalues of R.
-    pub fn singular_values_sq(&self) -> Vec<f32> {
-        self.singular_values.iter().map(|&d| d * d).collect()
-    }
-
     /// Apply a ridge λ, consuming the basis.
     pub fn into_svd(self, lambda: f64) -> RssSvdNal {
         let k = self.singular_values.len();
@@ -77,7 +72,6 @@ impl RssEigenBasis {
             d_reg_inv,
             singular_values: self.singular_values,
             v_mat: self.v_mat,
-            lambda,
         }
     }
 }
@@ -92,7 +86,6 @@ pub struct RssSvdNal {
     singular_values: DVector<f32>,
     /// V, shape (p, K)
     v_mat: DMatrix<f32>,
-    lambda: f64,
 }
 
 impl RssSvdNal {
@@ -128,15 +121,6 @@ impl RssSvdNal {
         &self.x_tilde
     }
 
-    /// Take `X̃` by value, dropping `V` with it.
-    ///
-    /// A caller that keeps only the design would otherwise clone a `(K, p)`
-    /// matrix and immediately drop the original alongside `V`, holding three
-    /// copies of the block at the moment it needs one.
-    pub fn into_x_design(self) -> DMatrix<f32> {
-        self.x_tilde
-    }
-
     pub fn singular_values(&self) -> &DVector<f32> {
         &self.singular_values
     }
@@ -147,10 +131,6 @@ impl RssSvdNal {
 
     pub fn v_mat(&self) -> &DMatrix<f32> {
         &self.v_mat
-    }
-
-    pub fn lambda(&self) -> f64 {
-        self.lambda
     }
 
     pub fn effective_rank(&self) -> usize {

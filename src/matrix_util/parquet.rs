@@ -25,41 +25,6 @@ pub fn peek_parquet_field_names(file_path: &str) -> anyhow::Result<Vec<Box<str>>
         .collect())
 }
 
-/// The first string (`BYTE_ARRAY`) column of a parquet file, by index, or
-/// `None` when every column is numeric.
-///
-/// This is how a table's NAME column is found: by type, not by position. A
-/// table written without its index has no string column, and a reader that
-/// took column 0 regardless would stringify the first data column into names.
-pub fn first_string_column(file_path: &str) -> anyhow::Result<Option<usize>> {
-    let file = File::open(file_path)?;
-    let reader = SerializedFileReader::new(file)?;
-    let fields = reader
-        .metadata()
-        .file_metadata()
-        .schema()
-        .get_fields()
-        .to_vec();
-    Ok(fields
-        .iter()
-        .position(|f| f.get_physical_type() == ParquetType::BYTE_ARRAY))
-}
-
-/// How many numeric (non-string) columns a parquet file has: the width of a
-/// named table, read from the footer without decoding a row.
-pub fn parquet_numeric_column_count(file_path: &str) -> anyhow::Result<usize> {
-    let file = File::open(file_path)?;
-    let reader = SerializedFileReader::new(file)?;
-    Ok(reader
-        .metadata()
-        .file_metadata()
-        .schema()
-        .get_fields()
-        .iter()
-        .filter(|f| f.get_physical_type() != ParquetType::BYTE_ARRAY)
-        .count())
-}
-
 /// Read one string (`BYTE_ARRAY`) column out of a parquet file.
 ///
 /// [`ParquetReader`] is a *matrix* reader: it needs at least one numeric column
@@ -93,94 +58,6 @@ pub fn read_parquet_string_column(
         out.push(record?.get_string(column_index)?.clone().into_boxed_str());
     }
     Ok(out)
-}
-
-/// Read several named string columns in ONE pass, returning one
-/// `Vec<Box<str>>` per requested name, in request order.
-///
-/// Prefer this over calling [`read_parquet_string_column`] once per column: that
-/// reopens the file and walks every row again for each column, so reading `k`
-/// columns costs `k` full scans instead of one.
-///
-/// Unlike [`read_parquet_string_column`], a non-string cell yields `""` rather
-/// than an error. The callers are annotation and label tables where a missing
-/// cell means "unlabelled" and refusing the whole file would lose the other
-/// columns; a missing *column* is still an error, since that is a schema
-/// mismatch rather than a gap in the data.
-pub fn read_parquet_string_columns_by_name(
-    file_path: &str,
-    wanted: &[&str],
-) -> anyhow::Result<Vec<Vec<Box<str>>>> {
-    let file = File::open(file_path).map_err(|e| anyhow::anyhow!("opening {file_path}: {e}"))?;
-    let reader = SerializedFileReader::new(file)?;
-    let fields = reader
-        .metadata()
-        .file_metadata()
-        .schema()
-        .get_fields()
-        .to_vec();
-    let idx: Vec<usize> = wanted
-        .iter()
-        .map(|w| {
-            fields
-                .iter()
-                .position(|f| f.name() == *w)
-                .ok_or_else(|| anyhow::anyhow!("column '{w}' not found in {file_path}"))
-        })
-        .collect::<anyhow::Result<_>>()?;
-
-    let mut out: Vec<Vec<Box<str>>> = vec![Vec::new(); wanted.len()];
-    for record in reader.get_row_iter(None)? {
-        let row = record?;
-        for (k, &j) in idx.iter().enumerate() {
-            let v = row
-                .get_string(j)
-                .map(|s| s.clone().into_boxed_str())
-                .unwrap_or_else(|_| Box::from(""));
-            out[k].push(v);
-        }
-    }
-    Ok(out)
-}
-
-/// String columns and numeric columns of a table, each in request order.
-pub type TableColumns = (Vec<Vec<Box<str>>>, Vec<Vec<f64>>);
-
-/// Read a tidy mixed-type table (as written by [`write_named_table`] /
-/// [`write_table`]): the named string columns and the named numeric columns,
-/// each returned in request order. A missing column of either kind is an
-/// error; a string column requested as numeric (or vice versa) is too.
-pub fn read_table_columns(
-    file_path: &str,
-    string_cols: &[&str],
-    numeric_cols: &[&str],
-) -> anyhow::Result<TableColumns> {
-    let strings = if string_cols.is_empty() {
-        Vec::new()
-    } else {
-        read_parquet_string_columns_by_name(file_path, string_cols)?
-    };
-    if numeric_cols.is_empty() {
-        return Ok((strings, Vec::new()));
-    }
-    let wanted: Vec<Box<str>> = numeric_cols.iter().map(|&c| c.into()).collect();
-    let reader = ParquetReader::new(file_path, None, None, Some(&wanted))?;
-    let ncols = reader.column_names.len();
-    let nrows = reader.row_major_data.len().checked_div(ncols).unwrap_or(0);
-    let numbers = numeric_cols
-        .iter()
-        .map(|&c| {
-            let j = reader
-                .column_names
-                .iter()
-                .position(|n| n.as_ref() == c)
-                .ok_or_else(|| anyhow::anyhow!("numeric column '{c}' not found in {file_path}"))?;
-            Ok((0..nrows)
-                .map(|i| reader.row_major_data[i * ncols + j])
-                .collect())
-        })
-        .collect::<anyhow::Result<Vec<Vec<f64>>>>()?;
-    Ok((strings, numbers))
 }
 
 pub struct ParquetReader {

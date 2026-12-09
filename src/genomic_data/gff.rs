@@ -25,83 +25,6 @@ pub fn read_gff_record_vec(file_path: &str) -> anyhow::Result<Vec<GffRecord>> {
         .collect::<Vec<_>>())
 }
 
-/// Take specific type of records and stretch out the start and stop
-/// positions
-///
-/// * `records`: a vector of Gff records
-/// * `feature_type`: optionally select a specific type of gene feature
-///
-pub fn build_gene_map(
-    records: &[GffRecord],
-    feature_type: Option<&FeatureType>,
-) -> anyhow::Result<HashMap<GeneId, GffRecord>> {
-    let ret: HashMap<GeneId, GffRecord> = Default::default();
-
-    for new_rec in records.iter() {
-        let gene_id = &new_rec.gene_id;
-        if feature_type
-            .map(|x| x == &new_rec.feature_type)
-            .unwrap_or(true)
-        {
-            if ret.contains_key(gene_id) {
-                if let Some(mut rec) = ret.get_mut(gene_id) {
-                    let rec = rec.value_mut();
-                    rec.start = rec.start.min(new_rec.start);
-                    rec.stop = rec.stop.max(new_rec.stop);
-                }
-            } else {
-                ret.insert(gene_id.clone(), new_rec.clone());
-            }
-        }
-    }
-
-    Ok(ret)
-}
-
-/// Build a map of start or stop codons, selecting the appropriate one per gene based on strand
-/// For start codons: picks the 5'-most (forward: lowest coords, backward: highest coords)
-/// For stop codons: picks the 3'-most (forward: highest coords, backward: lowest coords)
-pub fn build_codon_map(
-    records: &[GffRecord],
-    feature_type: &FeatureType,
-) -> anyhow::Result<HashMap<GeneId, GffRecord>> {
-    let ret: HashMap<GeneId, GffRecord> = Default::default();
-
-    let is_start_codon = *feature_type == FeatureType::StartCodon;
-
-    for new_rec in records.iter() {
-        if &new_rec.feature_type != feature_type {
-            continue;
-        }
-
-        let gene_id = &new_rec.gene_id;
-
-        if let Some(mut rec) = ret.get_mut(gene_id) {
-            let rec = rec.value_mut();
-
-            // Choose the appropriate codon based on strand and codon type
-            let should_replace = match (&new_rec.strand, is_start_codon) {
-                // Forward strand, start codon: pick 5'-most (lowest coordinates)
-                (Strand::Forward, true) => new_rec.start < rec.start,
-                // Forward strand, stop codon: pick 3'-most (highest coordinates)
-                (Strand::Forward, false) => new_rec.stop > rec.stop,
-                // Backward strand, start codon: pick 5'-most (highest coordinates)
-                (Strand::Backward, true) => new_rec.stop > rec.stop,
-                // Backward strand, stop codon: pick 3'-most (lowest coordinates)
-                (Strand::Backward, false) => new_rec.start < rec.start,
-            };
-
-            if should_replace {
-                *rec = new_rec.clone();
-            }
-        } else {
-            ret.insert(gene_id.clone(), new_rec.clone());
-        }
-    }
-
-    Ok(ret)
-}
-
 impl Default for GffRecordMap {
     fn default() -> Self {
         Self::new()
@@ -109,64 +32,10 @@ impl Default for GffRecordMap {
 }
 
 impl GffRecordMap {
-    /// Get GFF record mapping: one gene to one record
-    pub fn from(file_path: &str) -> anyhow::Result<Self> {
-        let parsed_records = read_gff_record_vec(file_path)?;
-        let records = build_gene_map(&parsed_records, Some(&FeatureType::Gene))?;
-        Ok(Self { records })
-    }
-
     /// Build from an existing gene map (avoids double-parsing when you
     /// also need exon intervals from the same GFF)
     pub fn from_map(records: HashMap<GeneId, GffRecord>) -> Self {
         Self { records }
-    }
-
-    pub fn count_gene_types(&self) -> HashMap<GeneType, usize> {
-        let gene_type_counts: HashMap<GeneType, usize> = Default::default();
-
-        self.records.par_iter().for_each(|entry| {
-            let record = entry.value();
-            *gene_type_counts
-                .entry(record.gene_type.clone())
-                .or_insert(0) += 1;
-        });
-
-        gene_type_counts
-    }
-
-    pub fn count_feature_types(&self) -> HashMap<FeatureType, usize> {
-        let feature_type_counts: HashMap<FeatureType, usize> = Default::default();
-
-        self.records.par_iter().for_each(|entry| {
-            let record = entry.value();
-            *feature_type_counts
-                .entry(record.feature_type.clone())
-                .or_insert(0) += 1;
-        });
-
-        feature_type_counts
-    }
-
-    pub fn subset(&mut self, target_gene_type: GeneType) {
-        self.records
-            .retain(|_, rec| rec.gene_type == target_gene_type);
-    }
-
-    /// Retain only genes whose IDs are in the given set
-    pub fn retain_by_ids<S: std::hash::BuildHasher>(
-        &mut self,
-        gene_ids: &std::collections::HashSet<GeneId, S>,
-    ) {
-        self.records.retain(|gene_id, _| gene_ids.contains(gene_id));
-    }
-
-    pub fn add_padding(&mut self, padding: i64) {
-        self.records.par_iter_mut().for_each(|mut entry| {
-            let rec = entry.value_mut();
-            rec.start = (rec.start - padding).max(0);
-            rec.stop += padding;
-        });
     }
 
     /// Create a new empty `GffRecordMap`
@@ -174,11 +43,6 @@ impl GffRecordMap {
         Self {
             records: Default::default(),
         }
-    }
-
-    /// Get a `GffRecord` by `GeneId`
-    pub fn get(&self, gene_id: &GeneId) -> Option<GffRecord> {
-        self.records.get(gene_id).map(|x| x.value().clone())
     }
 
     /// Get all `GffRecord`s in the map, sorted by `(seqname, start, gene_id)`.
@@ -205,11 +69,6 @@ impl GffRecordMap {
         });
 
         records
-    }
-
-    /// Count the number of records in the map
-    pub fn len(&self) -> usize {
-        self.records.len()
     }
 
     /// Check if the map is empty
@@ -390,43 +249,6 @@ pub struct GffRecord {
     /// Every existing consumer keys on `gene_id` and ignores this; it is here
     /// for per-transcript models (`crate::transcript`).
     pub transcript_id: TranscriptId,
-}
-
-/// Build sorted, merged exon intervals per gene from GFF records.
-///
-/// Returns 0-based half-open `(start, end)` coordinates, merged where
-/// overlapping or adjacent. Only records with `FeatureType::Exon` are
-/// considered.
-pub fn build_exon_intervals(records: &[GffRecord]) -> HashMap<GeneId, Vec<(i64, i64)>> {
-    let map: HashMap<GeneId, Vec<(i64, i64)>> = Default::default();
-
-    for rec in records.iter() {
-        if rec.feature_type != FeatureType::Exon {
-            continue;
-        }
-        // Convert GFF 1-based inclusive to 0-based half-open
-        let interval = (rec.start - 1, rec.stop);
-        map.entry(rec.gene_id.clone()).or_default().push(interval);
-    }
-
-    // Sort and merge overlapping intervals per gene
-    map.iter_mut().for_each(|mut entry| {
-        let intervals = entry.value_mut();
-        intervals.sort_unstable();
-        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
-        for &(s, e) in intervals.iter() {
-            if let Some(last) = merged.last_mut() {
-                if s <= last.1 {
-                    last.1 = last.1.max(e);
-                    continue;
-                }
-            }
-            merged.push((s, e));
-        }
-        *intervals = merged;
-    });
-
-    map
 }
 
 /// parse a GFF line to a record

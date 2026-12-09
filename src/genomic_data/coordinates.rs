@@ -22,13 +22,6 @@ pub struct PeakCoord {
     pub end: i64,
 }
 
-/// Gene TSS position parsed from GFF.
-#[derive(Debug, Clone)]
-pub struct GeneTss {
-    pub chr: Box<str>,
-    pub tss: i64,
-}
-
 /// Gene TSS position **with strand** parsed from GFF. Like [`GeneTss`]
 /// but retains the strand so callers (e.g. strand-resolved genomic
 /// pileups) can split forward (Watson) from backward (Crick) genes.
@@ -85,21 +78,6 @@ impl GeneAnnotations {
             .map(|(idx, _)| idx)
             .collect()
     }
-
-    /// Filter genes to a specific genomic region.
-    pub fn filter_to_region(&self, chromosome: &str, start: u64, end: u64) -> GeneAnnotations {
-        let filtered_genes: Vec<Gene> = self
-            .genes
-            .iter()
-            .filter(|g| chr_eq(g.chromosome.as_ref(), chromosome) && g.tss >= start && g.tss <= end)
-            .cloned()
-            .collect();
-
-        GeneAnnotations {
-            genes: filtered_genes,
-            cis_window: self.cis_window,
-        }
-    }
 }
 
 /// The one coordinate grammar: `chr:start-end` / `chr_start_end`, and
@@ -125,15 +103,6 @@ fn parse_coordinate(name: &str, allow_position: bool) -> Option<PeakCoord> {
         start,
         end,
     })
-}
-
-/// Parse peak names in "chr:start-end" or "chr_start_end" format, the
-/// chromosome kept verbatim.
-pub fn parse_peak_coordinates(peak_names: &[Box<str>]) -> Vec<Option<PeakCoord>> {
-    peak_names
-        .iter()
-        .map(|name| parse_coordinate(name, false))
-        .collect()
 }
 
 /// Parse one genomic region name: an interval `chr:start-end` /
@@ -169,48 +138,6 @@ impl std::fmt::Display for PeakCoord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}:{}-{}", self.chr, self.start, self.end)
     }
-}
-
-/// Find peaks within a cis window of a gene's TSS.
-pub fn find_cis_peaks(
-    gene_tss: &GeneTss,
-    peak_coords: &[Option<PeakCoord>],
-    window: i64,
-) -> Vec<usize> {
-    peak_coords
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, coord)| {
-            let coord = coord.as_ref()?;
-            if !chr_eq(coord.chr.as_ref(), gene_tss.chr.as_ref()) {
-                return None;
-            }
-            let mid = (coord.start + coord.end) / 2;
-            if (mid - gene_tss.tss).abs() <= window {
-                Some(idx)
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Load gene TSS positions from a GFF/GTF file, aligned to `gene_names`
-/// by exact symbol match. Strand-discarding projection of
-/// [`load_gene_loci`].
-pub fn load_gene_tss(
-    gff_file: &str,
-    gene_names: &[Box<str>],
-) -> anyhow::Result<Vec<Option<GeneTss>>> {
-    Ok(load_gene_loci(gff_file, gene_names)?
-        .into_iter()
-        .map(|loc| {
-            loc.map(|l| GeneTss {
-                chr: l.chr,
-                tss: l.tss,
-            })
-        })
-        .collect())
 }
 
 /// Load a `gene-symbol → (chr, TSS, strand)` map from a GFF/GTF file.
