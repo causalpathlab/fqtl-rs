@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::{DType, Device, Tensor};
 use fqtl_rs::engine::candle_nn::{Optimizer, VarBuilder, VarMap};
-use fqtl_rs::linalg::traits::IoOps;
+use fqtl_rs::io::tensor::IoOps;
 use log::info;
 use std::fs::File;
 use std::io::{BufRead, BufReader};

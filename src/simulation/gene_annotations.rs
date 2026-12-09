@@ -2,8 +2,8 @@ use log::info;
 use rand::RngExt;
 use rand::SeedableRng;
 
-use crate::genomics::annotations::GeneId;
-use crate::genomics::coordinates::{Gene, GeneAnnotations, Strand};
+use crate::genomics::annotations::{Gene, GeneAnnotations, GeneId};
+use crate::genomics::coordinates::Strand;
 
 /// Simulate gene annotations for testing (random positions in region)
 pub fn simulate_gene_annotations(

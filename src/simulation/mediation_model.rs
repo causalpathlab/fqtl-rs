@@ -6,7 +6,7 @@ use rand::SeedableRng;
 use rand_distr::{Distribution, Normal};
 use rayon::prelude::*;
 
-use crate::genomics::coordinates::GeneAnnotations;
+use crate::genomics::annotations::GeneAnnotations;
 
 // ── Gene role classification ────────────────────────────────────────────────
 

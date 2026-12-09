@@ -2,8 +2,7 @@
 //! high-PIP variants.
 
 use super::sgvb::{
-    run_sgvb_loop, BlockFitResultDetailed, GeneticModel, GeneticModelSpec, PriorFitResult,
-    SgvbFitParams,
+    run_sgvb_loop, GeneticModel, GeneticModelSpec, PerPriorFitResult, PriorFitResult, SgvbFitParams,
 };
 use crate::engine::candle_core::{DType, Device, Tensor};
 use crate::engine::candle_nn::{AdamW, VarBuilder, VarMap};
@@ -35,7 +34,7 @@ pub fn fit_block_rss(
     config: &SgvbFitParams,
     rss: &RssParams,
     device: &Device,
-) -> Result<BlockFitResultDetailed> {
+) -> Result<PerPriorFitResult> {
     let p = x_block.ncols();
     let k = z_block.ncols();
 
@@ -136,7 +135,7 @@ pub fn fit_block_rss(
     let effects: Vec<DMatrix<f32>> = results.iter().map(|(_, _, e, _)| e.clone()).collect();
     let stds: Vec<DMatrix<f32>> = results.iter().map(|(_, _, _, s)| s.clone()).collect();
 
-    Ok(BlockFitResultDetailed {
+    Ok(PerPriorFitResult {
         per_prior_elbos: elbos,
         per_prior_pips: pips,
         per_prior_effects: effects,

@@ -136,7 +136,7 @@ pub(crate) type PriorFitResult = (f32, DMatrix<f32>, DMatrix<f32>, DMatrix<f32>)
 
 /// Result from fitting a single block with per-prior-var results (SGVB-specific).
 #[derive(Debug)]
-pub struct BlockFitResultDetailed {
+pub struct PerPriorFitResult {
     /// Per-prior-var average ELBOs.
     pub per_prior_elbos: Vec<f32>,
     /// Per-prior-var PIPs, shape (p, k) each.
@@ -147,7 +147,7 @@ pub struct BlockFitResultDetailed {
     pub per_prior_stds: Vec<DMatrix<f32>>,
 }
 
-impl BlockFitResultDetailed {
+impl PerPriorFitResult {
     /// Pick the best prior by local ELBO argmax.
     pub fn best_result(&self) -> BlockFitResult {
         let best_idx = self
@@ -174,8 +174,8 @@ pub fn fit_block_sgvb(
     config: &SgvbFitParams,
     device: &Device,
 ) -> Result<BlockFitResult> {
-    let detailed = fit_block_inner(x_block, y_block, None, confounders, config, device)?;
-    Ok(detailed.best_result())
+    let per_prior = fit_block_inner(x_block, y_block, None, confounders, config, device)?;
+    Ok(per_prior.best_result())
 }
 
 type PriorFactory = Box<dyn Fn(&VarBuilder) -> anyhow::Result<PriorKind>>;
@@ -215,7 +215,7 @@ fn fit_block_inner(
     confounders: Option<&DMatrix<f32>>,
     config: &SgvbFitParams,
     device: &Device,
-) -> Result<BlockFitResultDetailed> {
+) -> Result<PerPriorFitResult> {
     let n = x_block.nrows();
     let p = x_block.ncols();
     let k = y_block.ncols();
@@ -257,7 +257,7 @@ fn fit_block_inner(
         stds_vec.push(eff_std);
     }
 
-    Ok(BlockFitResultDetailed {
+    Ok(PerPriorFitResult {
         per_prior_elbos: elbos_vec,
         per_prior_pips: pips_vec,
         per_prior_effects: effects_vec,

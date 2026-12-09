@@ -12,8 +12,8 @@ use fqtl_rs::summary_stats::pipeline::{
 };
 use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::susie::{
-    fit_block_rss, refine_high_pip_variants, BlockFitResult, BlockFitResultDetailed, ComputeDevice,
-    ModelType, PriorType, RefinementInput, RefinementParams, RssParams, SgvbFitParams,
+    fit_block_rss, refine_high_pip_variants, BlockFitResult, ComputeDevice, ModelType,
+    PerPriorFitResult, PriorType, RefinementInput, RefinementParams, RssParams, SgvbFitParams,
 };
 
 #[derive(Args, Debug, Clone)]
@@ -188,11 +188,11 @@ pub fn fit_sumstat_sgvb(args: &FitSumstatSgvbArgs) -> Result<()> {
         num_blocks, num_jobs
     );
 
-    let fit_block_fn = |(block_idx, block): (usize, &LdBlock)| -> (usize, BlockFitResultDetailed) {
+    let fit_block_fn = |(block_idx, block): (usize, &LdBlock)| -> (usize, PerPriorFitResult) {
         let block_m = block.num_snps();
         let num_priors = fit_config.num_prior_results();
         if block_m < 10 {
-            let empty = BlockFitResultDetailed {
+            let empty = PerPriorFitResult {
                 per_prior_elbos: vec![0.0; num_priors],
                 per_prior_pips: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
                 per_prior_effects: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
@@ -224,7 +224,7 @@ pub fn fit_sumstat_sgvb(args: &FitSumstatSgvbArgs) -> Result<()> {
         let result = fit_block_rss(&x_block, &z_block, &block_config, &rss_params, &device)
             .unwrap_or_else(|e| {
                 log::warn!("Block {} failed: {}, using zeros", block_idx, e);
-                BlockFitResultDetailed {
+                PerPriorFitResult {
                     per_prior_elbos: vec![f32::NEG_INFINITY; num_priors],
                     per_prior_pips: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
                     per_prior_effects: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
@@ -243,7 +243,7 @@ pub fn fit_sumstat_sgvb(args: &FitSumstatSgvbArgs) -> Result<()> {
         (block_idx, result)
     };
 
-    let block_results: Vec<(usize, BlockFitResultDetailed)> = if num_jobs <= 1 {
+    let block_results: Vec<(usize, PerPriorFitResult)> = if num_jobs <= 1 {
         input.blocks.iter().enumerate().map(fit_block_fn).collect()
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
