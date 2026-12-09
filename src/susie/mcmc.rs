@@ -2,8 +2,7 @@
 
 use crate::engine::mcmc::sampler::McmcParams;
 use crate::engine::mcmc::sparse_regression::{
-    fit_sparse_regression_mcmc, BernoulliNormalPrior, SoftmaxNormalPrior, SparseRegressionParams,
-    SparseSample,
+    fit_sparse_regression_mcmc, SoftmaxNormalPrior, SparseRegressionParams, SparseSample,
 };
 use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
 use crate::summary_stats::rss::{fittable_groups, RssSvd};
@@ -11,17 +10,10 @@ use crate::susie::susie_credible_sets;
 use anyhow::Result;
 use nalgebra::DMatrix;
 
-/// MCMC prior type for sparse regression.
-#[derive(Debug, Clone, Copy)]
-pub enum McmcPriorType {
-    Susie,
-    SpikeSlab,
-}
-
-/// Configuration for MCMC block fitting.
+/// Configuration for MCMC block fitting (SuSiE prior: a softmax over the
+/// variables per component).
 #[derive(Debug, Clone)]
 pub struct McmcFitParams {
-    pub prior_type: McmcPriorType,
     pub num_components: usize,
     pub prior_var: f32,
     pub logit_var: f32,
@@ -118,6 +110,7 @@ impl RssBlockFitter for McmcSampler {
             let y_tilde = svd.project_zscores_ldsc(&z_obs, rss_params.ldsc_intercept);
             let x_tilde = svd.x_design();
 
+            let prior = SoftmaxNormalPrior::new(cfg.logit_var, cfg.prior_var);
             // Fit each trait independently
             for (c, &tt) in group.cols.iter().enumerate() {
                 let y_t = y_tilde.column(c).into_owned();
@@ -129,30 +122,14 @@ impl RssBlockFitter for McmcSampler {
                     seed: seed.wrapping_add(tt as u64),
                 };
 
-                let result = match cfg.prior_type {
-                    McmcPriorType::Susie => {
-                        let prior = SoftmaxNormalPrior::new(cfg.logit_var, cfg.prior_var);
-                        fit_sparse_regression_mcmc(
-                            x_tilde,
-                            &y_t,
-                            &prior,
-                            &mcmc_config,
-                            cfg.num_components,
-                            &reg,
-                        )
-                    }
-                    McmcPriorType::SpikeSlab => {
-                        let prior = BernoulliNormalPrior::new(cfg.logit_var, cfg.prior_var);
-                        fit_sparse_regression_mcmc(
-                            x_tilde,
-                            &y_t,
-                            &prior,
-                            &mcmc_config,
-                            cfg.num_components,
-                            &reg,
-                        )
-                    }
-                };
+                let result = fit_sparse_regression_mcmc(
+                    x_tilde,
+                    &y_t,
+                    &prior,
+                    &mcmc_config,
+                    cfg.num_components,
+                    &reg,
+                );
 
                 let std_beta = crate::engine::mcmc::sparse_regression::compute_posterior_std_beta(
                     &result.samples,
@@ -164,10 +141,8 @@ impl RssBlockFitter for McmcSampler {
                     .column_mut(c)
                     .copy_from_slice(&result.posterior_mean_beta);
                 eff_std.column_mut(c).copy_from_slice(&std_beta);
-                if matches!(cfg.prior_type, McmcPriorType::Susie) {
-                    let sets = susie_credible_sets(&mean_alphas(&result.samples), &x_obs);
-                    credible_sets[tt] = group.scatter_sets(&sets);
-                }
+                let sets = susie_credible_sets(&mean_alphas(&result.samples), &x_obs);
+                credible_sets[tt] = group.scatter_sets(&sets);
             }
             group.scatter(&pip, &mut pip_mat);
             group.scatter(&eff_mean, &mut eff_mean_mat);
@@ -229,7 +204,6 @@ mod tests {
             z[(j, 1)] = f32::NAN;
         }
         let sampler = McmcSampler::new(McmcFitParams {
-            prior_type: McmcPriorType::Susie,
             num_components: 2,
             prior_var: 0.1,
             logit_var: 1.0,

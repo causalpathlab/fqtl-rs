@@ -40,8 +40,8 @@ cargo build --release --features cuda    # Linux + CUDA
   (`--likelihood gaussian|poisson|negbin` × `--model gaussian|susie`)
 
 Flags mean the same thing in every command: `-L/--num-components`, `--num-iterations`,
-`--tol`, `--jobs`, `-o/--output`; for SGVB (`fit-regression`), `--learning-rate`,
-`--num-mc-samples` and `--device`/`--device-id`.
+`--jobs`, `-o/--output`; for CAVI (`fit-susie`, `fit-susie-rss`), `--tol`; for SGVB
+(`fit-regression`), `--learning-rate`, `--num-mc-samples` and `--device`/`--device-id`.
 See `docs/CONVENTIONS.md`.
 
 I/O focuses on PLINK filesets, delimited/parquet matrices, interval BED, and GFF/GTF.

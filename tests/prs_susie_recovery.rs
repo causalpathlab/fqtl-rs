@@ -175,6 +175,7 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
         prior_variance: 0.5,
         response: CaviResponse::Individual,
         prior_weights: None,
+        estimate_prior_variance: true,
     };
 
     let cavi_result = fit_susie_cavi(&x_block_tensor, &yhat_tensor, &params)?;
@@ -377,6 +378,7 @@ fn test_prs_susie_n_less_than_p() -> Result<()> {
         prior_variance: 0.5,
         response: CaviResponse::Individual,
         prior_weights: None,
+        estimate_prior_variance: true,
     };
     let cavi_result = fit_susie_cavi(&x_block_tensor, &yhat_tensor, &cavi_params)?;
     let pip_cavi: Vec<f32> = cavi_result.pip.iter().map(|&v| v as f32).collect();
@@ -516,6 +518,7 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
         prior_variance: 0.5,
         response: CaviResponse::Individual,
         prior_weights: None,
+        estimate_prior_variance: true,
     };
     let cavi_result = fit_susie_cavi(&x_block_tensor, &yhat_tensor, &cavi_params)?;
     let pip_cavi: Vec<f32> = cavi_result.pip.iter().map(|&v| v as f32).collect();
@@ -577,6 +580,7 @@ fn run_rss_cavi(
             prior_variance,
             response: CaviResponse::Rss,
             prior_weights: None,
+            estimate_prior_variance: true,
         },
     };
     let rss = RssParams {

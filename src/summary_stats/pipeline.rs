@@ -420,11 +420,13 @@ impl RssRunParams {
 /// Estimate adaptive prior variance grid from LDSC h² across LD blocks.
 ///
 /// Uses the nalgebra-based RSS SVD (`RssSvd`) for h² estimation. The grid is
-/// on the z-score scale (see [`adaptive_prior_grid`]).
+/// on the z-score scale with `z_scale`, else on the phenotype scale (for
+/// fits to predicted phenotypes); see [`adaptive_prior_grid`].
 pub fn estimate_adaptive_prior_vars(
     input: &SumstatInput,
     num_components: usize,
     lambda: Option<f64>,
+    z_scale: bool,
 ) -> Vec<f32> {
     let t = input.zscores.ncols();
     let block_lambda = rss_lambda(lambda, input.max_rank);
@@ -469,7 +471,8 @@ pub fn estimate_adaptive_prior_vars(
         n_blocks_used,
     );
 
-    adaptive_prior_grid(h2_est, num_components, Some(input.median_n))
+    let n = z_scale.then_some(input.median_n);
+    adaptive_prior_grid(h2_est, num_components, n)
 }
 
 /// Fit every LD block with `fit` and return `(block index, result)` in block order.

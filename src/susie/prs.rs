@@ -39,19 +39,21 @@ pub fn fit_block_cavi(
         prior_variance: median_prior_var(prior_vars).unwrap_or(0.2) as f64,
         response: CaviResponse::Individual,
         prior_weights: None,
+        estimate_prior_variance: true,
     };
     let x = x_block.to_tensor(&Device::Cpu)?;
     let fits = fit_susie_cavi_traits(&x, &y_block.map(f64::from), &params)?;
-    Ok(cavi_block_result(fits, x_block))
+    Ok(cavi_block_result(fits, x_block).0)
 }
 
 /// Per-trait CAVI fits (a failed trait gets zero results, with a warning) as
 /// one block result, with credible sets pure in `x` (the genotypes of the
-/// fitted variants). The ELBO is the mean over the fitted traits.
+/// fitted variants), and the number of traits fitted. The ELBO is the mean
+/// over the fitted traits.
 pub(crate) fn cavi_block_result(
     fits: Vec<Result<CaviSusieResult>>,
     x: &DMatrix<f32>,
-) -> BlockFitResult {
+) -> (BlockFitResult, usize) {
     let (p, t) = (x.ncols(), fits.len());
     let mut out = BlockFitResult::zeros(p, t, 0.0);
     let mut num_fitted = 0;
@@ -74,10 +76,12 @@ pub(crate) fn cavi_block_result(
             out.posterior_mean[(j, tt)] = mean[j] as f32;
             out.posterior_se[(j, tt)] = se[j] as f32;
         }
-        let alpha: Vec<Vec<f32>> = result
-            .alpha
-            .iter()
-            .map(|a| a.iter().map(|&v| v as f32).collect())
+        // an inactive effect (prior variance 0) has no set
+        let alpha: Vec<Vec<f32>> = (result.alpha.iter().zip(&result.prior_variance))
+            .map(|(a, &v)| match v > 0.0 {
+                true => a.iter().map(|&w| w as f32).collect(),
+                false => Vec::new(),
+            })
             .collect();
         out.credible_sets[tt] = susie_credible_sets(&alpha, x);
         if let Some(&last_elbo) = result.elbo_trace.last() {
@@ -86,5 +90,5 @@ pub(crate) fn cavi_block_result(
         }
     }
     out.avg_elbo /= num_fitted.max(1) as f32;
-    out
+    (out, num_fitted)
 }

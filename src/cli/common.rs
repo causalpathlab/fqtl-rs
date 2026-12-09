@@ -267,10 +267,13 @@ pub struct SusieModelArgs {
         long,
         help_heading = "Model",
         help = "Prior variance(s) for effect sizes, comma-separated",
-        long_help = "Prior variance(s) for effect sizes, comma-separated.\n\
-                     CAVI and MCMC use the median of the grid. Default: fit-susie uses 0.2\n\
-                     (of the phenotype variance); fit-susie-rss builds an adaptive grid from\n\
-                     the LDSC h² estimate, on the z-score scale."
+        long_help = "Prior variance(s) for effect sizes, comma-separated; the median of\n\
+                     the grid is used. CAVI starts each effect there and then estimates its\n\
+                     own prior variance (an effect estimated at 0 is inactive), as susieR;\n\
+                     MCMC keeps it fixed unless --estimate-prior-var. Default: fit-susie\n\
+                     uses 0.2 (of the phenotype variance); fit-susie-rss builds an adaptive\n\
+                     grid from the LDSC h² estimate, on the z-score scale (with --prs, on\n\
+                     the phenotype scale)."
     )]
     pub prior_var: Option<Box<str>>,
 }

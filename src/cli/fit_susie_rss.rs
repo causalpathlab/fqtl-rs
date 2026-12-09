@@ -17,8 +17,7 @@ use fqtl_rs::summary_stats::pipeline::{
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
 use fqtl_rs::susie::cavi::{CaviResponse, CaviSusieParams};
 use fqtl_rs::susie::{
-    fit_block_cavi, median_prior_var, BlockFitResult, CaviRss, McmcFitParams, McmcPriorType,
-    McmcSampler,
+    fit_block_cavi, median_prior_var, BlockFitResult, CaviRss, McmcFitParams, McmcSampler,
 };
 
 use super::common::{
@@ -227,7 +226,9 @@ pub fn run(args: &FitSusieRssArgs) -> Result<()> {
 
     let mut prior_vars = args.model.prior_vars()?;
     if prior_vars.is_empty() {
-        prior_vars = estimate_adaptive_prior_vars(&input, run.num_components, run.lambda);
+        // --prs fits predicted phenotypes, not z-scores
+        let z_scale = !args.prs;
+        prior_vars = estimate_adaptive_prior_vars(&input, run.num_components, run.lambda, z_scale);
     }
 
     let (results, mut extra_params) = match (algo, args.prs) {
@@ -301,6 +302,7 @@ fn fit_cavi(
             prior_variance: prior_var as f64,
             response: CaviResponse::Rss,
             prior_weights: None,
+            estimate_prior_variance: true,
         },
     };
     let results = run_blocks(input, &fitter, run)?;
@@ -324,19 +326,12 @@ fn fit_mcmc(
     let prior_var = median_prior_var(prior_vars).context("empty prior variance grid")?;
     info!("MCMC prior_var: {:.4}", prior_var);
 
-    let prior_type = McmcPriorType::Susie;
     info!(
-        "MCMC prior: {:?}, L={}, logit_var={}, num_mcmc_samples={}, warmup={}, thin={}",
-        prior_type,
-        run.num_components,
-        args.logit_var,
-        args.num_mcmc_samples,
-        args.warmup,
-        args.thin,
+        "MCMC: L={}, logit_var={}, num_mcmc_samples={}, warmup={}, thin={}",
+        run.num_components, args.logit_var, args.num_mcmc_samples, args.warmup, args.thin,
     );
 
     let fitter = McmcSampler::new(McmcFitParams {
-        prior_type,
         num_components: run.num_components,
         prior_var,
         logit_var: args.logit_var,
@@ -351,7 +346,6 @@ fn fit_mcmc(
     let extra_params = serde_json::json!({
         "command": "fit-susie-rss",
         "algorithm": "mcmc",
-        "model": format!("{:?}", prior_type),
         "prior_var": prior_var,
         "logit_var": args.logit_var,
         "num_mcmc_samples": args.num_mcmc_samples,

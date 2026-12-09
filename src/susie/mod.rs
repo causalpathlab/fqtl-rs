@@ -12,7 +12,7 @@ pub mod rss;
 
 // The per-block result and RSS settings these fitters take and return.
 pub use crate::summary_stats::pipeline::{BlockFitResult, RssParams};
-pub use mcmc::{McmcFitParams, McmcPriorType, McmcSampler};
+pub use mcmc::{McmcFitParams, McmcSampler};
 pub use prs::{fit_block_cavi, median_prior_var};
 pub use rss::CaviRss;
 

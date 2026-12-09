@@ -34,7 +34,7 @@ impl RssBlockFitter for CaviRss {
             ..self.params.clone()
         };
         let mut out = BlockFitResult::zeros(p, t, 0.0);
-        let mut elbo_cols = 0;
+        let mut num_fitted = 0;
         for group in fittable_groups(z_block) {
             let (x_obs, z_obs) = group.subset(x_block, z_block)?;
             let svd = RssSvd::from_genotypes(&x_obs, rss_params.max_rank, rss_params.lambda)?;
@@ -42,17 +42,19 @@ impl RssBlockFitter for CaviRss {
                 .project_zscores_ldsc(&z_obs, rss_params.ldsc_intercept)
                 .map(f64::from);
             let design = svd.x_design().to_tensor(&Device::Cpu)?;
-            let fit = cavi_block_result(fit_susie_cavi_traits(&design, &y, &params)?, &x_obs);
+            let (fit, fitted) =
+                cavi_block_result(fit_susie_cavi_traits(&design, &y, &params)?, &x_obs);
             group.scatter(&fit.pip, &mut out.pip);
             group.scatter(&fit.posterior_mean, &mut out.posterior_mean);
             group.scatter(&fit.posterior_se, &mut out.posterior_se);
             for (&k, sets) in group.cols.iter().zip(&fit.credible_sets) {
                 out.credible_sets[k] = group.scatter_sets(sets);
             }
-            out.avg_elbo += fit.avg_elbo * group.cols.len() as f32;
-            elbo_cols += group.cols.len();
+            // mean over the traits fitted, not those skipped
+            out.avg_elbo += fit.avg_elbo * fitted as f32;
+            num_fitted += fitted;
         }
-        out.avg_elbo /= elbo_cols.max(1) as f32;
+        out.avg_elbo /= num_fitted.max(1) as f32;
         Ok(out)
     }
 

@@ -73,7 +73,9 @@ existing code in line with them; new code follows them from the start.
     one row per member in decreasing α; (trait, block, cs) names a set.
     SuSiE sets are at 95% coverage and dropped when their members' smallest
     absolute correlation is below 0.5 (susieR's purity filter); NATTO's are
-    its selected effects' sets at `--coverage`.
+    its selected effects' sets at `--coverage`. An inactive CAVI effect (prior
+    variance estimated at 0) has no set and no part in `pip`, and a set equal
+    to an earlier effect's is listed once, under the earlier label.
 - Other tables are `{out}.<what>.parquet`. The variant column is always
   `snp_id`.
 - Simulations write `{out}.ground_truth.tsv.gz`, `{out}.pheno.tsv.gz` and

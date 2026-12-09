@@ -132,6 +132,7 @@ fn test_cavi_fp_vs_num_components() -> Result<()> {
             prior_variance: 1.0,
             response: CaviResponse::Individual,
             prior_weights: None,
+            estimate_prior_variance: true,
         };
 
         let result = fit_susie_cavi(&x_t, &y_t, &params)?;
@@ -199,6 +200,7 @@ fn test_rss_cavi_fp_vs_num_components() -> Result<()> {
                 prior_variance: 0.2 * n as f64,
                 response: CaviResponse::Rss,
                 prior_weights: None,
+                estimate_prior_variance: true,
             },
         };
         let fit = fitter.fit_block(&x, &z, &rss, 0)?;
