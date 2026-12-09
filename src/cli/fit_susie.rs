@@ -4,22 +4,24 @@
 
 use anyhow::{bail, ensure, Result};
 use clap::{Args, ValueEnum};
-use fqtl_rs::engine::candle_core::Device;
 use log::info;
 use nalgebra::{DMatrix, DVector};
 use rust_htslib::tpool::ThreadPool;
+use std::sync::Mutex;
 
 use fqtl_rs::io::results::{write_parameters, write_variant_results, VariantRow};
+use fqtl_rs::stats::{is_degenerate, mean_sd, standardize};
 use fqtl_rs::summary_stats::pipeline::{
-    block_genotypes, filter_individuals, fit_blocks, parse_prior_vars, read_genotypes,
-    report_top_hits, select_ld_blocks, GenotypeInputParams,
+    block_genotypes, filter_individuals, fit_blocks, read_genotypes, report_top_hits,
+    select_ld_blocks, GenotypeInputParams,
 };
+use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
 use fqtl_rs::susie::{fit_block_cavi, fit_block_sgvb, SgvbFitParams};
 
 use super::common::{
-    DeviceArgs, GenotypeArgs, LdBlockArgs, ModelArg, PhenotypeArgs, PriorArg, RunArgs, SeedArgs,
-    SgvbArgs, SusieModelArgs,
+    num_iterations, DeviceArgs, GenotypeArgs, LdBlockArgs, ModelArg, PhenotypeArgs, RunArgs,
+    SeedArgs, SgvbArgs, SusieModelArgs,
 };
 
 /// Inference algorithm for `fit-susie`.
@@ -32,6 +34,7 @@ pub enum SusieAlgorithm {
 }
 
 #[derive(Args, Debug, Clone)]
+#[command(mut_arg("chromosome", |a| a.required(true)))]
 pub struct FitSusieArgs {
     #[command(flatten)]
     pub genotypes: GenotypeArgs,
@@ -85,16 +88,10 @@ pub struct FitSusieArgs {
 pub fn run(args: &FitSusieArgs) -> Result<()> {
     args.run.init()?;
     info!("Starting fit-susie");
-    ensure!(
-        args.genotypes.chromosome.is_some(),
-        "fit-susie needs --chromosome (LD blocks are estimated within one chromosome)"
-    );
     let cavi = args.algorithm == SusieAlgorithm::Cavi;
+    args.model.check_sgvb_only(!cavi, "--algorithm sgvb")?;
     if cavi && args.model.model != ModelArg::Susie {
         bail!("--algorithm cavi fits --model susie only");
-    }
-    if cavi && args.model.prior != PriorArg::Single {
-        bail!("--prior ash needs --algorithm sgvb");
     }
 
     // ── data ────────────────────────────────────────────────────────────
@@ -114,29 +111,38 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
     info!("Using {} LD blocks", blocks.len());
 
     // ── fit ─────────────────────────────────────────────────────────────
-    let mut prior_vars = parse_prior_vars(args.model.prior_var.as_deref().unwrap_or_default())?;
+    let mut prior_vars = args.model.prior_vars()?;
     if prior_vars.is_empty() && !cavi {
         prior_vars = SgvbFitParams::default().prior_vars;
     }
-    let num_iterations = args.num_iterations.unwrap_or(if cavi { 100 } else { 1000 });
-    let num_jobs = if args.run.jobs == 0 && !cavi && args.device.is_gpu() {
-        1
-    } else {
-        args.run.num_jobs()
-    };
-    // CAVI runs on the CPU; only SGVB uses --device.
-    let device = if cavi {
-        Device::Cpu
-    } else {
-        args.device.to_device()?
-    };
+    let num_iterations = num_iterations(args.num_iterations, !cavi);
+    let (device, num_jobs) = args.device.resolve(&args.run, !cavi)?;
     info!(
         "Algorithm: {:?}, L={}, prior_vars={:?}, jobs: {}",
         args.algorithm, args.model.num_components, prior_vars, num_jobs
     );
 
+    // Marginal z-scores, filled in from each block's standardized genotypes.
+    let yty = compute_yty_diagonal(&y);
+    let z_marginal = Mutex::new(DMatrix::<f32>::zeros(geno.num_snps(), 1));
+    let add_marginal_z = |x_block: &DMatrix<f32>, block: &LdBlock| {
+        let recs = compute_block_sumstats(x_block, &y, &yty, block.snp_start);
+        let mut z = z_marginal.lock().expect("z_marginal lock");
+        for rec in recs {
+            z[(rec.snp_idx, 0)] = rec.z;
+        }
+    };
+    let sgvb_config = args.sgvb.to_params(
+        &args.model,
+        prior_vars.clone(),
+        num_iterations,
+        0,
+        args.rng.seed,
+    );
+
     let results = fit_blocks(&blocks, 1, num_jobs, |block_idx, block| {
         let x_block = block_genotypes(&geno, block);
+        add_marginal_z(&x_block, block);
         if cavi {
             fit_block_cavi(
                 &x_block,
@@ -148,35 +154,23 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
             )
         } else {
             let config = SgvbFitParams {
-                model_type: args.model.model.into(),
-                prior_type: args.model.prior.into(),
-                num_components: args.model.num_components,
-                num_sgvb_samples: args.sgvb.num_mc_samples,
-                learning_rate: args.sgvb.learning_rate,
-                num_iterations,
                 batch_size: args
                     .sgvb
                     .batch_size
                     .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(block.num_snps())),
-                prior_vars: prior_vars.clone(),
-                elbo_window: args.sgvb.elbo_window,
                 seed: args.rng.seed.wrapping_add(block_idx as u64),
-                sigma2_inf: 0.0,
-                prior_alpha: args.sgvb.prior_alpha,
+                ..sgvb_config.clone()
             };
             fit_block_sgvb(&x_block, &y, None, &config, &device)
         }
     })?;
 
     // ── output ──────────────────────────────────────────────────────────
-    let yty = compute_yty_diagonal(&y);
-    let mut z_marginal = DMatrix::<f32>::zeros(geno.num_snps(), 1);
-    for block in &blocks {
-        let x_block = block_genotypes(&geno, block);
-        for rec in compute_block_sumstats(&x_block, &y, &yty, block.snp_start) {
-            z_marginal[(rec.snp_idx, 0)] = rec.z;
-        }
+    // fit_blocks skips blocks under 10 variants; their z-scores are filled in here.
+    for block in blocks.iter().filter(|b| b.num_snps() < 10) {
+        add_marginal_z(&block_genotypes(&geno, block), block);
     }
+    let z_marginal = z_marginal.into_inner().expect("z_marginal lock");
     report_top_hits(&results, &blocks, &z_marginal, &geno, 1);
 
     let rows: Vec<VariantRow> = results
@@ -237,10 +231,12 @@ fn residual_phenotype(y: &[f64], w: &DMatrix<f64>) -> Result<DMatrix<f32>> {
         .solve(&yv, 1e-10)
         .map_err(|e| anyhow::anyhow!("regressing out covariates: {e}"))?;
     let resid = yv - design * coef;
-    let sd = (resid.norm_squared() / n as f64).sqrt();
+    let mut resid: Vec<f64> = resid.iter().copied().collect();
+    let (m, sd) = mean_sd(&resid);
     ensure!(
-        sd > 0.0,
+        !is_degenerate(m, sd),
         "phenotype has no variance left after regressing out covariates"
     );
-    Ok(DMatrix::from_fn(n, 1, |i, _| (resid[i] / sd) as f32))
+    standardize(&mut resid);
+    Ok(DMatrix::from_fn(n, 1, |i, _| resid[i] as f32))
 }

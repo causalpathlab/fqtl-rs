@@ -3,28 +3,26 @@
 //! ridge-PRS route (`--prs`: predict phenotypes from z-scores, then fit SuSiE on
 //! them with CAVI or SGVB).
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::Device;
 use log::info;
 use nalgebra::DMatrix;
-use rayon::prelude::*;
 
 use fqtl_rs::summary_stats::pipeline::{
-    block_genotypes, estimate_adaptive_prior_vars, fit_blocks, parse_prior_vars,
-    read_sumstat_input, report_top_hits, run_blocks, write_sumstat_output, RssRunParams,
-    SumstatInput, SumstatInputParams,
+    block_genotypes, estimate_adaptive_prior_vars, fit_blocks, fit_blocks_with, read_sumstat_input,
+    report_top_hits, run_blocks, write_sumstat_output, RssRunParams, SumstatInput,
+    SumstatInputParams,
 };
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
-use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::susie::{
-    fit_block_cavi, fit_block_rss, fit_block_sgvb, refine_high_pip_variants, BlockFitResult,
-    McmcFitParams, McmcPriorType, McmcSampler, ModelType, PerPriorFitResult, PriorType,
-    RefinementInput, RefinementParams, RssParams, SgvbFitParams,
+    fit_block_cavi, fit_block_rss, fit_block_sgvb, median_prior_var, refine_high_pip_variants,
+    BlockFitResult, McmcFitParams, McmcPriorType, McmcSampler, PerPriorFitResult, PriorType,
+    RefinementInput, RefinementParams, SgvbFitParams,
 };
 
 use super::common::{
-    DeviceArgs, GenotypeArgs, LdBlockArgs, ModelArg, PriorArg, RunArgs, SeedArgs, SgvbArgs,
+    num_iterations, DeviceArgs, GenotypeArgs, LdBlockArgs, ModelArg, RunArgs, SeedArgs, SgvbArgs,
     SusieModelArgs,
 };
 
@@ -40,6 +38,7 @@ pub enum RssAlgorithm {
 }
 
 #[derive(Args, Debug, Clone)]
+#[command(mut_arg("chromosome", |a| a.required(true)))]
 pub struct FitSusieRssArgs {
     #[arg(
         long,
@@ -218,32 +217,19 @@ impl FitSusieRssArgs {
             (Some(RssAlgorithm::Mcmc), true) => bail!("--prs runs cavi or sgvb, not mcmc"),
             (Some(a), _) => a,
         };
-        let not_sgvb_rss = self.prs || algo != RssAlgorithm::Sgvb;
-        if not_sgvb_rss && self.model.model == ModelArg::Bisusie {
-            bail!("--model bisusie needs --algorithm sgvb without --prs");
+        let sgvb_rss = !self.prs && algo == RssAlgorithm::Sgvb;
+        let needs = "--algorithm sgvb without --prs";
+        self.model.check_sgvb_only(sgvb_rss, needs)?;
+        if !sgvb_rss && self.sigma2_inf > 0.0 {
+            bail!("--sigma2-inf needs {needs}");
         }
-        if not_sgvb_rss && self.model.prior == PriorArg::Ash {
-            bail!("--prior ash needs --algorithm sgvb without --prs");
+        if !sgvb_rss && self.refine {
+            bail!("--refine needs {needs}");
         }
         if self.prs && self.model.model != ModelArg::Susie {
             bail!("--prs fits --model susie only");
         }
-        if self.prs && self.sigma2_inf > 0.0 {
-            bail!("--sigma2-inf needs --algorithm sgvb without --prs");
-        }
-        if not_sgvb_rss && self.refine {
-            bail!("--refine needs --algorithm sgvb without --prs");
-        }
         Ok(algo)
-    }
-
-    /// Parallel block jobs: one per thread, or one at a time on a GPU.
-    fn num_jobs(&self, algo: RssAlgorithm) -> usize {
-        if self.run.jobs == 0 && algo == RssAlgorithm::Sgvb && self.device.is_gpu() {
-            1
-        } else {
-            self.run.num_jobs()
-        }
     }
 
     fn input_params(&self) -> SumstatInputParams {
@@ -255,42 +241,19 @@ impl FitSusieRssArgs {
             pve_adjust: !self.no_pve_adjust,
         }
     }
-
-    fn sgvb_params(&self, prior_vars: Vec<f32>, num_variants: usize) -> SgvbFitParams {
-        SgvbFitParams {
-            model_type: self.model.model.into(),
-            prior_type: self.model.prior.into(),
-            num_components: self.model.num_components,
-            num_sgvb_samples: self.sgvb.num_mc_samples,
-            learning_rate: self.sgvb.learning_rate,
-            num_iterations: self.num_iterations.unwrap_or(1000),
-            batch_size: self
-                .sgvb
-                .batch_size
-                .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(num_variants)),
-            prior_vars,
-            elbo_window: self.sgvb.elbo_window,
-            seed: self.rng.seed,
-            sigma2_inf: self.sigma2_inf,
-            prior_alpha: self.sgvb.prior_alpha,
-        }
-    }
 }
 
 pub fn run(args: &FitSusieRssArgs) -> Result<()> {
     args.run.init()?;
     info!("Starting fit-susie-rss");
-    ensure!(
-        args.reference.chromosome.is_some(),
-        "fit-susie-rss needs --chromosome"
-    );
     let algo = args.algorithm()?;
+    let (device, num_jobs) = args.device.resolve(&args.run, algo == RssAlgorithm::Sgvb)?;
     let run = RssRunParams {
         num_components: args.model.num_components,
         lambda: args.lambda,
         ldsc_intercept: !args.no_ldsc_intercept,
         seed: args.rng.seed,
-        num_jobs: args.num_jobs(algo),
+        num_jobs,
     };
     info!(
         "Algorithm: {:?}{}, jobs: {}",
@@ -302,15 +265,15 @@ pub fn run(args: &FitSusieRssArgs) -> Result<()> {
     let input_params = args.input_params();
     let input = read_sumstat_input(&input_params)?;
 
-    let mut prior_vars = parse_prior_vars(args.model.prior_var.as_deref().unwrap_or_default())?;
+    let mut prior_vars = args.model.prior_vars()?;
     if prior_vars.is_empty() {
         prior_vars = estimate_adaptive_prior_vars(&input, run.num_components, run.lambda);
     }
 
     let (results, extra_params) = match (algo, args.prs) {
         (RssAlgorithm::Mcmc, _) => fit_mcmc(args, &input, &run, &prior_vars)?,
-        (_, true) => fit_prs(args, algo, &input, &run, &prior_vars)?,
-        _ => fit_sgvb(args, &input, &run, prior_vars)?,
+        (_, true) => fit_prs(args, algo, &input, &run, &prior_vars, &device)?,
+        _ => fit_sgvb(args, &input, &run, prior_vars, &device)?,
     };
 
     write_sumstat_output(
@@ -333,10 +296,19 @@ fn fit_sgvb(
     input: &SumstatInput,
     run: &RssRunParams,
     prior_vars: Vec<f32>,
+    device: &Device,
 ) -> Result<(BlockResults, serde_json::Value)> {
     let t = input.zscores.ncols();
-    let device = args.device.to_device()?;
-    let fit_config = args.sgvb_params(prior_vars, input.zscores.nrows());
+    let fit_config = SgvbFitParams {
+        sigma2_inf: args.sigma2_inf,
+        ..args.sgvb.to_params(
+            &args.model,
+            prior_vars,
+            num_iterations(args.num_iterations, true),
+            input.zscores.nrows(),
+            run.seed,
+        )
+    };
     info!(
         "Model: {:?}, prior: {:?}, L={}, prior_vars={:?}, σ²_inf={:.2e}",
         fit_config.model_type,
@@ -351,67 +323,34 @@ fn fit_sgvb(
         "Fitting RSS SGVB models for {} blocks ({} jobs)",
         num_blocks, run.num_jobs
     );
-    let rss_params = RssParams {
-        max_rank: input.max_rank,
-        lambda: run.lambda.unwrap_or(0.1 / input.max_rank as f64),
-        ldsc_intercept: run.ldsc_intercept,
+    let rss_params = run.rss_params(input.max_rank);
+    let num_priors = fit_config.num_prior_results();
+    let zeros = |block_m: usize, elbo: f32| PerPriorFitResult {
+        per_prior_elbos: vec![elbo; num_priors],
+        per_prior_pips: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
+        per_prior_effects: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
+        per_prior_stds: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
     };
-
-    let fit_block_fn = |(block_idx, block): (usize, &LdBlock)| -> (usize, PerPriorFitResult) {
-        let block_m = block.num_snps();
-        let num_priors = fit_config.num_prior_results();
-        let zeros = |elbo: f32| PerPriorFitResult {
-            per_prior_elbos: vec![elbo; num_priors],
-            per_prior_pips: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
-            per_prior_effects: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
-            per_prior_stds: vec![DMatrix::<f32>::zeros(block_m, t); num_priors],
-        };
-        if block_m < 10 {
-            return (block_idx, zeros(0.0));
-        }
-
-        let x_block = block_genotypes(&input.geno, block);
-        let z_block = input.zscores.rows(block.snp_start, block_m).clone_owned();
-
-        let mut block_config = fit_config.clone();
-        block_config.seed = fit_config.seed.wrapping_add(block_idx as u64);
-
-        let result = fit_block_rss(&x_block, &z_block, &block_config, &rss_params, &device)
-            .unwrap_or_else(|e| {
-                log::warn!("Block {} failed: {}, using zeros", block_idx, e);
-                zeros(f32::NEG_INFINITY)
-            });
-
-        info!(
-            "Block {}/{}: {} SNPs, avg_elbo={:.2}",
-            block_idx + 1,
-            num_blocks,
-            block_m,
-            result.best_result().avg_elbo,
-        );
-
-        (block_idx, result)
-    };
-
-    let mut sorted_results: Vec<(usize, PerPriorFitResult)> = if run.num_jobs <= 1 {
-        input.blocks.iter().enumerate().map(fit_block_fn).collect()
-    } else {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(run.num_jobs)
-            .build()?;
-        pool.install(|| {
-            input
-                .blocks
-                .par_iter()
-                .enumerate()
-                .map(fit_block_fn)
-                .collect()
-        })
-    };
-    sorted_results.sort_by_key(|(idx, _)| *idx);
+    let sorted_results = fit_blocks_with(
+        &input.blocks,
+        run.num_jobs,
+        zeros,
+        |r| r.best_result().avg_elbo,
+        |block_idx, block| {
+            let x_block = block_genotypes(&input.geno, block);
+            let z_block = input
+                .zscores
+                .rows(block.snp_start, block.num_snps())
+                .clone_owned();
+            let block_config = SgvbFitParams {
+                seed: fit_config.seed.wrapping_add(block_idx as u64),
+                ..fit_config.clone()
+            };
+            fit_block_rss(&x_block, &z_block, &block_config, &rss_params, device)
+        },
+    )?;
 
     // Total ELBO per prior across blocks (logged); each block keeps its own best prior.
-    let num_priors = fit_config.num_prior_results();
     let mut global_elbos = vec![0.0f32; num_priors];
     for (_idx, per_prior) in &sorted_results {
         for (j, &e) in per_prior.per_prior_elbos.iter().enumerate() {
@@ -454,7 +393,7 @@ fn fit_sgvb(
                 user_lambda: run.lambda,
                 ldsc_intercept: run.ldsc_intercept,
             },
-            &device,
+            device,
         )?
     } else {
         results
@@ -485,10 +424,7 @@ fn fit_mcmc(
     run: &RssRunParams,
     prior_vars: &[f32],
 ) -> Result<(BlockResults, serde_json::Value)> {
-    // MCMC takes a single prior variance: the median of the grid.
-    let mut sorted = prior_vars.to_vec();
-    sorted.sort_by(f32::total_cmp);
-    let prior_var = sorted[sorted.len() / 2];
+    let prior_var = median_prior_var(prior_vars).context("empty prior variance grid")?;
     info!("MCMC prior_var: {:.4}", prior_var);
 
     let prior_type = match args.model.model {
@@ -539,6 +475,7 @@ fn fit_prs(
     input: &SumstatInput,
     run: &RssRunParams,
     prior_vars: &[f32],
+    device: &Device,
 ) -> Result<(BlockResults, serde_json::Value)> {
     let t = input.zscores.ncols();
     let yhat = compute_all_polygenic_scores_ridge(
@@ -563,15 +500,15 @@ fn fit_prs(
         run.num_jobs,
     );
 
-    // CAVI runs on the CPU; only SGVB uses --device.
-    let device = match algo {
-        RssAlgorithm::Cavi => Device::Cpu,
-        _ => args.device.to_device()?,
-    };
-    let num_iterations = args.num_iterations.unwrap_or(match algo {
-        RssAlgorithm::Cavi => 100,
-        _ => 1000,
-    });
+    let sgvb = algo == RssAlgorithm::Sgvb;
+    let num_iterations = num_iterations(args.num_iterations, sgvb);
+    let sgvb_config = args.sgvb.to_params(
+        &args.model,
+        prior_vars.to_vec(),
+        num_iterations,
+        0,
+        run.seed,
+    );
 
     let results = fit_blocks(&input.blocks, t, run.num_jobs, |block_idx, block| {
         let x_block = block_genotypes(&input.geno, block);
@@ -585,12 +522,15 @@ fn fit_prs(
                 prior_vars,
             ),
             _ => {
-                let mut config = args.sgvb_params(prior_vars.to_vec(), block.num_snps());
-                config.model_type = ModelType::Susie;
-                config.prior_type = PriorType::Single;
-                config.num_iterations = num_iterations;
-                config.seed = run.seed.wrapping_add(block_idx as u64);
-                fit_block_sgvb(&x_block, &yhat, None, &config, &device)
+                let config = SgvbFitParams {
+                    batch_size: args
+                        .sgvb
+                        .batch_size
+                        .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(block.num_snps())),
+                    seed: run.seed.wrapping_add(block_idx as u64),
+                    ..sgvb_config.clone()
+                };
+                fit_block_sgvb(&x_block, &yhat, None, &config, device)
             }
         }
     })?;

@@ -291,6 +291,22 @@ pub fn parse_prior_vars(prior_var_str: &str) -> Result<Vec<f32>> {
     }
 }
 
+/// SVD regularization λ for the RSS likelihood: `lambda`, or `0.1 / max_rank`.
+pub fn rss_lambda(lambda: Option<f64>, max_rank: usize) -> f64 {
+    lambda.unwrap_or(0.1 / max_rank as f64)
+}
+
+impl RssRunParams {
+    /// Per-block RSS settings for a reference panel of rank `max_rank`.
+    pub fn rss_params(&self, max_rank: usize) -> RssParams {
+        RssParams {
+            max_rank,
+            lambda: rss_lambda(self.lambda, max_rank),
+            ldsc_intercept: self.ldsc_intercept,
+        }
+    }
+}
+
 /// Estimate adaptive prior variance grid from LDSC h² across LD blocks.
 ///
 /// Uses the nalgebra-based RSS SVD (`RssSvd`) for h² estimation,
@@ -301,7 +317,7 @@ pub fn estimate_adaptive_prior_vars(
     lambda: Option<f64>,
 ) -> Vec<f32> {
     let t = input.zscores.ncols();
-    let block_lambda = lambda.unwrap_or(0.1 / input.max_rank as f64);
+    let block_lambda = rss_lambda(lambda, input.max_rank);
     let mut h2_sum = vec![0.0f32; t];
     let mut n_blocks_used = 0usize;
 
@@ -355,14 +371,32 @@ pub fn fit_blocks<F>(
 where
     F: Fn(usize, &LdBlock) -> Result<BlockFitResult> + Sync,
 {
-    let num_blocks = blocks.len();
     let zeros = |block_m: usize, avg_elbo: f32| BlockFitResult {
         pip: DMatrix::<f32>::zeros(block_m, num_traits),
         effect_mean: DMatrix::<f32>::zeros(block_m, num_traits),
         effect_std: DMatrix::<f32>::zeros(block_m, num_traits),
         avg_elbo,
     };
-    let fit_block_fn = |(block_idx, block): (usize, &LdBlock)| -> (usize, BlockFitResult) {
+    fit_blocks_with(blocks, num_jobs, zeros, |r| r.avg_elbo, fit)
+}
+
+/// [`fit_blocks`] for any per-block result type: `zeros(num_variants, elbo)` builds
+/// the result of a skipped or failed block, and `elbo` reads the value to log.
+pub fn fit_blocks_with<R, F, Z, E>(
+    blocks: &[LdBlock],
+    num_jobs: usize,
+    zeros: Z,
+    elbo: E,
+    fit: F,
+) -> Result<Vec<(usize, R)>>
+where
+    R: Send,
+    F: Fn(usize, &LdBlock) -> Result<R> + Sync,
+    Z: Fn(usize, f32) -> R + Sync,
+    E: Fn(&R) -> f32 + Sync,
+{
+    let num_blocks = blocks.len();
+    let fit_block_fn = |(block_idx, block): (usize, &LdBlock)| -> (usize, R) {
         let block_m = block.num_snps();
         if block_m < 10 {
             return (block_idx, zeros(block_m, 0.0));
@@ -376,12 +410,12 @@ where
             block_idx + 1,
             num_blocks,
             block_m,
-            result.avg_elbo,
+            elbo(&result),
         );
         (block_idx, result)
     };
 
-    let mut block_results: Vec<(usize, BlockFitResult)> = if num_jobs <= 1 {
+    let mut block_results: Vec<(usize, R)> = if num_jobs <= 1 {
         blocks.iter().enumerate().map(fit_block_fn).collect()
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -416,11 +450,7 @@ pub fn run_blocks<F: RssBlockFitter>(
         input.blocks.len(),
         run.num_jobs,
     );
-    let rss_params = RssParams {
-        max_rank: input.max_rank,
-        lambda: run.lambda.unwrap_or(0.1 / input.max_rank as f64),
-        ldsc_intercept: run.ldsc_intercept,
-    };
+    let rss_params = run.rss_params(input.max_rank);
     let block_results = fit_blocks(&input.blocks, t, run.num_jobs, |block_idx, block| {
         let x_block = block_genotypes(&input.geno, block);
         let z_block = input
@@ -479,7 +509,7 @@ pub fn write_sumstat_output(
         "num_blocks": input.blocks.len(),
         "num_components": run.num_components,
         "max_rank": input.max_rank,
-        "lambda": run.lambda.unwrap_or(0.1 / input.max_rank as f64),
+        "lambda": rss_lambda(run.lambda, input.max_rank),
         "seed": run.seed,
         "pve_adjust": input_params.pve_adjust,
         "ldsc_intercept": run.ldsc_intercept,
@@ -573,6 +603,9 @@ pub(crate) fn parse_individual_ids(value: &str) -> Result<HashSet<Box<str>>> {
 
 /// Subset a GenotypeMatrix to keep only the specified individual (row) indices.
 pub fn filter_individuals(geno: &mut GenotypeMatrix, indices: &[usize]) {
+    if indices.len() == geno.num_individuals() && indices.iter().enumerate().all(|(i, &j)| i == j) {
+        return;
+    }
     let m = geno.genotypes.ncols();
     geno.genotypes = DMatrix::from_fn(indices.len(), m, |i, j| geno.genotypes[(indices[i], j)]);
     geno.individual_ids = indices

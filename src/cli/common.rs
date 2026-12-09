@@ -5,9 +5,9 @@ use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::Device;
 use fqtl_rs::io::genotype::GenotypeMatrix;
 use fqtl_rs::io::text::read_lines_of_words;
-use fqtl_rs::summary_stats::pipeline::{GenotypeInputParams, LdBlockInputParams};
+use fqtl_rs::summary_stats::pipeline::{parse_prior_vars, GenotypeInputParams, LdBlockInputParams};
 use fqtl_rs::summary_stats::LdBlockParams;
-use fqtl_rs::susie::{ModelType, PriorType};
+use fqtl_rs::susie::{ModelType, PriorType, SgvbFitParams};
 use log::{info, warn};
 use nalgebra::DMatrix;
 use rustc_hash::FxHashMap as HashMap;
@@ -105,6 +105,21 @@ impl DeviceArgs {
     pub fn is_gpu(&self) -> bool {
         self.device != DeviceKind::Cpu
     }
+
+    /// Device and number of parallel block fits. Only SGVB (`sgvb`) runs on `--device`;
+    /// on a GPU it fits one block at a time unless `--jobs` is set. Other fitters run
+    /// on the CPU with every thread.
+    pub fn resolve(&self, run: &RunArgs, sgvb: bool) -> Result<(Device, usize)> {
+        if !sgvb {
+            return Ok((Device::Cpu, run.num_jobs()));
+        }
+        let num_jobs = if run.jobs == 0 && self.is_gpu() {
+            1
+        } else {
+            run.num_jobs()
+        };
+        Ok((self.to_device()?, num_jobs))
+    }
 }
 
 // ── Genotypes ────────────────────────────────────────────────────────────────
@@ -122,7 +137,7 @@ pub struct GenotypeArgs {
     #[arg(
         long,
         help_heading = "Genotypes",
-        help = "Chromosome to analyze (must match the .bim; required by fit-susie-rss)"
+        help = "Chromosome to analyze (must match the .bim)"
     )]
     pub chromosome: Option<Box<str>>,
 
@@ -330,9 +345,28 @@ pub struct SusieModelArgs {
                      Default: fit-susie-rss builds an adaptive grid from the LDSC h² estimate;\n\
                      fit-susie uses 0.2 (of the phenotype variance) for cavi and a fixed\n\
                      grid for sgvb. SGVB fits each grid value and keeps the best ELBO;\n\
-                     MCMC uses the median; cavi uses the median."
+                     CAVI and MCMC use its median."
     )]
     pub prior_var: Option<Box<str>>,
+}
+
+impl SusieModelArgs {
+    /// `--prior-var` as a list (empty when not given).
+    pub fn prior_vars(&self) -> Result<Vec<f32>> {
+        parse_prior_vars(self.prior_var.as_deref().unwrap_or_default())
+    }
+
+    /// Reject the model and prior that only SGVB fits when `sgvb` is false;
+    /// `needs` names the required setting in the error.
+    pub fn check_sgvb_only(&self, sgvb: bool, needs: &str) -> Result<()> {
+        if !sgvb && self.model == ModelArg::Bisusie {
+            bail!("--model bisusie needs {needs}");
+        }
+        if !sgvb && self.prior == PriorArg::Ash {
+            bail!("--prior ash needs {needs}");
+        }
+        Ok(())
+    }
 }
 
 // ── SGVB training ────────────────────────────────────────────────────────────
@@ -380,6 +414,41 @@ pub struct SgvbArgs {
         help = "Dirichlet concentration of the SuSiE selection prior (1 = uniform)"
     )]
     pub prior_alpha: f64,
+}
+
+/// `--num-iterations`, or its default: 1000 gradient steps for SGVB, 100 sweeps for CAVI.
+pub fn num_iterations(num_iterations: Option<usize>, sgvb: bool) -> usize {
+    num_iterations.unwrap_or(if sgvb { 1000 } else { 100 })
+}
+
+impl SgvbArgs {
+    /// SGVB settings for one fit over `num_variants` variants, without the
+    /// infinitesimal prior (`sigma2_inf` = 0).
+    pub fn to_params(
+        &self,
+        model: &SusieModelArgs,
+        prior_vars: Vec<f32>,
+        num_iterations: usize,
+        num_variants: usize,
+        seed: u64,
+    ) -> SgvbFitParams {
+        SgvbFitParams {
+            model_type: model.model.into(),
+            prior_type: model.prior.into(),
+            num_components: model.num_components,
+            num_sgvb_samples: self.num_mc_samples,
+            learning_rate: self.learning_rate,
+            num_iterations,
+            batch_size: self
+                .batch_size
+                .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(num_variants)),
+            prior_vars,
+            elbo_window: self.elbo_window,
+            seed,
+            sigma2_inf: 0.0,
+            prior_alpha: self.prior_alpha,
+        }
+    }
 }
 
 // ── Phenotypes ───────────────────────────────────────────────────────────────
