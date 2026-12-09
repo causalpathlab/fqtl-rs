@@ -83,7 +83,7 @@ impl SusieVar {
     ///   mass naturally flows there.
     ///
     /// `alpha()` and `pip()` return only the p real positions; the null mass
-    /// is excluded. Use [`null_mass`] to inspect per-component null absorption.
+    /// is excluded.
     pub fn new_with_null(
         vb: VarBuilder,
         num_components: usize,

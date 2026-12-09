@@ -1,6 +1,6 @@
 //! Deterministic, thread-order-independent random sampling.
 //!
-//! The `SampleOps` samplers (`rnorm` / `runif` / `rgamma`) historically fed
+//! The `SampleOps` samplers historically fed
 //! `rand::rng()` (OS entropy) through `into_par_iter().map_init(...)`, which is
 //! doubly non-reproducible: the RNG is unseeded, and rayon's work-stealing
 //! assigns flat indices to thread-local RNGs in a scheduling-dependent order,

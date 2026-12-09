@@ -1,14 +1,11 @@
+use num_traits::float::TotalOrder;
 use num_traits::Float;
 
 /// Smallest set of variables whose weights sum to at least `coverage`, by
 /// decreasing weight. Variables with zero weight (excluded earlier) never enter.
-pub fn credible_set<T: Float>(alpha: &[T], coverage: T) -> Vec<usize> {
+pub fn credible_set<T: Float + TotalOrder>(alpha: &[T], coverage: T) -> Vec<usize> {
     let mut order: Vec<usize> = (0..alpha.len()).filter(|&j| alpha[j] > T::zero()).collect();
-    order.sort_by(|&a, &b| {
-        alpha[b]
-            .partial_cmp(&alpha[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    order.sort_by(|&a, &b| alpha[b].total_cmp(&alpha[a]));
     let mut cum = T::zero();
     let mut cs = Vec::new();
     for j in order {

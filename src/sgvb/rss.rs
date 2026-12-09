@@ -42,26 +42,9 @@ pub fn fit_block_rss(
         p, kk, k, rss.lambda, config.sigma2_inf,
     );
 
-    // Local LDSC intercept estimation and z-score rescaling
-    let mut z_corrected;
-    let z_block = if rss.ldsc_intercept {
-        z_corrected = z_block.clone();
-        let (intercepts, slopes) = svd.ldsc_correct_zscores_inplace(&mut z_corrected);
-        for tt in 0..k {
-            if intercepts[tt] > 1.01 || slopes[tt].abs() > 0.01 {
-                info!(
-                    "    LDSC trait {}: intercept={:.3}, slope(h)={:.4}",
-                    tt, intercepts[tt], slopes[tt],
-                );
-            }
-        }
-        &z_corrected
-    } else {
-        z_block
-    };
-
+    // Local LDSC intercept correction, then projection into the eigenspace
     let y_tilde = svd
-        .project_zscores(z_block)
+        .project_zscores_ldsc(z_block, rss.ldsc_intercept)
         .to_tensor(device)?
         .contiguous()?;
     let rss_lik = RssLikelihood::from_projected(y_tilde);

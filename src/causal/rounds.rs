@@ -12,7 +12,7 @@
 use super::abf::{aggregate, Aggregate};
 use super::ipw::{hajek, z_score, Contrast};
 use super::logistic::{crossfit_propensities, Folds};
-use crate::stats::{credible_set, normalize_log_weights, pip};
+use crate::stats::{credible_set, mean_sd, normalize_log_weights, pip};
 use anyhow::{ensure, Result};
 use log::info;
 use nalgebra::{DMatrix, DVector};
@@ -265,8 +265,7 @@ pub fn natto(
             .expect("standard normal")
             .inverse_cdf(1.0 - 0.05 / (2.0 * p as f64))
     });
-    let ybar = y.iter().sum::<f64>() / n as f64;
-    let ysd = (y.iter().map(|v| (v - ybar) * (v - ybar)).sum::<f64>() / n as f64).sqrt();
+    let (_, ysd) = mean_sd(y);
     ensure!(ysd > 0.0, "outcome is constant");
     let w0 = (params.prior_sd_ratio * ysd).powi(2);
 

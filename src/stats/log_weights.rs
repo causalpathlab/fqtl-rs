@@ -1,15 +1,19 @@
 use num_traits::Float;
 
 /// Normalize log-weights: `exp(lw - max) / sum` (a numerically stable
-/// softmax). All `-inf` (or empty) gives `None`.
+/// softmax). Returns `None` when the maximum is not finite: empty input, all
+/// `-inf`, any `+inf`, or NaN.
 pub fn normalize_log_weights<T: Float>(lw: &[T]) -> Option<Vec<T>> {
     let mx = lw.iter().cloned().fold(T::neg_infinity(), T::max);
     if !mx.is_finite() {
         return None;
     }
-    let raw: Vec<T> = lw.iter().map(|&l| (l - mx).exp()).collect();
-    let tot = raw.iter().fold(T::zero(), |a, &r| a + r);
-    Some(raw.iter().map(|&r| r / tot).collect())
+    let mut w: Vec<T> = lw.iter().map(|&l| (l - mx).exp()).collect();
+    let inv = T::one() / w.iter().fold(T::zero(), |a, &r| a + r);
+    for r in &mut w {
+        *r = *r * inv;
+    }
+    Some(w)
 }
 
 #[cfg(test)]

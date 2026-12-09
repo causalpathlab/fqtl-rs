@@ -32,6 +32,6 @@ pub use traits::{
 };
 pub use variational_bisusie::BiSusieVar;
 pub use variational_gaussian::GaussianVar;
-pub use variational_io::{SparseVariationalOutput, VariationalOutput};
+pub use variational_io::VariationalOutput;
 pub use variational_spike_slab::SpikeSlabVar;
 pub use variational_susie::SusieVar;

@@ -3,10 +3,9 @@
 //! The [`ComponentPrior`] trait defines how inclusion weights and effect sizes
 //! are parameterized (e.g. softmax-normal for SuSiE, spike-and-slab).
 //!
-//! Two samplers:
-//! - [`mcmc_sparse`]: Blackbox log-likelihood — ESS for both inclusion and effects.
-//! - [`mcmc_sparse_regression`]: Linear regression `y = X*theta + eps` — ESS for
-//!   inclusion, conjugate Gaussian for effects, optional residual variance estimation.
+//! The sampler, [`mcmc_sparse_regression`], fits the linear regression
+//! `y = X*theta + eps`: ESS for inclusion, conjugate Gaussian for effects,
+//! optional residual variance estimation.
 
 mod prior;
 mod regression;
@@ -20,10 +19,8 @@ pub struct SparseSample {
     pub alphas: Vec<Vec<f32>>,
     /// Scalar effect size per component.
     pub betas: Vec<f32>,
-    /// Residual variance (NaN for blackbox sampler).
+    /// Residual variance.
     pub sigma2_eps: f32,
-    /// Effect size prior variance (NaN when not estimated).
-    pub effect_var: f32,
 }
 
 /// Result of MCMC sparse regression.
@@ -33,10 +30,8 @@ pub struct SparseResult {
     pub pip: Vec<f32>,
     /// Posterior mean of combined effect sum_l(alpha_l * beta_l), length p.
     pub posterior_mean_beta: Vec<f32>,
-    /// Posterior mean of residual variance (NaN for blackbox).
+    /// Posterior mean of residual variance.
     pub sigma2_eps_mean: f32,
-    /// Posterior mean of effect size prior variance (NaN when not estimated).
-    pub effect_var_mean: f32,
 }
 
 /// PIP_j = (1/T) * sum_t [1 - prod_l(1 - alpha_l^(t)[j])]

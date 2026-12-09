@@ -24,7 +24,7 @@
 
 use crate::causal::rounds::exposed;
 use crate::genotype::GenotypeMatrix;
-use crate::stats::{mean_sd, standardize};
+use crate::stats::{is_degenerate, mean_sd, standardize};
 use anyhow::{ensure, Result};
 use nalgebra::DMatrix;
 use rand::rngs::StdRng;
@@ -300,7 +300,7 @@ pub fn simulate_dosage_confounded(params: &DosageSimParams) -> Result<DosageSim>
         })
         .collect();
     let (gm, gsd) = mean_sd(&genetic);
-    let gscale = if gsd > 1e-12 && params.h2 > 0.0 {
+    let gscale = if !is_degenerate(gm, gsd) && params.h2 > 0.0 {
         params.h2.sqrt() / gsd
     } else {
         0.0

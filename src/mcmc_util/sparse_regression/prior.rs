@@ -2,20 +2,14 @@ use nalgebra::DVector;
 use rand::Rng;
 use rand_distr::{Distribution, StandardNormal};
 
-use crate::mcmc_util::engine::{EssParam, EssParamSummary};
+use crate::mcmc_util::engine::EssParam;
 
 /// Prior for one sparse regression component, bundling inclusion and effect.
 ///
 /// The inclusion parameters must have a Gaussian prior so that ESS can sample them.
-/// The `Theta` associated type represents the combined effect across all components
-/// (e.g. `DVector<f32>` for single-output, `DMatrix<f32>` for multi-output).
 pub trait ComponentPrior: Clone + Send + Sync {
     /// Raw inclusion parameter type (must implement EssParam for ESS).
     type Inclusion: EssParam + Clone + Send;
-    /// Effect size type per component. EssParamSummary for as_slice() access.
-    type Effect: EssParamSummary + Clone + Send;
-    /// Combined effect across all components.
-    type Theta: Clone + Send;
 
     /// Draw raw inclusion parameters from the prior.
     fn draw_inclusion(&self, p: usize, rng: &mut impl Rng) -> Self::Inclusion;
@@ -46,8 +40,6 @@ impl SoftmaxNormalPrior {
 
 impl ComponentPrior for SoftmaxNormalPrior {
     type Inclusion = DVector<f32>;
-    type Effect = DVector<f32>; // length 1 for single-output
-    type Theta = DVector<f32>; // length p
 
     fn draw_inclusion(&self, p: usize, rng: &mut impl Rng) -> DVector<f32> {
         let std = self.logit_var.sqrt();
@@ -91,8 +83,6 @@ impl BernoulliNormalPrior {
 
 impl ComponentPrior for BernoulliNormalPrior {
     type Inclusion = DVector<f32>;
-    type Effect = DVector<f32>; // length 1 for single-output
-    type Theta = DVector<f32>; // length p
 
     fn draw_inclusion(&self, p: usize, rng: &mut impl Rng) -> DVector<f32> {
         let std = self.logit_var.sqrt();

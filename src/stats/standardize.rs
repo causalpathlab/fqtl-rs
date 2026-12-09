@@ -8,15 +8,21 @@ pub fn mean_sd<T: Float>(v: &[T]) -> (T, T) {
     (m, (ss / n).sqrt())
 }
 
+/// Whether a spread `sd` around mean `m` is indistinguishable from rounding
+/// noise: `sd <= sqrt(eps) * max(|m|, 1)`, relative to the type's precision so
+/// the same rule holds for `f32` and `f64`.
+pub fn is_degenerate<T: Float>(m: T, sd: T) -> bool {
+    sd <= T::epsilon().sqrt() * m.abs().max(T::one())
+}
+
 /// Center and scale to mean 0, population sd 1, in place. A (near-)constant
-/// input, with sd at most `1e-12`, is only centered.
+/// input (see [`is_degenerate`]) becomes all zeros.
 pub fn standardize<T: Float>(v: &mut [T]) {
     let (m, s) = mean_sd(v);
-    let s = if s > T::from(1e-12).expect("representable") {
-        s
-    } else {
-        T::one()
-    };
+    if is_degenerate(m, s) {
+        v.fill(T::zero());
+        return;
+    }
     for x in v.iter_mut() {
         *x = (*x - m) / s;
     }
@@ -35,9 +41,12 @@ mod tests {
     }
 
     #[test]
-    fn constant_is_centered() {
-        let mut v = vec![5.0f32; 3];
-        standardize(&mut v);
-        assert!(v.iter().all(|&x| x == 0.0));
+    fn near_constant_f32_is_zeroed_not_inflated() {
+        // f32 rounding makes the centered values ~1e-8, not exactly 0
+        for c in [0.1f32, 1.7, 123.456] {
+            let mut v = vec![c; 1000];
+            standardize(&mut v);
+            assert!(v.iter().all(|&x| x == 0.0), "constant {c}");
+        }
     }
 }

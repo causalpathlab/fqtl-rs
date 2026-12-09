@@ -45,12 +45,13 @@
 //! ```ignore
 //! // Compute SVD once from genotypes (nalgebra), reuse it for each z-score set
 //! let svd = RssSvdNal::from_genotypes(&x, max_rank, lambda)?;
-//! let rss = RssLikelihood::from_projected(svd.project_zscores(&z).to_tensor(&device)?);
+//! let y_tilde = svd.project_zscores(&z).to_tensor(&device)?.contiguous()?;
+//! let rss = RssLikelihood::from_projected(y_tilde);
 //!
 //! // Use svd.x_design() as the design matrix in RegressionSGVB
-//! let x_design = svd.x_design().to_tensor(&device)?;
+//! let x_design = svd.x_design().to_tensor(&device)?.contiguous()?;
 //! let model = RegressionSGVB::from_variational(susie, x_design, prior, config);
-//! let loss = local_reparam_loss(&model, &rss1, num_samples, kl_weight)?;
+//! let loss = local_reparam_loss(&model, &rss, num_samples, kl_weight)?;
 //! ```
 
 use candle_core::{Result, Tensor};
@@ -72,10 +73,7 @@ pub struct RssLikelihood {
 }
 
 impl RssLikelihood {
-    /// Create from pre-projected ỹ (already in eigenspace).
-    ///
-    /// Use this when you have already computed ỹ = D̃⁻¹ V' z
-    /// and want to avoid recomputing it.
+    /// Create from projected z-scores ỹ = D̃⁻¹ V' z, shape (K, T).
     pub fn from_projected(y_tilde: Tensor) -> Self {
         Self { y_tilde }
     }
@@ -116,20 +114,10 @@ impl BlackBoxLikelihood for RssLikelihood {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matrix_util::traits::ConvertMatOps;
+    use crate::matrix_util::traits::{ConvertMatOps, SampleOps};
     use crate::summary_stats::rss_svd::RssSvdNal;
     use candle_core::{DType, Device};
     use nalgebra::DMatrix;
-    use rand::rngs::SmallRng;
-    use rand::SeedableRng;
-    use rand_distr::{Distribution, StandardNormal};
-
-    fn randn(n: usize, p: usize, sd: f32, rng: &mut SmallRng) -> DMatrix<f32> {
-        DMatrix::from_fn(n, p, |_, _| {
-            let v: f64 = StandardNormal.sample(rng);
-            v as f32 * sd
-        })
-    }
 
     /// Design X̃ and the RSS likelihood for genotypes `x` and z-scores `z`.
     fn rss_setup(
@@ -149,9 +137,8 @@ mod tests {
     fn test_rss_evaluation() -> anyhow::Result<()> {
         let device = Device::Cpu;
         let (n, p, t, s, k) = (100, 30, 2, 5, 20);
-        let mut rng = SmallRng::seed_from_u64(1);
-        let x = randn(n, p, 1.0, &mut rng);
-        let z = randn(p, t, 1.0, &mut rng);
+        let x = DMatrix::<f32>::rnorm_seeded(n, p, 1);
+        let z = DMatrix::<f32>::rnorm_seeded(p, t, 2);
 
         let (x_design, rss) = rss_setup(&x, &z, k, 0.1 / k as f64, &device)?;
         assert_eq!(x_design.dims(), &[k, p]);
@@ -178,10 +165,8 @@ mod tests {
         let dtype = DType::F32;
         let (n, p, t, l, k) = (200, 50, 1, 3, 40);
         let lambda = 0.1 / k as f64;
-        let mut rng = SmallRng::seed_from_u64(2);
-
-        let x = randn(n, p, 1.0, &mut rng);
-        let y = x.columns(10, 1) * 3.0 + randn(n, 1, 1.0, &mut rng);
+        let x = DMatrix::<f32>::rnorm_seeded(n, p, 3);
+        let y = x.columns(10, 1) * 3.0 + DMatrix::<f32>::rnorm_seeded(n, 1, 4);
         let z = x.tr_mul(&y) / (n as f32).sqrt();
 
         let (x_design, rss) = rss_setup(&x, &z, k, lambda, &device)?;

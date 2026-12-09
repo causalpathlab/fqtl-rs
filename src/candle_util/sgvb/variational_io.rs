@@ -25,19 +25,6 @@ pub trait VariationalOutput {
     ) -> Result<()>;
 }
 
-/// Extended output trait for sparse variational distributions (e.g., Susie).
-pub trait SparseVariationalOutput: VariationalOutput {
-    /// Write to parquet in melted format (delegates to to_melted_parquet).
-    fn to_parquet_sparse(
-        &self,
-        file_path: &str,
-        row_names: Option<&[Box<str>]>,
-        column_names: Option<&[Box<str>]>,
-    ) -> Result<()> {
-        self.to_melted_parquet(file_path, (row_names, None), (column_names, None))
-    }
-}
-
 //
 // Helper functions
 //
@@ -213,8 +200,6 @@ impl VariationalOutput for super::SusieVar {
     }
 }
 
-impl SparseVariationalOutput for super::SusieVar {}
-
 impl VariationalOutput for super::BiSusieVar {
     fn to_melted_parquet(
         &self,
@@ -244,8 +229,6 @@ impl VariationalOutput for super::BiSusieVar {
         )
     }
 }
-
-impl SparseVariationalOutput for super::BiSusieVar {}
 
 //
 // Tests

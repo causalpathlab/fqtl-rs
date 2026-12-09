@@ -162,15 +162,8 @@ pub fn cavi_susie(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<Ca
             }
 
             // Softmax: α_l = softmax(log_bf)
-            let max_bf = log_bf.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let mut sum_exp = 0.0f64;
-            for (j, &lbf) in log_bf.iter().enumerate() {
-                alpha[ll][j] = (lbf - max_bf).exp();
-                sum_exp += alpha[ll][j];
-            }
-            for a in alpha[ll].iter_mut().take(p) {
-                *a /= sum_exp;
-            }
+            alpha[ll] =
+                crate::stats::normalize_log_weights(&log_bf).unwrap_or_else(|| vec![f64::NAN; p]);
 
             // Update fitted
             for j in 0..p {

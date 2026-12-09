@@ -11,4 +11,4 @@ pub use credible_set::credible_set;
 pub use log_weights::normalize_log_weights;
 pub use pip::pip;
 pub use sigmoid::sigmoid;
-pub use standardize::{mean_sd, standardize};
+pub use standardize::{is_degenerate, mean_sd, standardize};

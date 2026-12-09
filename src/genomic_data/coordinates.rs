@@ -59,6 +59,3 @@ impl GeneAnnotations {
             .collect()
     }
 }
-
-#[cfg(test)]
-mod tests {}

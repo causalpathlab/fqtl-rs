@@ -11,8 +11,7 @@ use std::path::{Path, PathBuf};
 use fqtl_rs::candle_util::sgvb::{
     composite_local_reparam_loss, local_reparam_loss, samples_local_reparam_loss, CompositeModel,
     GaussianLikelihood, GaussianPrior, GaussianRegressionSGVB, NegativeBinomialLikelihood,
-    PoissonLikelihood, RegressionSGVB, SGVBConfig, SparseVariationalOutput, SusieVar,
-    VariationalOutput,
+    PoissonLikelihood, RegressionSGVB, SGVBConfig, SusieVar, VariationalOutput,
 };
 
 //
@@ -132,23 +131,6 @@ fn save_output<V: VariationalOutput>(
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("Invalid output path"))?;
         var.to_melted_parquet(s, (row_names, None), (col_names, None))?;
-        info!("Saved {} to {:?}", suffix, p);
-    }
-    Ok(())
-}
-
-fn save_output_sparse<V: SparseVariationalOutput>(
-    var: &V,
-    base: &Option<PathBuf>,
-    suffix: &str,
-    row_names: Option<&[Box<str>]>,
-    col_names: Option<&[Box<str>]>,
-) -> Result<()> {
-    if let Some(ref p) = make_output_path(base, suffix) {
-        let s = p
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("Invalid output path"))?;
-        var.to_parquet_sparse(s, row_names, col_names)?;
         info!("Saved {} to {:?}", suffix, p);
     }
     Ok(())
@@ -417,7 +399,7 @@ fn run_gaussian_susie(ctx: RegressionContext) -> Result<()> {
         model_var.coef_mean()?.dims()
     );
 
-    save_output_sparse(
+    save_output(
         &model_mean.variational,
         &args.output,
         "mean",
@@ -520,7 +502,7 @@ fn run_poisson_susie(ctx: RegressionContext) -> Result<()> {
     )?;
 
     info!("Coefficients shape: {:?}", model.coef_mean()?.dims());
-    save_output_sparse(
+    save_output(
         &model.variational,
         &args.output,
         "mean",
@@ -668,7 +650,7 @@ fn run_negbin_susie(ctx: RegressionContext) -> Result<()> {
         model_disp.coef_mean()?.dims()
     );
 
-    save_output_sparse(
+    save_output(
         &model_mean.variational,
         &args.output,
         "mean",
