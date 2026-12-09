@@ -26,7 +26,7 @@ fn lines(path: &str) -> Vec<String> {
 }
 
 const SHARED: &str =
-    "#chr\tstart\tend\tsnp_id\ttrait\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal";
+    "#chr\tstart\tend\tsnp_id\ttrait\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal";
 
 #[test]
 fn natto_and_susie_share_the_output_format() {
@@ -68,27 +68,26 @@ fn natto_and_susie_share_the_output_format() {
     for (rows, out) in [(&natto, "natto"), (&susie, "susie")] {
         let sets = lines(&p(&format!("{out}.credible_sets.tsv.gz")));
         assert_eq!(sets[0], "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha");
-        let members: Vec<(String, String)> = sets[1..]
+        // (block, cs, snp_id) of every member
+        let members: Vec<(String, String, String)> = sets[1..]
             .iter()
             .map(|l| {
                 let f: Vec<&str> = l.split('\t').collect();
-                (f[2].to_owned(), f[3].to_owned())
+                (f[1].to_owned(), f[2].to_owned(), f[3].to_owned())
             })
             .collect();
         let mut labelled = 0;
         for row in &rows[1..] {
             let f: Vec<&str> = row.split('\t').collect();
-            let cs = f[6];
+            let (block, cs) = (f[5], f[7]);
             assert!(
                 cs == "." || (cs.starts_with('L') && cs[1..].parse::<usize>().is_ok()),
                 "{out}: cs '{cs}'"
             );
             if cs != "." {
                 labelled += 1;
-                assert!(
-                    members.contains(&(cs.to_owned(), f[3].to_owned())),
-                    "{out}: {row}"
-                );
+                let key = (block.to_owned(), cs.to_owned(), f[3].to_owned());
+                assert!(members.contains(&key), "{out}: {row}");
             }
         }
         assert!(labelled > 0, "{out}: no credible set");

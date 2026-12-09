@@ -56,12 +56,13 @@ existing code in line with them; new code follows them from the start.
 - Every command writes `{out}.parameters.json` with keys `command`, `version`
   and `args` (serialized, not `Debug`), plus a method summary where there is one.
 - Fine-mapping methods share one format:
-  - `{out}.results.bed.gz`: `#chr start end snp_id [trait] pip cs
+  - `{out}.results.bed.gz`: `#chr start end snp_id [trait] block pip cs
     posterior_mean posterior_se z_marginal`, then method-specific columns.
     - `pip` = 1 − Πₗ(1 − αₗⱼ).
+    - `block` is the variant's LD block (its index in the run's block list).
     - `cs` is the credible-set label (`L1`, `L2`, …, or `.`) within the
-      variant's LD block; a variant in several sets gets the one where its α
-      is largest.
+      block, so (trait, block, cs) names a set; a variant in several sets
+      gets the one where its α is largest.
     - `posterior_mean` = Σₗ αₗⱼ bₗⱼ; `posterior_se` =
       √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − posterior_mean²). For SuSiE, bₗⱼ and sₗⱼ are
       effect l's posterior mean and sd; for NATTO, θⱼ and its IJ se from the

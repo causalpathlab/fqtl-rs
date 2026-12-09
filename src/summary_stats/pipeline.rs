@@ -582,7 +582,8 @@ pub fn run_blocks<F: RssBlockFitter>(
     Ok(block_results)
 }
 
-/// Write `{output}.results.bed.gz` and `{output}.parameters.json` for an RSS run.
+/// Write `{output}.results.bed.gz`, `{output}.credible_sets.tsv.gz` and
+/// `{output}.parameters.json` for an RSS run.
 ///
 /// The parameters JSON holds the shared input and run settings, merged with
 /// `extra_params` (method-specific settings).
@@ -739,6 +740,7 @@ fn variant_rows(
             rows.extend(res.traits.iter().enumerate().map(|(c, &t)| VariantRow {
                 snp_idx: block.snp_start + j,
                 labels: vec![trait_names[t].clone()],
+                block: *block_idx,
                 pip: res.fit.pip[(j, c)],
                 cs: cs[c][j],
                 posterior_mean: res.fit.posterior_mean[(j, c)],

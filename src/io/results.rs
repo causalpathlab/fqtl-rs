@@ -12,6 +12,8 @@ pub struct VariantRow {
     pub snp_idx: usize,
     /// Label values for context columns (e.g. the trait name)
     pub labels: Vec<Box<str>>,
+    /// The LD block (credible-set labels restart in every block).
+    pub block: usize,
     pub pip: f32,
     /// The single effect (0-based) whose credible set holds the variant, if
     /// any; written `L{effect + 1}`, else `.`.
@@ -49,8 +51,9 @@ impl std::fmt::Display for CsLabel {
 
 /// Write variant-level fine-mapping results to a BED.GZ file.
 ///
-/// Columns: `#chr start end snp_id {label_columns...} pip cs posterior_mean
-/// posterior_se z_marginal {extra_columns...}`
+/// Columns: `#chr start end snp_id {label_columns...} block pip cs
+/// posterior_mean posterior_se z_marginal {extra_columns...}`; a credible
+/// set is named by its labels, `block` and `cs`.
 pub fn write_variant_results(
     out_file: &str,
     label_columns: &[&str],
@@ -69,7 +72,7 @@ pub fn write_variant_results(
     }
     write!(
         writer,
-        "\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal"
+        "\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal"
     )?;
     for col in extra_columns {
         write!(writer, "\t{}", col)?;
@@ -87,7 +90,8 @@ pub fn write_variant_results(
         }
         write!(
             writer,
-            "\t{:.6}\t{}\t{:.6}\t{:.6}\t{:.4}",
+            "\t{}\t{:.6}\t{}\t{:.6}\t{:.6}\t{:.4}",
+            row.block,
             row.pip,
             CsLabel(row.cs),
             row.posterior_mean,
