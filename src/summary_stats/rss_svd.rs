@@ -1,7 +1,9 @@
 //! Nalgebra-only RSS eigenspace projection for summary-statistics fine-mapping.
 //!
-//! This is the CPU-only equivalent of `crate::candle_util::sgvb::RssSvd`, using
-//! `crate::matrix_util::traits::RandomizedAlgs::rsvd` for the randomized SVD.
+//! The one implementation of the RSS eigendecomposition, shared by the SGVB
+//! and MCMC fitters, using `crate::matrix_util::traits::RandomizedAlgs::rsvd`
+//! for the randomized SVD. SGVB converts the design and projected z-scores to
+//! tensors.
 //!
 //! # Model
 //!
@@ -320,6 +322,84 @@ mod tests {
             "correlation with causal direction should be substantial, got {}",
             corr
         );
+    }
+
+    #[test]
+    fn test_regularization_raises_smallest_singular_value() {
+        let x = random_matrix(50, 100, 7);
+        let k = 30;
+        let small = RssSvdNal::from_genotypes(&x, k, 1e-6).unwrap();
+        let large = RssSvdNal::from_genotypes(&x, k, 0.1 / k as f64).unwrap();
+        // D̃ = 1 / d_reg_inv; a larger λ gives a larger smallest D̃
+        let last = k - 1;
+        assert!(1.0 / large.d_reg_inv[last] >= 1.0 / small.d_reg_inv[last]);
+    }
+
+    #[test]
+    fn test_ldsc_intercept_recovery() {
+        // Simulate y²_k = h * d²_k + a + noise
+        // with true a = 2.0, h = 0.5
+        let k = 200;
+        let num_traits = 3;
+        let true_a = 2.0f32;
+        let true_h = 0.5f32;
+
+        let d_sq: Vec<f32> = (0..k).map(|i| 1.0 + 10.0 * (i as f32 / k as f32)).collect();
+
+        // For each trait, y_kt ~ N(0, h*d²_k + a), so y²_kt ~ (h*d²_k + a) * chi²(1)
+        // With many eigenvalues, the OLS should recover (a, h) reasonably.
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(42);
+
+        let y_raw: Vec<Vec<f32>> = (0..k)
+            .map(|kk| {
+                let var = true_h * d_sq[kk] + true_a;
+                let std = var.sqrt();
+                (0..num_traits)
+                    .map(|_| rng.random::<f32>() * 2.0 * std - std) // uniform approx
+                    .collect()
+            })
+            .collect();
+
+        // Use many traits for better averaging — generate 50 traits
+        let big_t = 50;
+        let y_raw_big: Vec<Vec<f32>> = (0..k)
+            .map(|kk| {
+                let var = true_h * d_sq[kk] + true_a;
+                let std = var.sqrt();
+                (0..big_t)
+                    .map(|_| {
+                        // Box-Muller for proper normal
+                        let u1: f32 = rng.random::<f32>().max(1e-10);
+                        let u2: f32 = rng.random::<f32>();
+                        std * (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos()
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let (intercepts, slopes) = RssSvdNal::estimate_ldsc_intercept(&d_sq, &y_raw_big, big_t);
+
+        // Check that the average intercept is close to true_a
+        let mean_a: f32 = intercepts.iter().sum::<f32>() / big_t as f32;
+        let mean_h: f32 = slopes.iter().sum::<f32>() / big_t as f32;
+        println!(
+            "LDSC intercept: mean_a={:.3} (true={}), mean_h={:.3} (true={})",
+            mean_a, true_a, mean_h, true_h
+        );
+        assert!(
+            (mean_a - true_a).abs() < 1.0,
+            "intercept too far: {}",
+            mean_a
+        );
+        assert!((mean_h - true_h).abs() < 0.5, "slope too far: {}", mean_h);
+
+        // With few traits, individual estimates are noisier but should still be >= 1.0
+        let (intercepts_3, _) = RssSvdNal::estimate_ldsc_intercept(&d_sq, &y_raw, num_traits);
+        for &a in &intercepts_3 {
+            assert!(a >= 1.0, "intercept should be clamped >= 1.0, got {}", a);
+        }
     }
 
     #[test]

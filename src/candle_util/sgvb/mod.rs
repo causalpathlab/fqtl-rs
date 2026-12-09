@@ -19,7 +19,7 @@ pub use composite_model::{
 pub use gaussian_prior::{FixedGaussianPrior, GaussianPrior, MixtureGaussianPrior, PriorKind};
 pub use likelihood::{
     lgamma_approx, FixedGaussianLikelihood, GaussianLikelihood, NegativeBinomialLikelihood,
-    PoissonLikelihood, RssLikelihood, RssSvd, WeightedGaussianLikelihood,
+    PoissonLikelihood, RssLikelihood, WeightedGaussianLikelihood,
 };
 pub use regression_linear::{GaussianRegressionSGVB, RegressionSGVB};
 pub use sgvb_util::{
