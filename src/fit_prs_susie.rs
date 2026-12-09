@@ -129,7 +129,7 @@ pub fn fit_prs_susie(args: &FitPrsSusieArgs) -> Result<()> {
 
     info!(
         "Method: {:?}, L={}, prior_vars={:?}",
-        args.method, args.common.num_components, &prior_vars,
+        args.method, args.common.num_components, prior_vars,
     );
 
     // ── Step 4: Per-block SuSiE fine-mapping on yhat ~ X*beta ───────────

@@ -1,4 +1,5 @@
 pub mod candle_util;
+pub mod causal;
 pub mod genomic_data;
 pub mod genotype;
 pub mod io;

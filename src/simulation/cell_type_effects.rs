@@ -385,8 +385,8 @@ mod tests {
 
         // Shared and independent indices should not overlap
         for idx in &effects.shared_causal_indices {
-            for k in 0..3 {
-                assert!(!effects.independent_causal_indices[k].contains(idx));
+            for indices in effects.independent_causal_indices.iter().take(3) {
+                assert!(!indices.contains(idx));
             }
         }
     }
