@@ -73,6 +73,13 @@ existing code in line with them; new code follows them from the start.
     SuSiE sets are at 95% coverage and dropped when their members' smallest
     absolute correlation is below 0.5 (susieR's purity filter); NATTO's are
     its selected effects' sets at `--coverage`.
+    An effect whose weights on the variants sum to less than 0.5 (the rest on
+    SGVB's null slot or BiSuSiE's trait gate) gets no set; otherwise `alpha`
+    is its weight normalized over the variants, so a set covers the effect's
+    location given it is present.
+    With `fit-susie-rss --refine`, `pip` and the posterior columns of the
+    refitted variants come from the joint fit, while `cs` and the sets stay
+    those of the per-block fits.
 - Other tables are `{out}.<what>.parquet`. The variant column is always
   `snp_id`.
 - Simulations write `{out}.ground_truth.tsv.gz`, `{out}.pheno.tsv.gz` and

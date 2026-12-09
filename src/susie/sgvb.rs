@@ -374,6 +374,7 @@ fn fit_block_inner(
             for m in [&mut fit.pip, &mut fit.posterior_mean, &mut fit.posterior_se] {
                 m.column_mut(t).fill(0.0);
             }
+            fit.alpha[t] = Vec::new();
         }
         fits.push(fit);
     }

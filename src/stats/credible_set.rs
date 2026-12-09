@@ -32,8 +32,20 @@ pub struct CredibleSet {
 /// first), as in susieR.
 const PURITY_MAX_MEMBERS: usize = 100;
 
-/// Credible sets of the single effects `alpha[l][j]` at `coverage`. With
-/// `purity = Some((x, min))`, a set whose members' smallest absolute
+/// An effect whose weights on the variables sum to less than this (the rest
+/// on a null slot or an off gate) is more likely absent than present, and
+/// gets no credible set.
+pub const MIN_EFFECT_MASS: f32 = 0.5;
+
+/// Credible sets of the single effects `alpha[l][j]` at `coverage`.
+///
+/// An effect's weights may sum to less than 1 (a null slot, or a gate on the
+/// trait). An effect below [`MIN_EFFECT_MASS`] gets no set; otherwise its set
+/// is built from its weights normalized over the variables, so a set covers
+/// the effect's location given the effect is present, and members carry
+/// those normalized weights. Weights that already sum to 1 are unchanged.
+///
+/// With `purity = Some((x, min))`, a set whose members' smallest absolute
 /// correlation in `x` (columns = variables) is below `min` is dropped: the
 /// common SuSiE filter for effects spread over unlinked variables.
 pub fn credible_sets(
@@ -45,10 +57,12 @@ pub fn credible_sets(
         .iter()
         .enumerate()
         .filter_map(|(l, a)| {
-            let cs = credible_set(a, coverage);
-            if cs.is_empty() {
+            let mass: f32 = a.iter().sum();
+            if mass.is_nan() || mass < MIN_EFFECT_MASS {
                 return None;
             }
+            let a: Vec<f32> = a.iter().map(|&v| v / mass).collect();
+            let cs = credible_set(&a, coverage);
             if let Some((x, min)) = purity_filter {
                 if purity(x, &cs) < min {
                     return None;
@@ -91,6 +105,19 @@ pub fn purity(x: &DMatrix<f32>, members: &[usize]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sets_condition_on_the_effect_and_skip_likely_null_effects() {
+        // 0.08 of effect 0 sits on a null slot outside the variants
+        let present = vec![0.88, 0.02, 0.01, 0.01];
+        let absent = vec![0.1, 0.1, 0.05, 0.05];
+        let sets = credible_sets(&[present, absent], 0.95, None);
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].effect, 0);
+        let members: Vec<usize> = sets[0].members.iter().map(|m| m.0).collect();
+        assert_eq!(members, vec![0]);
+        assert!((sets[0].members[0].1 - 0.88 / 0.92).abs() < 1e-6);
+    }
 
     #[test]
     fn smallest_covering_set() {

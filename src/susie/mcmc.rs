@@ -41,21 +41,44 @@ impl McmcSampler {
     }
 }
 
-/// Each component's inclusion probabilities averaged over the draws.
+/// Each component's inclusion probabilities averaged over the draws. The
+/// components of a draw are first matched to those of the running sum
+/// (greedily, by overlap), so a draw whose components switched labels adds
+/// to the right ones.
 fn mean_alphas(samples: &[SparseSample]) -> Vec<Vec<f32>> {
     let Some(first) = samples.first() else {
         return Vec::new();
     };
-    let w = 1.0 / samples.len() as f32;
-    let mut mean: Vec<Vec<f32>> = first.alphas.iter().map(|a| vec![0.0; a.len()]).collect();
-    for s in samples {
-        for (m, a) in mean.iter_mut().zip(&s.alphas) {
-            for (m, &v) in m.iter_mut().zip(a) {
-                *m += w * v;
+    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+    let mut sum = first.alphas.clone();
+    for s in &samples[1..] {
+        let mut pairs: Vec<(f32, usize, usize)> = sum
+            .iter()
+            .enumerate()
+            .flat_map(|(l, m)| {
+                s.alphas
+                    .iter()
+                    .enumerate()
+                    .map(move |(c, a)| (dot(m, a), l, c))
+            })
+            .collect();
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let (mut used_l, mut used_c) = (vec![false; sum.len()], vec![false; s.alphas.len()]);
+        for (_, l, c) in pairs {
+            if !used_l[l] && !used_c[c] {
+                used_l[l] = true;
+                used_c[c] = true;
+                for (m, &v) in sum[l].iter_mut().zip(&s.alphas[c]) {
+                    *m += v;
+                }
             }
         }
     }
-    mean
+    let w = 1.0 / samples.len() as f32;
+    for m in sum.iter_mut().flatten() {
+        *m *= w;
+    }
+    sum
 }
 
 impl RssBlockFitter for McmcSampler {
@@ -169,6 +192,26 @@ mod tests {
     use crate::linalg::dmatrix::{subset_columns, subset_rows};
     use rand::prelude::*;
     use rand_distr::StandardNormal;
+
+    fn draw(alphas: Vec<Vec<f32>>) -> SparseSample {
+        SparseSample {
+            alphas,
+            betas: vec![0.0; 2],
+            sigma2_eps: 1.0,
+        }
+    }
+
+    #[test]
+    fn mean_alphas_align_switched_components() {
+        let a = vec![1.0, 0.0, 0.0];
+        let b = vec![0.0, 0.0, 1.0];
+        let samples = [
+            draw(vec![a.clone(), b.clone()]),
+            draw(vec![b.clone(), a.clone()]),
+            draw(vec![a.clone(), b.clone()]),
+        ];
+        assert_eq!(mean_alphas(&samples), vec![a, b]);
+    }
 
     #[test]
     fn missing_z_equal_a_fit_on_the_observed_variants() {
