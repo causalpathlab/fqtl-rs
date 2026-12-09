@@ -1,9 +1,9 @@
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
+use super::categorical::smoothed_sigmoid;
 use super::categorical::{kl_categorical_uniform, pip_from_alpha};
 use super::traits::VariationalDistribution;
-use super::variational_susie::smoothed_sigmoid;
 
 /// Bi-directional Susie (Sum of Single Effects) variational distribution.
 ///

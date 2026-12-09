@@ -30,3 +30,46 @@ pub fn pip_from_alpha(alpha: &Tensor) -> Result<Tensor> {
     let sum_log = log_one_minus.sum(0)?;
     1.0 - sum_log.exp()?
 }
+
+/// Affine-smoothed sigmoid: ε + (1 - 2ε) · σ(x).
+///
+/// Maps logits to (ε, 1-ε), ensuring gradients never fully vanish.
+/// At x=0, returns 0.5 regardless of ε.
+pub fn smoothed_sigmoid(logits: &Tensor, epsilon: f64) -> Result<Tensor> {
+    let scale = 1.0 - 2.0 * epsilon;
+    (candle_nn::ops::sigmoid(logits)? * scale)? + epsilon
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    #[test]
+    fn test_smoothed_sigmoid_bounds() -> Result<()> {
+        let device = Device::Cpu;
+        // Test at extreme logits
+        let logits = Tensor::from_vec(vec![-100.0f64, -10.0, 0.0, 10.0, 100.0], (5,), &device)?;
+        let eps = 0.01;
+        let pi = smoothed_sigmoid(&logits, eps)?;
+        let vals: Vec<f64> = pi.to_vec1()?;
+
+        for &v in &vals {
+            assert!(v >= eps, "π should be >= ε={}, got {}", eps, v);
+            assert!(
+                v <= 1.0 - eps,
+                "π should be <= 1-ε={}, got {}",
+                1.0 - eps,
+                v
+            );
+        }
+        // At logit=0, sigmoid=0.5, so π = ε + (1-2ε)*0.5 = 0.5
+        assert!(
+            (vals[2] - 0.5).abs() < 1e-10,
+            "π at logit=0 should be 0.5, got {}",
+            vals[2]
+        );
+
+        Ok(())
+    }
+}

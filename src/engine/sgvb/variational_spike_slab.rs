@@ -1,8 +1,8 @@
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
+use super::categorical::smoothed_sigmoid;
 use super::traits::{IndependentGateVariational, VariationalDistribution};
-use super::variational_susie::smoothed_sigmoid;
 
 /// Spike-and-slab variational distribution with independent per-variable gates.
 ///
