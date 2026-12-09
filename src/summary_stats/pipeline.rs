@@ -1,6 +1,6 @@
 //! Shared pipeline infrastructure for summary-statistics fine-mapping.
 //!
-//! `fit-susie-rss` (SGVB, MCMC and the ridge-PRS route) and `fit-susie` share
+//! `fit-susie-rss` (CAVI, MCMC and the ridge-PRS route) and `fit-susie` share
 //! the input parsing, LD block selection and the per-block runner
 //! ([`fit_blocks`]). The RSS fitting strategy is abstracted via
 //! [`RssBlockFitter`].
@@ -31,7 +31,7 @@ use crate::summary_stats::{
 
 // ── Shared result types ─────────────────────────────────────────────────────
 
-/// Result from fitting a single block (shared by SGVB and MCMC).
+/// Result from fitting a single block (shared by CAVI and MCMC).
 #[derive(Debug)]
 pub struct BlockFitResult {
     /// Per-(SNP, trait) posterior inclusion probabilities, shape (p, k).
@@ -40,7 +40,8 @@ pub struct BlockFitResult {
     pub posterior_mean: DMatrix<f32>,
     /// Posterior std of effect sizes, shape (p, k).
     pub posterior_se: DMatrix<f32>,
-    /// Diagnostic score (ELBO for SGVB, NaN for MCMC).
+    /// Diagnostic score (mean ELBO over the fitted traits for CAVI, NaN for
+    /// MCMC).
     pub avg_elbo: f32,
     /// Per trait column, its credible sets over the block's variants; none for
     /// a model without single effects (spike-and-slab) or a column not fitted.
@@ -418,8 +419,8 @@ impl RssRunParams {
 
 /// Estimate adaptive prior variance grid from LDSC h² across LD blocks.
 ///
-/// Uses the nalgebra-based RSS SVD (`RssSvd`) for h² estimation,
-/// so this works for both SGVB and MCMC paths without candle dependency.
+/// Uses the nalgebra-based RSS SVD (`RssSvd`) for h² estimation. The grid is
+/// on the z-score scale (see [`adaptive_prior_grid`]).
 pub fn estimate_adaptive_prior_vars(
     input: &SumstatInput,
     num_components: usize,

@@ -58,9 +58,9 @@ enum Commands {
     SimNatto(SimNattoArgs),
     /// NATTO: Nuisance-Adjusted Treatment-To-Outcome causal selection of 0/1/2 variants
     FitNatto(FitNattoArgs),
-    /// SuSiE fine-mapping on individual-level genotypes and a phenotype (CAVI or SGVB)
+    /// SuSiE fine-mapping on individual-level genotypes and a phenotype (CAVI)
     FitSusie(FitSusieArgs),
-    /// SuSiE fine-mapping from GWAS summary statistics and an LD reference (SGVB, MCMC, or --prs)
+    /// SuSiE fine-mapping from GWAS summary statistics and an LD reference (CAVI, MCMC, or --prs)
     FitSusieRss(FitSusieRssArgs),
     /// Generic SGVB regression (Gaussian/NB/Poisson likelihoods × mean-field/SuSiE variational)
     FitRegression(FitRegressionArgs),

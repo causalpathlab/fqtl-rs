@@ -1,10 +1,11 @@
 //! Coordinate Ascent Variational Inference (CAVI) for SuSiE.
 //!
 //! Implements the Iterative Bayesian Stepwise Selection (IBSS) algorithm
-//! with closed-form Bayes factor updates. Unlike the SGVB SuSiE which uses
-//! gradient-based optimization, CAVI directly computes optimal variational
-//! parameters via conjugate Bayesian updates, giving reliable feature selection
-//! even when p is large.
+//! with closed-form Bayes factor updates: each single effect's optimal
+//! variational parameters come from conjugate updates, giving reliable
+//! feature selection even when p is large. The response is an
+//! individual-level outcome or, for summary statistics, z-scores projected
+//! into the LD eigen-space ([`CaviResponse`]).
 //!
 //! Reference: Wang, Sarber, Blei, Carbonetto, Stephens (2020).
 //! "Variational inference for the Sum of Single Effects model"
@@ -18,6 +19,7 @@ use crate::linalg::masked::{Masked, MaskedMatOps};
 use crate::linalg::traits::ConvertMatOps;
 
 /// Parameters for CAVI SuSiE.
+#[derive(Debug, Clone)]
 pub struct CaviSusieParams {
     /// Number of single-effect components L
     pub num_components: usize,
@@ -27,8 +29,9 @@ pub struct CaviSusieParams {
     pub tol: f64,
     /// Prior effect size variance σ²_0
     pub prior_variance: f64,
-    /// Whether to estimate residual variance
-    pub estimate_residual_variance: bool,
+    /// What the response is: an individual-level outcome, or projected
+    /// z-scores (RSS).
+    pub response: CaviResponse,
     /// Prior inclusion weights π_j (length p). If None, uniform 1/p.
     /// Will be normalized to sum to 1.
     pub prior_weights: Option<Vec<f64>>,
@@ -41,10 +44,22 @@ impl Default for CaviSusieParams {
             max_iter: 100,
             tol: 1e-3,
             prior_variance: 0.2,
-            estimate_residual_variance: true,
+            response: CaviResponse::Individual,
             prior_weights: None,
         }
     }
+}
+
+/// The kind of response CAVI fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaviResponse {
+    /// An individual-level outcome: centred on its observed samples, with a
+    /// residual variance that starts at their variance and is estimated.
+    Individual,
+    /// Summary statistics: z-scores projected into the LD eigen-space
+    /// against its design ([`crate::summary_stats::rss::RssSvd`]), as in
+    /// susieR's `susie_rss`: not centred, residual variance fixed at 1.
+    Rss,
 }
 
 /// Results from CAVI SuSiE fit.
@@ -147,7 +162,8 @@ pub fn fit_susie_cavi_traits(
     let means: Vec<f64> = ym.column_means()?.to_vec1()?;
     let sds: Vec<f64> = ym.column_sds()?.to_vec1()?;
     let constant = ym.constant_columns()?;
-    let Masked { values: yc, mask } = ym.center_columns()?;
+    let is_rss = params.response == CaviResponse::Rss;
+    let Masked { values: yc, mask } = if is_rss { ym } else { ym.center_columns()? };
     let mut fits: Vec<Result<TraitFit>> = (0..m)
         .map(|t| {
             ensure!(
@@ -161,10 +177,10 @@ pub fn fit_susie_cavi_traits(
                 mu: vec![vec![0.0; p]; l],
                 s2: vec![vec![0.0; p]; l],
                 fitted: vec![0.0; p],
-                sigma2: sds[t] * sds[t],
+                sigma2: if is_rss { 1.0 } else { sds[t] * sds[t] },
                 d: d_all.clone(),
                 num_obs: counts[t] as usize,
-                intercept: means[t],
+                intercept: if is_rss { 0.0 } else { means[t] },
                 elbo_trace: Vec::with_capacity(params.max_iter),
                 done: false,
             })
@@ -257,7 +273,7 @@ pub fn fit_susie_cavi_traits(
         }
         let rss: Vec<f64> = residual(&fitted)?.sqr()?.sum(0)?.to_vec1()?;
         for ((a, f), &t) in act.iter_mut().enumerate().zip(&active) {
-            if params.estimate_residual_variance {
+            if !is_rss {
                 let var_correction: f64 = (0..l)
                     .map(|ll| {
                         (0..p)
@@ -360,6 +376,29 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::SeedableRng;
     use rand_distr::{Distribution, StandardNormal};
+
+    #[test]
+    fn rss_response_is_neither_centred_nor_rescaled() {
+        let (x, y) = data(150, 30);
+        // an offset an individual-level fit would absorb in its intercept
+        let y = y.columns(0, 1).map(|v| v + 3.0);
+        let x = tensor(&x);
+        let fit = |response| {
+            let params = CaviSusieParams {
+                response,
+                ..CaviSusieParams::default()
+            };
+            fit_susie_cavi_traits(&x, &y, &params)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap()
+        };
+        let rss = fit(CaviResponse::Rss);
+        assert_eq!((rss.sigma2, rss.intercept), (1.0, 0.0));
+        let ind = fit(CaviResponse::Individual);
+        assert!((ind.intercept - 3.0).abs() < 0.5 && ind.sigma2 != 1.0);
+    }
 
     /// X (n × p) and three responses: `y0` from variant 5, `y1` from variants
     /// 20 and 3, `y2` = `y0` with every 3rd sample missing.

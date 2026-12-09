@@ -1,9 +1,8 @@
 //! Nalgebra-only RSS eigenspace projection for summary-statistics fine-mapping.
 //!
-//! The one implementation of the RSS eigendecomposition, shared by the SGVB
+//! The one implementation of the RSS eigendecomposition, shared by the CAVI
 //! and MCMC fitters, using `crate::linalg::traits::RandomizedAlgs::rsvd`
-//! for the randomized SVD. SGVB converts the design and projected z-scores to
-//! tensors.
+//! for the randomized SVD.
 //!
 //! # Model
 //!

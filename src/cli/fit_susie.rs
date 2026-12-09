@@ -1,9 +1,9 @@
 //! `fit-susie`: SuSiE fine-mapping on individual-level genotypes and a phenotype,
-//! one fit per LD block, by CAVI (IBSS) or SGVB. Covariates are regressed out of
+//! one fit per LD block, by CAVI (IBSS). Covariates are regressed out of
 //! the phenotype first; genotypes and the residual phenotype are standardized.
 
-use anyhow::{bail, ensure, Result};
-use clap::{Args, ValueEnum};
+use anyhow::{ensure, Result};
+use clap::Args;
 use log::{info, warn};
 use nalgebra::DMatrix;
 
@@ -18,22 +18,13 @@ use fqtl_rs::summary_stats::pipeline::{
 use fqtl_rs::summary_stats::rss::observed_groups;
 use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
-use fqtl_rs::susie::{fit_block_cavi, fit_block_sgvb, SgvbFitParams};
+use fqtl_rs::susie::fit_block_cavi;
 use std::borrow::Cow;
 
 use super::common::{
-    num_iterations, skipped_json, DeviceArgs, GeneArgs, GenotypeArgs, LdBlockArgs, ModelArg,
-    PhenotypeArgs, RunArgs, SeedArgs, SgvbArgs, SusieModelArgs,
+    skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, PhenotypeArgs, RunArgs, SeedArgs,
+    SusieModelArgs,
 };
-
-/// Inference algorithm for `fit-susie`.
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SusieAlgorithm {
-    /// Coordinate ascent (IBSS), the classical SuSiE fit
-    Cavi,
-    /// Stochastic-gradient variational Bayes
-    Sgvb,
-}
 
 #[derive(Args, Debug, Clone)]
 #[command(mut_arg("chromosome", |a| a.required(true)))]
@@ -55,33 +46,19 @@ pub struct FitSusieArgs {
 
     #[arg(
         long,
-        value_enum,
-        default_value = "cavi",
+        default_value_t = 100,
         help_heading = "Algorithm",
-        help = "Inference algorithm"
+        help = "Max CAVI (IBSS) sweeps"
     )]
-    pub algorithm: SusieAlgorithm,
-
-    #[arg(
-        long,
-        help_heading = "Algorithm",
-        help = "Max iterations (default: 100 for cavi, 1000 per prior for sgvb)"
-    )]
-    pub num_iterations: Option<usize>,
+    pub num_iterations: usize,
 
     #[arg(
         long,
         default_value_t = 1e-3,
         help_heading = "Algorithm",
-        help = "ELBO convergence tolerance (cavi)"
+        help = "ELBO convergence tolerance"
     )]
     pub tol: f64,
-
-    #[command(flatten)]
-    pub sgvb: SgvbArgs,
-
-    #[command(flatten)]
-    pub device: DeviceArgs,
 
     #[command(flatten)]
     pub rng: SeedArgs,
@@ -93,11 +70,6 @@ pub struct FitSusieArgs {
 pub fn run(args: &FitSusieArgs) -> Result<()> {
     args.run.init()?;
     info!("Starting fit-susie");
-    let cavi = args.algorithm == SusieAlgorithm::Cavi;
-    args.model.check_sgvb_only(!cavi, "--algorithm sgvb")?;
-    if cavi && args.model.model != ModelArg::Susie {
-        bail!("--algorithm cavi fits --model susie only");
-    }
 
     // ── data ────────────────────────────────────────────────────────────
     // missing calls stay missing: each block is standardized on its observed calls
@@ -143,23 +115,11 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
     let per_block = &assigned.per_block;
 
     // ── fit ─────────────────────────────────────────────────────────────
-    let mut prior_vars = args.model.prior_vars()?;
-    if prior_vars.is_empty() && !cavi {
-        prior_vars = SgvbFitParams::default().prior_vars;
-    }
-    let num_iterations = num_iterations(args.num_iterations, !cavi);
-    let (device, num_jobs) = args.device.resolve(&args.run, !cavi)?;
+    let prior_vars = args.model.prior_vars()?;
+    let num_jobs = args.run.num_jobs();
     info!(
-        "Algorithm: {:?}, L={}, prior_vars={:?}, jobs: {}",
-        args.algorithm, args.model.num_components, prior_vars, num_jobs
-    );
-
-    let sgvb_config = args.sgvb.to_params(
-        &args.model,
-        prior_vars.clone(),
-        num_iterations,
-        0,
-        args.rng.seed,
+        "CAVI: L={}, prior_vars={:?}, jobs: {}",
+        args.model.num_components, prior_vars, num_jobs
     );
     // a skipped (under 10 variants) or failed block: zero results, but its
     // marginal z-scores are still reported
@@ -189,26 +149,14 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
             let x_block = block_genotypes(&geno, block);
             let y_block = subset_columns(&y, traits.iter().copied())?;
             let z = marginal_z(&x_block, &y_block)?;
-            let fit = if cavi {
-                fit_block_cavi(
-                    &x_block,
-                    &y_block,
-                    args.model.num_components,
-                    num_iterations,
-                    args.tol,
-                    &prior_vars,
-                )?
-            } else {
-                let config = SgvbFitParams {
-                    batch_size: args
-                        .sgvb
-                        .batch_size
-                        .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(block.num_snps())),
-                    seed: args.rng.seed.wrapping_add(block_idx as u64),
-                    ..sgvb_config.clone()
-                };
-                fit_block_sgvb(&x_block, &y_block, None, &config, &device)?
-            };
+            let fit = fit_block_cavi(
+                &x_block,
+                &y_block,
+                args.model.num_components,
+                args.num_iterations,
+                args.tol,
+                &prior_vars,
+            )?;
             Ok(BlockTraitFit::new(traits.clone(), fit, z))
         },
     )?;
@@ -221,12 +169,11 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
         &format!("{out}.parameters.json"),
         &serde_json::json!({
             "command": "fit-susie",
-            "algorithm": format!("{:?}", args.algorithm).to_lowercase(),
-            "model": format!("{:?}", args.model.model),
-            "prior": format!("{:?}", args.model.prior),
+            "algorithm": "cavi",
             "num_components": args.model.num_components,
             "prior_vars": prior_vars,
-            "num_iterations": num_iterations,
+            "num_iterations": args.num_iterations,
+            "tol": args.tol,
             "num_individuals": n,
             "num_snps": geno.num_snps(),
             "num_covariates": pheno.w.ncols(),

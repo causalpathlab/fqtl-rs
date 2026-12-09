@@ -21,7 +21,7 @@ existing code in line with them; new code follows them from the start.
 
 | Kind | Rule |
 |---|---|
-| Modules | snake_case nouns named for their subject (`plink`, `annotations`, `pip`). Never `util`/`utils`. A name is reused only when a method's module runs an engine of the same name (`susie::sgvb` on `engine::sgvb`, `susie::mcmc` on `engine::mcmc`) or fits the model a data module prepares (`susie::rss` on `summary_stats::rss`). |
+| Modules | snake_case nouns named for their subject (`plink`, `annotations`, `pip`). Never `util`/`utils`. A name is reused only when a method's module runs an engine of the same name (`susie::mcmc` on `engine::mcmc`) or fits the model a data module prepares (`susie::rss` on `summary_stats::rss`). |
 | Settings types | `*Params` in the library; `*Args` only for clap structs in the binary. Results are `*Result`. |
 | Acronyms | Written as words: `SgvbParams`, `RssSvd`, `LdBlock`, `CaviSusieParams`, `McmcParams`. |
 | Fields | Counts `num_*`; variances `*_var`; `max_iter`, `tol`, `learning_rate`, `num_mc_samples`, `seed`. |
@@ -40,10 +40,10 @@ existing code in line with them; new code follows them from the start.
   | iterations / tolerance | `--num-iterations`, `--tol` |
   | learning rate | `--learning-rate` |
   | Monte Carlo draws | `--num-mc-samples` (MCMC: `--num-mcmc-samples`) |
-  | device | `--device cpu\|cuda\|metal`, `--device-id` |
+  | device | `--device cpu\|cuda\|metal`, `--device-id` (SGVB: fit-regression) |
   | threads | `--jobs` (every fit command; sizes the thread pool) |
   | random seed | `--seed`, only where the randomness can be seeded |
-  | model / likelihood / prior | `--model` (fine-mapping model), `--likelihood` (regression), `--prior` (prior family) |
+  | model / likelihood | `--model` (regression mean model), `--likelihood` (regression) |
   | input files | no `-file` suffix: `--sumstat`, `--ld-blocks`, `--gff` |
   | output prefix | `-o, --output` (required) |
 
@@ -74,13 +74,6 @@ existing code in line with them; new code follows them from the start.
     SuSiE sets are at 95% coverage and dropped when their members' smallest
     absolute correlation is below 0.5 (susieR's purity filter); NATTO's are
     its selected effects' sets at `--coverage`.
-    An effect whose weights on the variants sum to less than 0.5 (the rest on
-    SGVB's null slot or BiSuSiE's trait gate) gets no set; otherwise `alpha`
-    is its weight normalized over the variants, so a set covers the effect's
-    location given it is present.
-    With `fit-susie-rss --refine`, `pip` and the posterior columns of the
-    refitted variants come from the joint fit, while `cs` and the sets stay
-    those of the per-block fits.
 - Other tables are `{out}.<what>.parquet`. The variant column is always
   `snp_id`.
 - Simulations write `{out}.ground_truth.tsv.gz`, `{out}.pheno.tsv.gz` and

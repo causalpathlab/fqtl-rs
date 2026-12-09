@@ -9,7 +9,6 @@ use fqtl_rs::io::text::{read_lines_of_words, read_lines_of_words_delim};
 use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
 use fqtl_rs::summary_stats::pipeline::{parse_prior_vars, GenotypeInputParams, LdBlockInputParams};
 use fqtl_rs::summary_stats::{assign_traits, LdBlock, LdBlockParams, TraitAssignment};
-use fqtl_rs::susie::{ModelType, PriorType, SgvbFitParams};
 use log::{info, warn};
 use nalgebra::{DMatrix, DVector};
 use rustc_hash::FxHashMap as HashMap;
@@ -66,7 +65,7 @@ pub struct SeedArgs {
 
 // ── Device ───────────────────────────────────────────────────────────────────
 
-/// Hardware backend for SGVB.
+/// Hardware backend for SGVB (fit-regression).
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
     Cpu,
@@ -74,7 +73,7 @@ pub enum DeviceKind {
     Metal,
 }
 
-/// Compute device for SGVB fits.
+/// Compute device for SGVB fits (fit-regression).
 #[derive(Args, Debug, Clone)]
 pub struct DeviceArgs {
     #[arg(
@@ -102,25 +101,6 @@ impl DeviceArgs {
             DeviceKind::Cuda => Device::new_cuda(self.device_id)?,
             DeviceKind::Metal => Device::new_metal(self.device_id)?,
         })
-    }
-
-    pub fn is_gpu(&self) -> bool {
-        self.device != DeviceKind::Cpu
-    }
-
-    /// Device and number of parallel block fits. Only SGVB (`sgvb`) runs on `--device`;
-    /// on a GPU it fits one block at a time unless `--jobs` is set. Other fitters run
-    /// on the CPU with every thread.
-    pub fn resolve(&self, run: &RunArgs, sgvb: bool) -> Result<(Device, usize)> {
-        if !sgvb {
-            return Ok((Device::Cpu, run.num_jobs()));
-        }
-        let num_jobs = if run.jobs == 0 && self.is_gpu() {
-            1
-        } else {
-            run.num_jobs()
-        };
-        Ok((self.to_device()?, num_jobs))
     }
 }
 
@@ -271,45 +251,6 @@ impl LdBlockArgs {
 
 // ── SuSiE model ──────────────────────────────────────────────────────────────
 
-/// Sparse model for fine-mapping.
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelArg {
-    /// Sum of single effects
-    Susie,
-    /// Bivariate SuSiE: separate predictor and outcome selection (SGVB only)
-    Bisusie,
-    /// Independent per-SNP Bernoulli inclusion
-    SpikeSlab,
-}
-
-impl From<ModelArg> for ModelType {
-    fn from(m: ModelArg) -> Self {
-        match m {
-            ModelArg::Susie => ModelType::Susie,
-            ModelArg::Bisusie => ModelType::BiSusie,
-            ModelArg::SpikeSlab => ModelType::SpikeSlab,
-        }
-    }
-}
-
-/// Prior family for effect sizes.
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PriorArg {
-    /// One Gaussian; grid search over --prior-var, best ELBO kept
-    Single,
-    /// Mixture of Gaussians over the --prior-var grid, learned weights (SGVB only)
-    Ash,
-}
-
-impl From<PriorArg> for PriorType {
-    fn from(p: PriorArg) -> Self {
-        match p {
-            PriorArg::Single => PriorType::Single,
-            PriorArg::Ash => PriorType::Ash,
-        }
-    }
-}
-
 /// SuSiE model settings shared by `fit-susie` and `fit-susie-rss`.
 #[derive(Args, Debug, Clone)]
 pub struct SusieModelArgs {
@@ -324,31 +265,12 @@ pub struct SusieModelArgs {
 
     #[arg(
         long,
-        value_enum,
-        default_value = "susie",
-        help_heading = "Model",
-        help = "Sparse model"
-    )]
-    pub model: ModelArg,
-
-    #[arg(
-        long,
-        value_enum,
-        default_value = "single",
-        help_heading = "Model",
-        help = "Prior family for effect sizes"
-    )]
-    pub prior: PriorArg,
-
-    #[arg(
-        long,
         help_heading = "Model",
         help = "Prior variance(s) for effect sizes, comma-separated",
         long_help = "Prior variance(s) for effect sizes, comma-separated.\n\
-                     Default: fit-susie-rss builds an adaptive grid from the LDSC h² estimate;\n\
-                     fit-susie uses 0.2 (of the phenotype variance) for cavi and a fixed\n\
-                     grid for sgvb. SGVB fits each grid value and keeps the best ELBO;\n\
-                     CAVI and MCMC use its median."
+                     CAVI and MCMC use the median of the grid. Default: fit-susie uses 0.2\n\
+                     (of the phenotype variance); fit-susie-rss builds an adaptive grid from\n\
+                     the LDSC h² estimate, on the z-score scale."
     )]
     pub prior_var: Option<Box<str>>,
 }
@@ -357,100 +279,6 @@ impl SusieModelArgs {
     /// `--prior-var` as a list (empty when not given).
     pub fn prior_vars(&self) -> Result<Vec<f32>> {
         parse_prior_vars(self.prior_var.as_deref().unwrap_or_default())
-    }
-
-    /// Reject the model and prior that only SGVB fits when `sgvb` is false;
-    /// `needs` names the required setting in the error.
-    pub fn check_sgvb_only(&self, sgvb: bool, needs: &str) -> Result<()> {
-        if !sgvb && self.model == ModelArg::Bisusie {
-            bail!("--model bisusie needs {needs}");
-        }
-        if !sgvb && self.prior == PriorArg::Ash {
-            bail!("--prior ash needs {needs}");
-        }
-        Ok(())
-    }
-}
-
-// ── SGVB training ────────────────────────────────────────────────────────────
-
-/// Stochastic-gradient variational Bayes settings.
-#[derive(Args, Debug, Clone)]
-pub struct SgvbArgs {
-    #[arg(
-        long,
-        default_value_t = 20,
-        help_heading = "SGVB",
-        help = "Monte Carlo samples per gradient step"
-    )]
-    pub num_mc_samples: usize,
-
-    #[arg(
-        long,
-        default_value_t = 0.01,
-        help_heading = "SGVB",
-        help = "AdamW learning rate"
-    )]
-    pub learning_rate: f64,
-
-    #[arg(
-        long,
-        help_heading = "SGVB",
-        help = "Row minibatch size; omit to auto-scale by variant count",
-        long_help = "Row minibatch size. Omit it to auto-scale by variant count.\n\
-                     The full batch is used when N <= this value."
-    )]
-    pub batch_size: Option<usize>,
-
-    #[arg(
-        long,
-        default_value_t = 50,
-        help_heading = "SGVB",
-        help = "Trailing window for averaging the ELBO"
-    )]
-    pub elbo_window: usize,
-
-    #[arg(
-        long,
-        default_value_t = 1.0,
-        help_heading = "SGVB",
-        help = "Dirichlet concentration of the SuSiE selection prior (1 = uniform)"
-    )]
-    pub prior_alpha: f64,
-}
-
-/// `--num-iterations`, or its default: 1000 gradient steps for SGVB, 100 sweeps for CAVI.
-pub fn num_iterations(num_iterations: Option<usize>, sgvb: bool) -> usize {
-    num_iterations.unwrap_or(if sgvb { 1000 } else { 100 })
-}
-
-impl SgvbArgs {
-    /// SGVB settings for one fit over `num_variants` variants, without the
-    /// infinitesimal prior (`sigma2_inf` = 0).
-    pub fn to_params(
-        &self,
-        model: &SusieModelArgs,
-        prior_vars: Vec<f32>,
-        num_iterations: usize,
-        num_variants: usize,
-        seed: u64,
-    ) -> SgvbFitParams {
-        SgvbFitParams {
-            model_type: model.model.into(),
-            prior_type: model.prior.into(),
-            num_components: model.num_components,
-            num_sgvb_samples: self.num_mc_samples,
-            learning_rate: self.learning_rate,
-            num_iterations,
-            batch_size: self
-                .batch_size
-                .unwrap_or_else(|| fqtl_rs::linalg::default_block_size(num_variants)),
-            prior_vars,
-            elbo_window: self.elbo_window,
-            seed,
-            sigma2_inf: 0.0,
-            prior_alpha: self.prior_alpha,
-        }
     }
 }
 

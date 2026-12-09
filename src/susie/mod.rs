@@ -1,22 +1,20 @@
 //! Sum of single effects (SuSiE) fine-mapping.
 //!
-//! - `cavi`: coordinate-ascent SuSiE on individual-level data.
-//! - `sgvb`: SGVB fit on individual-level data, and the model settings shared with `rss`.
-//! - `rss`: SGVB fit on summary statistics, plus high-PIP refinement.
+//! - `cavi`: coordinate-ascent SuSiE (IBSS).
+//! - `prs`: per-block CAVI fit on individual-level data (fit-susie and the
+//!   ridge-PRS route).
+//! - `rss`: CAVI fit on summary statistics, in the LD eigen-space.
 //! - `mcmc`: MCMC fit on summary statistics.
-//! - `prs`: per-block CAVI fit used by the ridge-PRS route.
 pub mod cavi;
 pub mod mcmc;
 pub mod prs;
 pub mod rss;
-pub mod sgvb;
 
 // The per-block result and RSS settings these fitters take and return.
 pub use crate::summary_stats::pipeline::{BlockFitResult, RssParams};
 pub use mcmc::{McmcFitParams, McmcPriorType, McmcSampler};
 pub use prs::{fit_block_cavi, median_prior_var};
-pub use rss::{fit_block_rss, refine_high_pip_variants, RefinementInput, RefinementParams};
-pub use sgvb::{fit_block_sgvb, ModelType, PerPriorFitResult, PriorType, SgvbFitParams};
+pub use rss::CaviRss;
 
 use crate::stats::{credible_sets, CredibleSet};
 use nalgebra::DMatrix;
