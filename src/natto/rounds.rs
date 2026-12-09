@@ -22,6 +22,7 @@ use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rayon::prelude::*;
 use statrs::distribution::{ContinuousCDF, Normal};
+use std::sync::Arc;
 
 /// Number of cut points of a 0/1/2 dosage.
 pub const NUM_CUTS: usize = 2;
@@ -60,6 +61,7 @@ pub struct NattoParams {
 
 impl Default for NattoParams {
     fn default() -> Self {
+        let logit = LogitParams::default();
         Self {
             num_components: 10,
             num_folds: 5,
@@ -69,9 +71,9 @@ impl Default for NattoParams {
             prior_sd_ratio: 0.2,
             min_arm: 10,
             max_eta_levels: 8,
-            ridge: 1e-4,
-            propensity_max_iter: 100,
-            propensity_tol: 1e-10,
+            ridge: logit.ridge,
+            propensity_max_iter: logit.max_iter,
+            propensity_tol: logit.tol,
             seed: 42,
             backfit_sweeps: 0,
         }
@@ -186,18 +188,16 @@ type Starts = [Option<Vec<DVector<f64>>>; NUM_CUTS];
 /// folds, usable cuts and propensities. Shared by every trait fitted together.
 struct Shared<'a> {
     g: &'a DMatrix<f64>,
-    w: &'a DMatrix<f64>,
-    folds: Folds,
+    /// The folds' `[1, W]` designs, whose dense blocks every later design shares.
+    base: FoldDesigns,
     cut_ok: Vec<[bool; NUM_CUTS]>,
     cutoff: f64,
     params: &'a NattoParams,
-    /// Each variant's round-1 coefficients (on `[1, W]`): later rounds'
-    /// propensity fits start there, their eta columns at 0.
-    starts: Vec<Starts>,
+    logit: LogitParams,
 }
 
 impl<'a> Shared<'a> {
-    fn new(g: &'a DMatrix<f64>, w: &'a DMatrix<f64>, params: &'a NattoParams) -> Self {
+    fn new(g: &'a DMatrix<f64>, w: &DMatrix<f64>, params: &'a NattoParams) -> Self {
         let (n, p) = g.shape();
         let cutoff = params.cutoff.unwrap_or_else(|| bonferroni_cutoff(p));
         let mut label: Vec<usize> = (0..n).map(|i| i % params.num_folds).collect();
@@ -208,12 +208,15 @@ impl<'a> Shared<'a> {
             .collect();
         Self {
             g,
-            w,
-            folds,
+            base: FoldDesigns::new(w, Arc::new(folds)),
             cut_ok,
             cutoff,
             params,
-            starts: Vec::new(),
+            logit: LogitParams {
+                ridge: params.ridge,
+                max_iter: params.propensity_max_iter,
+                tol: params.propensity_tol,
+            },
         }
     }
 
@@ -231,38 +234,32 @@ impl<'a> Shared<'a> {
 
     /// The fold designs on `W` and the `etas`.
     fn designs(&self, etas: &[Vec<f64>]) -> FoldDesigns {
-        FoldDesigns::new(self.w, etas, &self.folds, self.params.max_eta_levels)
+        self.base.with_etas(etas, self.params.max_eta_levels)
     }
 
-    /// Cross-fitted propensity of each cut on `designs`, clipped, and each
+    /// Cross-fitted propensity of each cut on `designs`, clipped, with each
     /// cut's fold coefficients. Fits start from `starts` (per cut, per fold).
     fn propensities(
         &self,
         arms: &[Option<Vec<bool>>; NUM_CUTS],
         starts: Option<&Starts>,
         designs: &FoldDesigns,
-    ) -> ([Option<Vec<f64>>; NUM_CUTS], Starts) {
+    ) -> [Option<CrossFit>; NUM_CUTS] {
         let clip = self.params.clip;
-        let fits = crossfit_propensities(
+        crossfit_propensities(
             arms.each_ref().map(|a| a.as_deref()),
             std::array::from_fn(|c| starts.and_then(|s| s[c].as_deref())),
             designs,
-            &self.folds,
-            &LogitParams {
-                ridge: self.params.ridge,
-                max_iter: self.params.propensity_max_iter,
-                tol: self.params.propensity_tol,
-            },
-        );
-        let mut props: [Option<Vec<f64>>; NUM_CUTS] = Default::default();
-        let mut coefs: Starts = Default::default();
-        for (c, fit) in fits.into_iter().enumerate() {
-            if let Some(CrossFit { e, coef }) = fit {
-                props[c] = Some(e.iter().map(|v| v.clamp(clip, 1.0 - clip)).collect());
-                coefs[c] = Some(coef);
-            }
-        }
-        (props, coefs)
+            &self.logit,
+        )
+        .map(|fit| {
+            fit.map(|mut fit| {
+                fit.e
+                    .iter_mut()
+                    .for_each(|v| *v = v.clamp(clip, 1.0 - clip));
+                fit
+            })
+        })
     }
 }
 
@@ -355,6 +352,9 @@ impl Outcome {
 /// One trait's rounds.
 struct Ctx<'a> {
     shared: &'a Shared<'a>,
+    /// Each variant's round-1 propensity coefficients (on `[1, W]`): later
+    /// rounds' fits start there, their eta columns at 0.
+    starts: &'a [Starts],
     out: &'a Outcome,
     /// Trait index when several traits are fitted together: their round logs
     /// are labelled and go to Debug; a lone trait's go to Info.
@@ -399,7 +399,9 @@ impl Ctx<'_> {
                     }
                 };
                 let arms = sh.arms(j);
-                let (props, _) = sh.propensities(&arms, sh.starts.get(j), designs);
+                let props = sh
+                    .propensities(&arms, self.starts.get(j), designs)
+                    .map(|fit| fit.map(|fit| fit.e));
                 self.out.fit(&arms, &props)
             })
             .collect();
@@ -420,12 +422,19 @@ impl Ctx<'_> {
 /// propensity coefficients, which start its later rounds' fits.
 fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<Starts>) {
     let p = shared.g.ncols();
-    let designs = shared.designs(&[]);
     let (per_variant, starts): (Vec<Vec<VariantFit>>, Vec<Starts>) = (0..p)
         .into_par_iter()
         .map(|j| {
             let arms = shared.arms(j);
-            let (props, coefs) = shared.propensities(&arms, None, &designs);
+            let mut coefs: Starts = Default::default();
+            let mut props: [Option<Vec<f64>>; NUM_CUTS] = Default::default();
+            let fits = shared.propensities(&arms, None, &shared.base);
+            for (c, fit) in fits.into_iter().enumerate() {
+                if let Some(CrossFit { e, coef }) = fit {
+                    props[c] = Some(e);
+                    coefs[c] = Some(coef);
+                }
+            }
             (outs.iter().map(|o| o.fit(&arms, &props)).collect(), coefs)
         })
         .unzip();
@@ -511,7 +520,7 @@ pub fn fit_natto_traits(
         n
     );
     validate(g, w, params)?;
-    let mut shared = Shared::new(g, w, params);
+    let shared = Shared::new(g, w, params);
     info!(
         "natto: n={}, p={}, traits={}, cutoff |z|={:.3}, cut1 usable {}, cut2 usable {}",
         n,
@@ -532,7 +541,6 @@ pub fn fit_natto_traits(
     } else {
         first_rounds(&shared, &ok)
     };
-    shared.starts = starts;
     let mut firsts = firsts.into_iter();
     let jobs: Vec<Result<(Outcome, RoundStats)>> = outs
         .into_iter()
@@ -546,6 +554,7 @@ pub fn fit_natto_traits(
             let (out, first) = job?;
             let ctx = Ctx {
                 shared: &shared,
+                starts: &starts,
                 out: &out,
                 trait_idx: several.then_some(trait_idx),
             };
@@ -771,7 +780,8 @@ mod tests {
         let g_j: Vec<f64> = (0..40).map(|i| (i % 3) as f64).collect();
         let total: Vec<f64> = (0..40).map(|i| (i % 5) as f64 * 0.3).collect();
         let folds = Folds::new(&(0..40).map(|i| i % 2).collect::<Vec<_>>(), 2);
-        let designs = |eta: Vec<f64>| FoldDesigns::new(&w, &[eta], &folds, 8);
+        let base = FoldDesigns::new(&w, Arc::new(folds));
+        let designs = |eta: Vec<f64>| base.with_etas(&[eta], 8);
         let full = designs(total.clone());
         for (coef, vanishes) in [(1e-9, true), (0.3, false)] {
             let pr = Prediction {
@@ -861,10 +871,11 @@ mod tests {
         let shared = Shared::new(&g, &w, &prm);
         let obs: Vec<usize> = (0..600).filter(|i| i % 4 != 0).collect();
         let y_obs: Vec<f64> = obs.iter().map(|&i| y[(i, 2)]).collect();
-        let designs = shared.designs(&[]);
         for j in 0..20 {
             let arms = shared.arms(j);
-            let (props, _) = shared.propensities(&arms, None, &designs);
+            let props = shared
+                .propensities(&arms, None, &shared.base)
+                .map(|fit| fit.map(|fit| fit.e));
             for c in 0..NUM_CUTS {
                 let (Some(a), Some(e)) = (&arms[c], &props[c]) else {
                     assert!(first.theta_cut[c][j].is_nan());
