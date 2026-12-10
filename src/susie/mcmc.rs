@@ -12,7 +12,9 @@ use anyhow::Result;
 use nalgebra::DMatrix;
 
 /// Configuration for MCMC block fitting (SuSiE prior: a softmax over the
-/// variables per component).
+/// variables per component). The effect-size prior variance, shared by the
+/// components, is sampled (conjugate inverse-gamma Gibbs step), starting from
+/// `prior_var`.
 #[derive(Debug, Clone)]
 pub struct McmcFitParams {
     pub num_components: usize,
@@ -21,7 +23,6 @@ pub struct McmcFitParams {
     pub num_samples: usize,
     pub warmup: usize,
     pub thin: usize,
-    pub estimate_effect_var: bool,
 }
 
 /// MCMC per-block fitter using the elliptical-slice sparse regression in `engine::mcmc`.
@@ -87,7 +88,7 @@ impl RssBlockFitter for McmcSampler {
         let reg = SparseRegressionParams {
             estimate_residual_var: false,
             residual_var: 1.0, // fixed for RSS eigenspace
-            estimate_effect_var: cfg.estimate_effect_var,
+            estimate_effect_var: true,
         };
 
         let prior = SoftmaxNormalPrior::new(cfg.logit_var, cfg.prior_var);
@@ -157,6 +158,37 @@ mod tests {
     }
 
     #[test]
+    fn prior_variance_is_sampled_from_a_poor_start() {
+        // z ≈ 7 at variant 4; a fixed prior variance of 1e-4 would shrink its
+        // effect to about 0.02
+        let (n, p) = (200, 12);
+        let mut rng = StdRng::seed_from_u64(5);
+        let x = DMatrix::<f32>::from_fn(n, p, |_, _| rng.sample(StandardNormal));
+        let y = DMatrix::<f32>::from_fn(n, 1, |i, _| {
+            0.5 * x[(i, 4)] + rng.sample::<f32, _>(StandardNormal)
+        });
+        let z = x.transpose() * &y / (n as f32).sqrt();
+        let sampler = McmcSampler::new(McmcFitParams {
+            num_components: 2,
+            prior_var: 1e-4,
+            logit_var: 1.0,
+            num_samples: 200,
+            warmup: 100,
+            thin: 1,
+        });
+        let rss = RssParams {
+            max_rank: 10,
+            lambda: 0.1,
+            ldsc_intercept: false,
+        };
+        let fit = sampler.fit_block(&x, &z, &rss, 1).unwrap();
+        let effect = fit.posterior_mean[(4, 0)];
+        assert!(effect > 3.0, "posterior mean {effect}");
+        let top = (0..p).max_by(|&a, &b| fit.pip[(a, 0)].total_cmp(&fit.pip[(b, 0)]));
+        assert_eq!(top, Some(4));
+    }
+
+    #[test]
     fn missing_z_equal_a_fit_on_the_observed_variants() {
         let (n, p) = (200, 12);
         let mut rng = StdRng::seed_from_u64(3);
@@ -176,7 +208,6 @@ mod tests {
             num_samples: 60,
             warmup: 30,
             thin: 1,
-            estimate_effect_var: false,
         });
         let rss = RssParams {
             max_rank: 10,

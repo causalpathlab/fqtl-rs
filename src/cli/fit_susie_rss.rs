@@ -163,15 +163,6 @@ pub struct FitSusieRssArgs {
     )]
     pub logit_var: f32,
 
-    #[arg(
-        long,
-        help_heading = "MCMC",
-        help = "Sample the effect-size prior variance (inverse-gamma Gibbs step)",
-        long_help = "Sample the effect-size prior variance with a conjugate inverse-gamma\n\
-                     Gibbs step, prior InvGamma(0.01, 0.01). Otherwise it stays fixed."
-    )]
-    pub estimate_prior_var: bool,
-
     #[command(flatten)]
     pub rng: SeedArgs,
 
@@ -334,7 +325,6 @@ fn fit_mcmc(
         num_samples: args.num_mcmc_samples,
         warmup: args.warmup,
         thin: args.thin,
-        estimate_effect_var: args.estimate_prior_var,
     });
 
     let results = run_blocks(input, &fitter, run)?;
@@ -346,7 +336,6 @@ fn fit_mcmc(
         "num_mcmc_samples": args.num_mcmc_samples,
         "warmup": args.warmup,
         "thin": args.thin,
-        "estimate_prior_var": args.estimate_prior_var,
     });
     Ok((results, extra_params))
 }
