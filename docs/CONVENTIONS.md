@@ -65,23 +65,35 @@ existing code in line with them; new code follows them from the start.
   `jobs`) and the size and mtime of each input file; the shards of one run
   share it, and `merge` checks it.
 - A fit command with `--shard I/N` writes under `{out}.shard-I-of-N`, and its
-  files must merge by block: every table a fine-mapping command writes has a
-  `block` column, rows in block order.
-- Fine-mapping methods share one format:
-  - `{out}.results.bed.gz`: `#chr start end snp_id [trait] block pip cs
-    posterior_mean posterior_se z_marginal`, then method-specific columns.
+  files must merge by block: every table a fine-mapping command writes is
+  parquet with a `block` column, rows in block order, one row group per block
+  (`io::parquet::TableWriter` refuses anything else), so `merge` copies whole
+  row groups as they are on disk.
+- Tables record their format in the parquet metadata (`fqtl.format`,
+  `io::parquet::FORMAT_VERSION`); change a column's meaning or type, and
+  raise it. `merge` refuses tables of different formats.
+- Chromosome names have one form (`genomics::coordinates::canonical_chr`): no
+  `chr` prefix, `X`, `Y`, `XY` (pseudo-autosomal) and `MT`, with PLINK's
+  human codes 23–26 read as those. The `.bim` reader converts, every
+  comparison goes through it, and outputs carry it.
+- Fine-mapping methods share one format, parquet, one row group per LD
+  block, with bloom filters on `snp_id` and `trait`:
+  - `{out}.results.parquet`: `chr pos snp_id [trait] block pip cs
+    posterior_mean posterior_se z_marginal`, then method-specific columns
+    (`io::results::results_schema`).
+    - `pos` is the `.bim` position (1-based).
     - `pip` = 1 − Πₗ(1 − αₗⱼ).
     - `block` is the variant's LD block (its index in the run's block list).
-    - `cs` is the credible-set label (`L1`, `L2`, …, or `.`) within the
-      block, so (trait, block, cs) names a set; a variant in several sets
-      gets the one where its α is largest.
+    - `cs` is the number (1, 2, …) of the effect whose credible set holds the
+      variant, null for none, within the block, so (trait, block, cs) names
+      a set; a variant in several sets gets the one where its α is largest.
     - `posterior_mean` = Σₗ αₗⱼ bₗⱼ; `posterior_se` =
       √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − posterior_mean²). For SuSiE, bₗⱼ and sₗⱼ are
       effect l's posterior mean and sd; for NATTO, θⱼ and its IJ se from the
       round that selected effect l.
     - NATTO adds `theta theta_se`: the final round's unshrunk adjusted
       contrast and its IJ se.
-  - `{out}.credible_sets.tsv.gz`: `[trait] block cs snp_id alpha cum_alpha`,
+  - `{out}.credible_sets.parquet`: `[trait] block cs snp_id alpha cum_alpha`,
     one row per member in decreasing α; (trait, block, cs) names a set.
     SuSiE sets are at 95% coverage and dropped when their members' smallest
     absolute correlation is below 0.5 (susieR's purity filter); NATTO's are

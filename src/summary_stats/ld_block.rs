@@ -7,7 +7,7 @@ use rand::seq::index::sample;
 use rand::SeedableRng;
 
 use crate::genomics::annotations::{parse_ensembl_id, Gene, GeneId};
-use crate::genomics::coordinates::{chr_eq, chr_stripped};
+use crate::genomics::coordinates::{canonical_chr, chr_eq};
 use rustc_hash::FxHashMap as HashMap;
 
 /// An LD block: contiguous range of SNPs
@@ -450,7 +450,7 @@ pub fn assign_traits(
     // variants of each chromosome, sorted by position: (position, variant)
     let mut by_chr: HashMap<&str, Vec<(u64, usize)>> = HashMap::default();
     for (j, (chr, &pos)) in chromosomes.iter().zip(positions).enumerate() {
-        by_chr.entry(chr_stripped(chr)).or_default().push((pos, j));
+        by_chr.entry(canonical_chr(chr)).or_default().push((pos, j));
     }
     for v in by_chr.values_mut() {
         v.sort_unstable();
@@ -469,7 +469,7 @@ pub fn assign_traits(
             out.skipped.push((t, format!("no gene record for {name}")));
             continue;
         };
-        let Some(vars) = by_chr.get(chr_stripped(&gene.chromosome)) else {
+        let Some(vars) = by_chr.get(canonical_chr(&gene.chromosome)) else {
             out.skipped
                 .push((t, format!("no variant on chromosome {}", gene.chromosome)));
             continue;

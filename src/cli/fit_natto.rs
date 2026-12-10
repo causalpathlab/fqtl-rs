@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Args;
 use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
-use fqtl_rs::io::parquet::{write_table, Column};
+use fqtl_rs::io::parquet::{write_table_by_block, Column};
 use fqtl_rs::io::plink::BedReader;
 use fqtl_rs::io::results::{output_path, HISTORY_FILE};
 use fqtl_rs::linalg::dmatrix::subset_columns;
@@ -512,22 +512,23 @@ fn write_history(
             }
         }
     }
-    write_table(
+    write_table_by_block(
         path,
         &[
-            ("trait".into(), Column::Str(&trait_name)),
-            ("block".into(), Column::I32(&block)),
-            ("round".into(), Column::I32(&round)),
-            ("snp_id".into(), Column::Str(&snp_id)),
-            ("cut".into(), Column::I32(&cut)),
-            ("theta".into(), Column::F32(&theta)),
-            ("se".into(), Column::F32(&se)),
-            ("z".into(), Column::F32(&z)),
-            ("z_wald".into(), Column::F32(&z_wald)),
-            ("w_abf".into(), Column::F32(&weight)),
-            ("alpha".into(), Column::F32(&alpha)),
-            ("selectable".into(), Column::I32(&selectable)),
+            ("trait", Column::Str(&trait_name)),
+            ("block", Column::I32(&block)),
+            ("round", Column::I32(&round)),
+            ("snp_id", Column::Str(&snp_id)),
+            ("cut", Column::I32(&cut)),
+            ("theta", Column::F32(&theta)),
+            ("se", Column::F32(&se)),
+            ("z", Column::F32(&z)),
+            ("z_wald", Column::F32(&z_wald)),
+            ("w_abf", Column::F32(&weight)),
+            ("alpha", Column::F32(&alpha)),
+            ("selectable", Column::I32(&selectable)),
         ],
+        &["trait", "snp_id"],
     )?;
     info!("wrote {path}");
     Ok(())

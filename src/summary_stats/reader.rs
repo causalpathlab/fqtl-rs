@@ -7,7 +7,7 @@ use std::io::BufRead;
 use crate::io::text::open_buf_reader;
 
 use crate::genomics::alleles::{alleles_match, AlleleMatch};
-use crate::genomics::coordinates::chr_stripped;
+use crate::genomics::coordinates::canonical_chr;
 
 /// Column indices parsed from a sumstat header.
 struct SumstatColumns {
@@ -127,11 +127,11 @@ pub fn read_sumstat_zscores_with_n(
     let has_pos = ref_chromosomes.len() == m && ref_positions.len() == m;
     let has_alleles = ref_allele1.len() == m && ref_allele2.len() == m;
 
-    // Build chr+pos lookup: (chr_stripped, position) → ref index
+    // Build chr+pos lookup: (canonical_chr, position) → ref index
     let mut pos_to_idx: HashMap<(&str, u64), usize> = Default::default();
     if has_pos {
         for i in 0..m {
-            let key = (chr_stripped(&ref_chromosomes[i]), ref_positions[i]);
+            let key = (canonical_chr(&ref_chromosomes[i]), ref_positions[i]);
             pos_to_idx.entry(key).or_insert(i);
         }
     }
@@ -225,7 +225,7 @@ pub fn read_sumstat_zscores_with_n(
 
         // Match to reference panel: prefer chr+pos, fall back to snp_id
         let ref_idx = if has_pos {
-            let key = (chr_stripped(chr), pos);
+            let key = (canonical_chr(chr), pos);
             if let Some(&idx) = pos_to_idx.get(&key) {
                 n_matched_pos += 1;
                 Some(idx)

@@ -584,7 +584,7 @@ pub fn run_blocks<F: RssBlockFitter>(
     Ok(block_results)
 }
 
-/// Write `{output}.results.bed.gz` and `{output}.credible_sets.tsv.gz` for
+/// Write `{output}.results.parquet` and `{output}.credible_sets.parquet` for
 /// an RSS run; returns its summary (sizes, the median sample size, the LD
 /// rank and λ) for the parameters file.
 pub fn write_sumstat_output(
@@ -699,8 +699,8 @@ pub fn filter_individuals(geno: &mut GenotypeMatrix, indices: &[usize]) {
 }
 
 /// Result rows: one per variant and fitted trait of each block, labelled by
-/// trait name, by position and then trait (the order tabix needs; `results`
-/// are in block order).
+/// trait name, by position and then trait within each block (`results` are
+/// in block order), so a block's row group bounds its positions.
 fn variant_rows(
     results: &[(usize, BlockTraitFit)],
     blocks: &[LdBlock],
@@ -732,9 +732,9 @@ fn variant_rows(
     rows
 }
 
-/// Write a fine-mapping run's `{out}.results.bed.gz` (with `extra_columns`,
+/// Write a fine-mapping run's `{out}.results.parquet` (with `extra_columns`,
 /// the names of each result's [`BlockTraitFit::extra`]) and
-/// `{out}.credible_sets.tsv.gz`.
+/// `{out}.credible_sets.parquet`.
 pub fn write_fine_mapping(
     out: &str,
     results: &[(usize, BlockTraitFit)],

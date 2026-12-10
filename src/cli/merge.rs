@@ -9,10 +9,8 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use fqtl_rs::io::parquet::merge_tables_by_block as merge_parquet_by_block;
-use fqtl_rs::io::results::{
-    merge_tables_by_block, output_files, output_path, read_parameters, RUN_MARKERS,
-};
+use fqtl_rs::io::parquet::merge_tables_by_block;
+use fqtl_rs::io::results::{output_files, output_path, read_parameters, RUN_MARKERS};
 
 use super::common::Shard;
 
@@ -65,12 +63,7 @@ pub fn run(args: &MergeArgs) -> Result<Value> {
             .map(|s| output_path(&s.prefix, file))
             .collect();
         let merged_file = output_path(out, file);
-        let done = if file.ends_with(".parquet") {
-            merge_parquet_by_block(&inputs, &merged_file)
-        } else {
-            merge_tables_by_block(&inputs, &merged_file)
-        };
-        if let Err(e) = done {
+        if let Err(e) = merge_tables_by_block(&inputs, &merged_file) {
             // no partial run left behind
             for file in &files[..=k] {
                 let _ = std::fs::remove_file(output_path(out, file));
@@ -82,10 +75,10 @@ pub fn run(args: &MergeArgs) -> Result<Value> {
     Ok(merged)
 }
 
-/// The files the shards wrote, by name after the prefix (`results.bed.gz`),
-/// but for those every run has (parameters, MCP's log and replay script).
-/// Every shard must have the same ones, each a block-ordered table: gzipped
-/// text or parquet.
+/// The files the shards wrote, by name after the prefix
+/// (`results.parquet`), but for those every run has (parameters, MCP's log
+/// and replay script). Every shard must have the same ones, each a parquet
+/// table with one row group per block.
 fn shard_files(shards: &[ShardRun]) -> Result<Vec<String>> {
     let names = |prefix: &str| -> Result<BTreeSet<String>> {
         let base = Path::new(prefix)
@@ -119,12 +112,9 @@ fn shard_files(shards: &[ShardRun]) -> Result<Vec<String>> {
             );
         }
     }
-    if let Some(f) = files
-        .iter()
-        .find(|f| !f.ends_with(".gz") && !f.ends_with(".parquet"))
-    {
+    if let Some(f) = files.iter().find(|f| !f.ends_with(".parquet")) {
         bail!(
-            "{}.{f}: only gzipped text and parquet tables merge",
+            "{}.{f}: only parquet tables, one row group per block, merge",
             first.prefix
         );
     }

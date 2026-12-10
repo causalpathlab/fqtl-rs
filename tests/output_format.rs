@@ -1,8 +1,8 @@
 //! Every fine-mapping command writes the same results and credible-set
 //! format: NATTO and SuSiE on one simulated dataset.
 
-use flate2::read::MultiGzDecoder;
-use std::io::Read;
+use fqtl_rs::io::parquet::ColumnData::{OptI32, Str, I32, I64};
+use fqtl_rs::io::parquet::{read_table, ColumnData, Table};
 use std::process::Command;
 
 fn run(args: &[&str]) {
@@ -17,16 +17,19 @@ fn run(args: &[&str]) {
     );
 }
 
-fn lines(path: &str) -> Vec<String> {
-    let mut text = String::new();
-    MultiGzDecoder::new(std::fs::File::open(path).unwrap())
-        .read_to_string(&mut text)
-        .unwrap();
-    text.lines().map(str::to_owned).collect()
+/// A parquet table's column names, joined by tabs.
+fn header(table: &Table) -> String {
+    let names: Vec<&str> = table.iter().map(|(n, _)| n.as_ref()).collect();
+    names.join("\t")
+}
+
+/// The column `name` of `table`.
+fn column<'a>(table: &'a Table, name: &str) -> &'a ColumnData {
+    &table.iter().find(|(n, _)| n.as_ref() == name).unwrap().1
 }
 
 const SHARED: &str =
-    "#chr\tstart\tend\tsnp_id\ttrait\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal";
+    "chr\tpos\tsnp_id\ttrait\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal";
 
 #[test]
 fn natto_and_susie_share_the_output_format() {
@@ -60,37 +63,50 @@ fn natto_and_susie_share_the_output_format() {
     fit(&["fit-natto"], "natto");
     fit(&["fit-susie", "--chromosome", "1"], "susie");
 
-    let natto = lines(&p("natto.results.bed.gz"));
-    let susie = lines(&p("susie.results.bed.gz"));
-    assert_eq!(susie[0], SHARED);
-    assert_eq!(natto[0], format!("{SHARED}\ttheta\ttheta_se"));
-    // every cs is `.` or `L<n>`, and each labelled variant is in the set file
-    for (rows, out) in [(&natto, "natto"), (&susie, "susie")] {
-        let sets = lines(&p(&format!("{out}.credible_sets.tsv.gz")));
-        assert_eq!(sets[0], "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha");
-        // (block, cs, snp_id) of every member
-        let members: Vec<(String, String, String)> = sets[1..]
-            .iter()
-            .map(|l| {
-                let f: Vec<&str> = l.split('\t').collect();
-                (f[1].to_owned(), f[2].to_owned(), f[3].to_owned())
-            })
+    let natto = read_table(&p("natto.results.parquet")).unwrap();
+    let susie = read_table(&p("susie.results.parquet")).unwrap();
+    assert_eq!(header(&susie), SHARED);
+    assert_eq!(header(&natto), format!("{SHARED}\ttheta\ttheta_se"));
+    // every cs is null or an effect's number, and each variant in a set is
+    // in the set file
+    for (results, out) in [(&natto, "natto"), (&susie, "susie")] {
+        let sets = read_table(&p(&format!("{out}.credible_sets.parquet"))).unwrap();
+        assert_eq!(header(&sets), "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha");
+        let (I32(set_block), I32(set_cs), Str(set_snp)) = (
+            column(&sets, "block"),
+            column(&sets, "cs"),
+            column(&sets, "snp_id"),
+        ) else {
+            panic!("{out}: credible-set column types");
+        };
+        let members: Vec<(i32, i32, &str)> = (0..set_snp.len())
+            .map(|i| (set_block[i], set_cs[i], &*set_snp[i]))
             .collect();
-        let mut labelled = 0;
-        for row in &rows[1..] {
-            let f: Vec<&str> = row.split('\t').collect();
-            let (block, cs) = (f[5], f[7]);
-            assert!(
-                cs == "." || (cs.starts_with('L') && cs[1..].parse::<usize>().is_ok()),
-                "{out}: cs '{cs}'"
-            );
-            if cs != "." {
-                labelled += 1;
-                let key = (block.to_owned(), cs.to_owned(), f[3].to_owned());
-                assert!(members.contains(&key), "{out}: {row}");
+        let (I32(block), OptI32(cs), Str(snp), Str(chr), I64(pos)) = (
+            column(results, "block"),
+            column(results, "cs"),
+            column(results, "snp_id"),
+            column(results, "chr"),
+            column(results, "pos"),
+        ) else {
+            panic!("{out}: results column types");
+        };
+        assert!(chr.iter().all(|c| &**c == "1"), "{out}: chr");
+        assert!(pos.iter().all(|&p| p > 0), "{out}: pos is 1-based");
+        let mut in_sets = 0;
+        for i in 0..snp.len() {
+            if let Some(cs) = cs[i] {
+                assert!(cs >= 1, "{out}: cs {cs}");
+                in_sets += 1;
+                assert!(
+                    members.contains(&(block[i], cs, &*snp[i])),
+                    "{out}: {} in set {cs} of block {} is not in the set file",
+                    snp[i],
+                    block[i]
+                );
             }
         }
-        assert!(labelled > 0, "{out}: no credible set");
+        assert!(in_sets > 0, "{out}: no credible set");
     }
 
     // every command writes {out}.parameters.json: command, version, and its

@@ -1,15 +1,30 @@
-//! Chromosome-name matching and strand.
+//! Chromosome names and strand.
 
-/// Compare chromosome names ignoring optional "chr" prefix.
-///
-/// Handles mixed conventions (e.g., "chr1" vs "1", "chrX" vs "X").
-pub fn chr_eq(a: &str, b: &str) -> bool {
-    chr_stripped(a) == chr_stripped(b)
+/// A chromosome's name in fqtl's one form, whatever the convention it came
+/// in: no `chr` prefix (any case), and PLINK's human numeric codes and other
+/// spellings of the sex chromosomes and mitochondria by name:
+/// `23`/`x` → `X`, `24`/`y` → `Y`, `25`/`xy` → `XY` (the pseudo-autosomal
+/// regions), `26`/`M`/`m`/`mt` → `MT`. Every reader of chromosome names
+/// matches through this, and genotypes carry it, so outputs name each
+/// chromosome one way.
+pub fn canonical_chr(s: &str) -> &str {
+    let name = match s.get(..3) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("chr") => &s[3..],
+        _ => s,
+    };
+    match name {
+        "23" | "x" => "X",
+        "24" | "y" => "Y",
+        "25" | "xy" | "Xy" | "xY" => "XY",
+        "26" | "M" | "m" | "mt" | "Mt" | "mT" => "MT",
+        _ => name,
+    }
 }
 
-/// Strip the "chr" prefix from a chromosome name for use as a lookup key.
-pub fn chr_stripped(s: &str) -> &str {
-    s.strip_prefix("chr").unwrap_or(s)
+/// Whether two chromosome names name the same chromosome, whatever their
+/// conventions (`chr1` and `1`, `chrX` and `23`): see [`canonical_chr`].
+pub fn chr_eq(a: &str, b: &str) -> bool {
+    canonical_chr(a) == canonical_chr(b)
 }
 
 /// Strand of a gene or feature: `+` (forward) or `-` (backward).
@@ -62,6 +77,25 @@ mod tests {
         assert!(chr_eq("X", "chrX"));
         assert!(chr_eq("chrMT", "MT"));
         assert!(chr_eq("MT", "chrMT"));
+    }
+
+    #[test]
+    fn plink_codes_and_spellings_are_one_name() {
+        for (names, canonical) in [
+            (&["X", "x", "chrX", "CHRX", "23", "chr23"][..], "X"),
+            (&["Y", "y", "chrY", "24"][..], "Y"),
+            (&["XY", "xy", "chrXY", "25"][..], "XY"),
+            (&["MT", "M", "m", "chrM", "chrMT", "26"][..], "MT"),
+            (&["1", "chr1", "Chr1"][..], "1"),
+            (&["22", "chr22"][..], "22"),
+        ] {
+            for &n in names {
+                assert_eq!(canonical_chr(n), canonical, "{n}");
+            }
+        }
+        assert!(chr_eq("chrX", "23"));
+        assert!(!chr_eq("X", "XY"));
+        assert!(!chr_eq("2", "23"));
     }
 
     #[test]
