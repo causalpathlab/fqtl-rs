@@ -406,7 +406,7 @@ fn run_gaussian_susie(ctx: RegressionContext) -> Result<()> {
         x,
         GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
         config.clone(),
-    );
+    )?;
     let model_var = GaussianRegressionSgvb::new(
         vb.pp("var"),
         x_var,
@@ -531,7 +531,7 @@ fn run_poisson_susie(ctx: RegressionContext) -> Result<()> {
         x,
         GaussianPrior::new(vb.pp("prior"), 1.0)?,
         config.clone(),
-    );
+    )?;
     let likelihood = PoissonLikelihood::new(y);
 
     // Create optimizer AFTER models are created so varmap contains all variables
@@ -661,7 +661,7 @@ fn run_negbin_susie(ctx: RegressionContext) -> Result<()> {
         x,
         GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
         config.clone(),
-    );
+    )?;
     let model_disp = GaussianRegressionSgvb::new(
         vb.pp("disp"),
         x_var,

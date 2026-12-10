@@ -26,6 +26,25 @@ pub trait VariationalDistribution {
     /// # Returns
     /// Variance tensor, shape (p, k)
     fn var(&self) -> Result<Tensor>;
+
+    /// The moments of η = Xθ for the design `x` (n, p), whose elementwise
+    /// square is `x_sq`, and KL(q || prior). Each q works these out from its
+    /// own form: treating θ as Gaussian with `mean` and `var` is exact only
+    /// for a mean-field Gaussian q.
+    fn local_reparam(
+        &self,
+        x: &Tensor,
+        x_sq: &Tensor,
+        prior: &dyn AnalyticalKL,
+    ) -> Result<LocalReparamMoments>;
+}
+
+/// What the local reparameterization trick needs from q: η = Xθ's mean and
+/// variance, each (n, k), and KL(q || prior), a scalar.
+pub struct LocalReparamMoments {
+    pub eta_mean: Tensor,
+    pub eta_var: Tensor,
+    pub kl: Tensor,
 }
 
 /// Prior distribution trait.
@@ -44,15 +63,9 @@ pub trait Prior {
 ///
 /// Used by the local reparameterization trick to avoid sampling in p-space.
 pub trait AnalyticalKL {
-    /// KL(N(mean, var) || prior) of each element, shape (p, k) like `mean` and
-    /// `var` (the variational mean and variance).
+    /// KL(N(mean, var) || prior) of each element, the shape of `mean` and `var`
+    /// (the variational mean and variance), over which the prior broadcasts.
     fn kl_elements(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor>;
-
-    /// KL(N(mean, diag(var)) || prior), summed over all (p, k) elements: a
-    /// scalar tensor.
-    fn kl_from_gaussian(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
-        self.kl_elements(mean, var)?.sum_all()
-    }
 }
 
 /// Trait for models that support local reparameterization sampling.

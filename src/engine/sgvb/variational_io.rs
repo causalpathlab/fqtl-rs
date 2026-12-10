@@ -177,7 +177,7 @@ impl VariationalOutput for super::SusieVar {
         row_names: (Option<&[Box<str>]>, Option<&str>),
         column_names: (Option<&[Box<str>]>, Option<&str>),
     ) -> Result<()> {
-        let mean = self.theta_mean()?;
+        let mean = VariationalDistribution::mean(self)?;
         let std = VariationalDistribution::var(self)?.sqrt()?;
         let pip = self.pip()?;
 
