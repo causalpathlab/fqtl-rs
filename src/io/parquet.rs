@@ -264,8 +264,10 @@ impl ColumnData {
     }
 }
 
-/// A file written as `{path}.tmp` and renamed to `path` by [`Staged::commit`],
-/// so no reader sees it half written; removed if dropped before.
+/// A file written as a hidden `.{name}.tmp` beside `path` and renamed to
+/// `path` by [`Staged::commit`], so no reader sees it half written, and a
+/// run killed mid-write leaves nothing under its prefix; removed if dropped
+/// before.
 struct Staged {
     path: String,
     tmp: String,
@@ -275,7 +277,15 @@ struct Staged {
 impl Staged {
     fn create(path: &str) -> anyhow::Result<(Self, File)> {
         use anyhow::Context;
-        let tmp = format!("{path}.tmp");
+        let p = std::path::Path::new(path);
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .with_context(|| format!("{path} names no file"))?;
+        let tmp = p
+            .with_file_name(format!(".{name}.tmp"))
+            .to_string_lossy()
+            .into_owned();
         let file = File::create(&tmp).with_context(|| format!("creating {tmp}"))?;
         let staged = Self {
             path: path.to_owned(),
@@ -395,6 +405,12 @@ impl TableWriter {
             );
             props = props.set_column_bloom_filter_enabled(ColumnPath::from(name), true);
         }
+        anyhow::ensure!(
+            schema
+                .iter()
+                .all(|&(n, t)| n != "block" || t == ColumnType::I32),
+            "{path}: the block column must be INT32"
+        );
         let (staged, file) = Staged::create(path)?;
         Ok(Self {
             path: path.to_owned(),
@@ -479,13 +495,24 @@ fn open_table(path: &str) -> anyhow::Result<SerializedFileReader<File>> {
     SerializedFileReader::new(file).with_context(|| format!("reading {path}"))
 }
 
+/// A column of a table being read.
+struct Leaf {
+    /// its index among the schema's leaves
+    index: usize,
+    name: Box<str>,
+    ty: ColumnType,
+    /// OPTIONAL, as pandas, polars and arrow write every column: read as
+    /// [`ColumnType::OptI32`] if INT32, else an error only if a value is null
+    nullable: bool,
+}
+
 /// The table's columns named in `select`, in that order (an error if one is
-/// missing), or all of them in the file's order: (leaf index, name, type).
+/// missing), or all of them in the file's order.
 fn table_columns(
     reader: &SerializedFileReader<File>,
     path: &str,
     select: Option<&[&str]>,
-) -> anyhow::Result<Vec<(usize, Box<str>, ColumnType)>> {
+) -> anyhow::Result<Vec<Leaf>> {
     use anyhow::{bail, ensure};
     let meta = reader.metadata().file_metadata();
     ensure!(
@@ -493,25 +520,30 @@ fn table_columns(
         "{path}: a nested column; only flat tables are read"
     );
     let leaves = meta.schema_descr().columns();
-    let typed = |k: usize| -> anyhow::Result<(usize, Box<str>, ColumnType)> {
-        let c = &leaves[k];
-        let ty = match (c.physical_type(), c.max_def_level()) {
-            (ParquetType::BYTE_ARRAY, 0) => ColumnType::Str,
-            (ParquetType::FLOAT, 0) => ColumnType::F32,
-            (ParquetType::INT32, 0) => ColumnType::I32,
-            (ParquetType::INT64, 0) => ColumnType::I64,
-            (ParquetType::INT32, 1) => ColumnType::OptI32,
-            (t, 0) => bail!("{path}: column {} is {t}", c.name()),
-            (t, _) => bail!("{path}: column {} is a nullable {t}", c.name()),
+    let leaf = |index: usize| -> anyhow::Result<Leaf> {
+        let c = &leaves[index];
+        let nullable = c.max_def_level() > 0;
+        let ty = match c.physical_type() {
+            ParquetType::BYTE_ARRAY => ColumnType::Str,
+            ParquetType::FLOAT => ColumnType::F32,
+            ParquetType::INT32 if nullable => ColumnType::OptI32,
+            ParquetType::INT32 => ColumnType::I32,
+            ParquetType::INT64 => ColumnType::I64,
+            t => bail!("{path}: column {} is {t}", c.name()),
         };
-        Ok((k, c.name().into(), ty))
+        Ok(Leaf {
+            index,
+            name: c.name().into(),
+            ty,
+            nullable,
+        })
     };
     match select {
-        None => (0..leaves.len()).map(typed).collect(),
+        None => (0..leaves.len()).map(leaf).collect(),
         Some(names) => names
             .iter()
             .map(|&name| match leaves.iter().position(|c| c.name() == name) {
-                Some(k) => typed(k),
+                Some(k) => leaf(k),
                 None => bail!("{path}: no {name} column"),
             })
             .collect(),
@@ -544,7 +576,7 @@ fn read_row_group(
     reader: &SerializedFileReader<File>,
     path: &str,
     index: usize,
-    columns: &[(usize, Box<str>, ColumnType)],
+    columns: &[Leaf],
 ) -> anyhow::Result<Table> {
     use anyhow::Context;
     use parquet::column::reader::ColumnReader as R;
@@ -552,11 +584,14 @@ fn read_row_group(
     let num_rows = usize::try_from(group.metadata().num_rows())?;
     columns
         .iter()
-        .map(|(leaf, name, ty)| {
-            let context = || format!("{path}: row group {index}, column {name}");
-            let data = match (ty, group.get_column_reader(*leaf).with_context(context)?) {
+        .map(|leaf| {
+            let context = || format!("{path}: row group {index}, column {}", leaf.name);
+            let mut defined = Vec::new();
+            let levels = leaf.nullable.then_some(&mut defined);
+            let column = group.get_column_reader(leaf.index).with_context(context)?;
+            let data = match (leaf.ty, column) {
                 (ColumnType::Str, R::ByteArrayColumnReader(r)) => ColumnData::Str(
-                    read_chunk(r, num_rows, None)
+                    read_chunk(r, num_rows, levels)
                         .with_context(context)?
                         .iter()
                         .map(|b| b.as_utf8().map(Into::into))
@@ -564,17 +599,16 @@ fn read_row_group(
                         .with_context(context)?,
                 ),
                 (ColumnType::F32, R::FloatColumnReader(r)) => {
-                    ColumnData::F32(read_chunk(r, num_rows, None).with_context(context)?)
+                    ColumnData::F32(read_chunk(r, num_rows, levels).with_context(context)?)
                 }
                 (ColumnType::I32, R::Int32ColumnReader(r)) => {
-                    ColumnData::I32(read_chunk(r, num_rows, None).with_context(context)?)
+                    ColumnData::I32(read_chunk(r, num_rows, levels).with_context(context)?)
                 }
                 (ColumnType::I64, R::Int64ColumnReader(r)) => {
-                    ColumnData::I64(read_chunk(r, num_rows, None).with_context(context)?)
+                    ColumnData::I64(read_chunk(r, num_rows, levels).with_context(context)?)
                 }
                 (ColumnType::OptI32, R::Int32ColumnReader(r)) => {
-                    let mut defined = Vec::with_capacity(num_rows);
-                    let mut values = read_chunk(r, num_rows, Some(&mut defined))
+                    let mut values = read_chunk(r, num_rows, levels)
                         .with_context(context)?
                         .into_iter();
                     ColumnData::OptI32(
@@ -584,9 +618,11 @@ fn read_row_group(
                             .collect(),
                     )
                 }
-                _ => anyhow::bail!("{}: not a {ty:?} column", context()),
+                (ty, _) => anyhow::bail!("{}: not a {ty:?} column", context()),
             };
-            Ok((name.clone(), data))
+            // a null is read only into a nullable integer
+            anyhow::ensure!(data.len() == num_rows, "{}: has nulls", context());
+            Ok((leaf.name.clone(), data))
         })
         .collect()
 }
@@ -623,7 +659,7 @@ pub fn read_table(path: &str) -> anyhow::Result<Table> {
         };
         table = columns
             .into_iter()
-            .map(|(_, n, ty)| (n, empty(ty)))
+            .map(|leaf| (leaf.name, empty(leaf.ty)))
             .collect();
     }
     Ok(table)
@@ -643,6 +679,27 @@ pub fn for_each_row_group(
         f(read_row_group(&reader, path, g, &columns)?)?;
     }
     Ok(())
+}
+
+/// An error unless a table's key-value metadata `kv` name this fqtl's
+/// [`FORMAT_VERSION`].
+fn check_format(path: &str, kv: Option<&Vec<KeyValue>>) -> anyhow::Result<()> {
+    let format = kv
+        .and_then(|kv| kv.iter().find(|k| k.key == FORMAT_KEY))
+        .and_then(|k| k.value.as_deref());
+    match format {
+        Some(FORMAT_VERSION) => Ok(()),
+        Some(v) => anyhow::bail!(
+            "{path}: written in fqtl's table format {v}; this fqtl reads format {FORMAT_VERSION}"
+        ),
+        None => anyhow::bail!("{path}: not a table fqtl wrote (no {FORMAT_KEY} in its metadata)"),
+    }
+}
+
+/// An error unless the table at `path` is in this fqtl's [`FORMAT_VERSION`].
+pub fn ensure_format(path: &str) -> anyhow::Result<()> {
+    let reader = open_table(path)?;
+    check_format(path, reader.metadata().file_metadata().key_value_metadata())
 }
 
 /// The block of a row group a [`TableWriter`] wrote, from its INT32 column
@@ -691,6 +748,7 @@ pub fn merge_tables_by_block(inputs: &[String], output: &str) -> anyhow::Result<
     };
     let schema = first.file_metadata().schema();
     let key_values = first.file_metadata().key_value_metadata();
+    check_format(&inputs[0], key_values)?;
     for (path, (_, meta)) in inputs.iter().zip(&tables) {
         ensure!(
             meta.file_metadata().schema() == schema,
@@ -774,8 +832,9 @@ mod tests {
     use super::*;
 
     /// A table of one INT32 `block` column, written by parquet itself in
-    /// `codec`, a row group per entry of `groups`, whatever its blocks.
-    fn write_raw(path: &str, codec: Compression, groups: &[&[i32]]) {
+    /// `codec`, a row group per entry of `groups`, whatever its blocks, in
+    /// fqtl's table `format` if given.
+    fn write_raw(path: &str, codec: Compression, groups: &[&[i32]], format: Option<&str>) {
         let field = SchemaType::primitive_type_builder("block", ParquetType::INT32)
             .with_repetition(parquet::basic::Repetition::REQUIRED)
             .build()
@@ -786,7 +845,13 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let props = Arc::new(WriterProperties::builder().set_compression(codec).build());
+        let kv = format.map(|f| vec![KeyValue::new(FORMAT_KEY.to_owned(), f.to_owned())]);
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_compression(codec)
+                .set_key_value_metadata(kv)
+                .build(),
+        );
         let mut fw = SerializedFileWriter::new(File::create(path).unwrap(), schema, props).unwrap();
         for blocks in groups {
             let mut rg = fw.next_row_group().unwrap();
@@ -815,10 +880,72 @@ mod tests {
         ] {
             let path = dir.path().join(format!("{codec}.parquet"));
             let path = path.to_str().unwrap();
-            write_raw(path, codec, &[&[1, 2], &[3]]);
+            write_raw(path, codec, &[&[1, 2], &[3]], None);
             let table = read_table(path).unwrap_or_else(|e| panic!("{codec}: {e:#}"));
             assert_eq!(table[0].1, ColumnData::I32(vec![1, 2, 3]), "{codec}");
         }
+    }
+
+    /// pandas, polars and arrow write every column OPTIONAL: such a column
+    /// reads as required unless a value is null (a nullable INT32 reads as
+    /// one).
+    #[test]
+    fn optional_columns_of_other_writers_read() {
+        use parquet::basic::Repetition;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet").to_str().unwrap().to_owned();
+        let field = |name: &str, ty| {
+            Arc::new(
+                SchemaType::primitive_type_builder(name, ty)
+                    .with_repetition(Repetition::OPTIONAL)
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let schema = Arc::new(
+            SchemaType::group_type_builder("t")
+                .with_fields(vec![
+                    field("v", ParquetType::FLOAT),
+                    field("w", ParquetType::FLOAT),
+                    field("k", ParquetType::INT32),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let props = Arc::new(WriterProperties::builder().build());
+        let mut fw =
+            SerializedFileWriter::new(File::create(&path).unwrap(), schema, props).unwrap();
+        let mut rg = fw.next_row_group().unwrap();
+        for (values, defined) in [(&[1.5f32, 2.5][..], [1, 1]), (&[3.5][..], [1, 0])] {
+            let mut c = rg.next_column().unwrap().unwrap();
+            c.typed::<FloatType>()
+                .write_batch(values, Some(&defined), None)
+                .unwrap();
+            c.close().unwrap();
+        }
+        let mut c = rg.next_column().unwrap().unwrap();
+        c.typed::<Int32Type>()
+            .write_batch(&[7], Some(&[0, 1]), None)
+            .unwrap();
+        c.close().unwrap();
+        rg.close().unwrap();
+        fw.close().unwrap();
+
+        let mut seen = vec![];
+        for_each_row_group(&path, &["v", "k"], |g| {
+            seen = g.into_iter().map(|(_, d)| d).collect();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                ColumnData::F32(vec![1.5, 2.5]),
+                ColumnData::OptI32(vec![None, Some(7)])
+            ]
+        );
+        let err = read_table(&path).unwrap_err();
+        assert!(err.to_string().contains("column w: has nulls"), "{err}");
     }
 
     #[test]
@@ -977,8 +1104,21 @@ mod tests {
         assert!(err.to_string().contains("block 3 is in both"), "{err}");
 
         // a row group of several blocks cannot be merged by block
-        write_raw(&p("e"), Compression::SNAPPY, &[&[1, 4]]);
+        write_raw(
+            &p("e"),
+            Compression::SNAPPY,
+            &[&[1, 4]],
+            Some(FORMAT_VERSION),
+        );
         let err = merge_tables_by_block(&[p("e")], &p("m3")).unwrap_err();
         assert!(format!("{err:#}").contains("blocks 1 to 4"), "{err:#}");
+
+        // only tables of this fqtl's format merge
+        write_raw(&p("f"), Compression::SNAPPY, &[&[1]], None);
+        let err = merge_tables_by_block(&[p("f")], &p("m4")).unwrap_err();
+        assert!(err.to_string().contains("not a table fqtl wrote"), "{err}");
+        write_raw(&p("g"), Compression::SNAPPY, &[&[1]], Some("0"));
+        let err = merge_tables_by_block(&[p("g")], &p("m5")).unwrap_err();
+        assert!(err.to_string().contains("table format 0"), "{err}");
     }
 }

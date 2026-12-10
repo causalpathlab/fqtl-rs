@@ -2,8 +2,8 @@
 //! read from its output files.
 
 use anyhow::{bail, Result};
-use fqtl_rs::io::parquet::for_each_row_group;
 use fqtl_rs::io::parquet::ColumnData::{OptI32, Str, F32, I32};
+use fqtl_rs::io::parquet::{ensure_format, for_each_row_group};
 use fqtl_rs::io::results::{
     output_files, output_path, read_parameters, CREDIBLE_SETS_FILE, RESULTS_FILE,
 };
@@ -30,7 +30,9 @@ pub fn summarize(out: &str) -> Result<Value> {
         }
         return Ok(summary); // not a fine-mapping run
     }
+    ensure_format(&results_file)?;
     let (sets, num_sets) = if Path::new(&sets_file).is_file() {
+        ensure_format(&sets_file)?;
         read_sets(&sets_file)?
     } else {
         (vec![], 0)
@@ -95,7 +97,8 @@ fn read_sets(path: &str) -> Result<(Vec<Set>, usize)> {
             bail!("{path}: columns {names:?} are not of the credible sets' types");
         };
         for i in 0..snps.len() {
-            if key.as_ref() != Some(&(traits[i].clone(), blocks[i], cs[i])) {
+            let this = (&*traits[i], blocks[i], cs[i]);
+            if key.as_ref().map(|(t, b, c)| (&**t, *b, *c)) != Some(this) {
                 count += 1;
                 key = Some((traits[i].clone(), blocks[i], cs[i]));
                 if count <= MAX_SETS {
