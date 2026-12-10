@@ -3,7 +3,8 @@ use candle_nn::VarBuilder;
 
 use super::loss::{antithetic_epsilon, SgvbParams};
 use super::traits::{
-    AnalyticalKL, LocalReparamModel, LocalReparamSample, Prior, VariationalDistribution,
+    AnalyticalKL, LocalReparamModel, LocalReparamMoments, LocalReparamSample, Prior,
+    VariationalDistribution,
 };
 use super::variational_gaussian::GaussianVar;
 
@@ -19,6 +20,8 @@ pub struct RegressionSgvb<V, P> {
     pub prior: P,
     /// Design matrix X: (n, p)
     pub x_design: Tensor,
+    /// X ⊙ X, for the variance of η
+    x_sq: Tensor,
     /// SGVB configuration
     pub config: SgvbParams,
 }
@@ -36,13 +39,14 @@ impl<V: VariationalDistribution, P: Prior> RegressionSgvb<V, P> {
         x_design: Tensor,
         prior: P,
         config: SgvbParams,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             variational,
             prior,
+            x_sq: x_design.sqr()?,
             x_design,
             config,
-        }
+        })
     }
 
     /// Compute the posterior mean prediction η = X @ μ_θ
@@ -66,23 +70,21 @@ impl<V: VariationalDistribution, P: Prior + AnalyticalKL> RegressionSgvb<V, P> {
     /// Sample in n-space using the local reparameterization trick.
     ///
     /// Instead of sampling θ (p-dimensional) and computing η = Xθ,
-    /// we directly sample η in n-space:
-    ///   E[η] = X @ E[θ],  V[η] = (X⊙X) @ V[θ]
+    /// we directly sample η in n-space, from its moments under q
+    /// ([`VariationalDistribution::local_reparam`]):
     ///   η = E[η] + √V[η] ⊙ ε,  ε ~ N(0, I)
     ///
     /// Uses antithetic sampling by default: pairs each ε with −ε so the
     /// empirical mean of noise is exactly zero. This strictly reduces
     /// variance of the MC log-likelihood estimate with no hyperparameters.
     pub fn forward(&self, num_samples: usize) -> Result<LocalReparamSample> {
-        let theta_mean = self.variational.mean()?; // (p, k)
-        let theta_var = self.variational.var()?; // (p, k)
-
-        // E[η] = X @ E[θ]
-        let eta_mean = self.x_design.matmul(&theta_mean)?; // (n, k)
-
-        // V[η] = (X⊙X) @ V[θ]
-        let x_sq = self.x_design.sqr()?; // (n, p)
-        let eta_var = x_sq.matmul(&theta_var)?; // (n, k)
+        let LocalReparamMoments {
+            eta_mean,
+            eta_var,
+            kl,
+        } = self
+            .variational
+            .local_reparam(&self.x_design, &self.x_sq, &self.prior)?;
 
         let (n, k) = eta_mean.dims2()?;
         let device = eta_mean.device();
@@ -95,9 +97,6 @@ impl<V: VariationalDistribution, P: Prior + AnalyticalKL> RegressionSgvb<V, P> {
         let eta = eta_mean
             .unsqueeze(0)?
             .broadcast_add(&epsilon.broadcast_mul(&eta_std.unsqueeze(0)?)?)?; // (S, n, k)
-
-        // Analytical KL on aggregate marginal moments
-        let kl = self.prior.kl_from_gaussian(&theta_mean, &theta_var)?;
 
         Ok(LocalReparamSample { eta, kl })
     }
@@ -132,7 +131,7 @@ impl<P: Prior> GaussianRegressionSgvb<P> {
     ) -> Result<Self> {
         let p = x_design.dim(1)?;
         let variational = GaussianVar::new(vb, p, k)?;
-        Ok(Self::from_variational(variational, x_design, prior, config))
+        Self::from_variational(variational, x_design, prior, config)
     }
 
     /// Get the variational standard deviation of coefficients σ_θ
@@ -295,7 +294,7 @@ mod tests {
         let prior = GaussianPrior::new(vb.pp("prior"), 1.0)?;
         let config = SgvbParams::default();
 
-        let model = RegressionSgvb::from_variational(susie, x, prior, config);
+        let model = RegressionSgvb::from_variational(susie, x, prior, config)?;
 
         // Check shapes
         assert_eq!(model.coef_mean()?.dims(), &[p, k]);
@@ -337,7 +336,7 @@ mod tests {
         let prior = GaussianPrior::new(vb.pp("prior"), 1.0)?;
         let config = SgvbParams::new(50);
 
-        let model = RegressionSgvb::from_variational(susie, x, prior, config);
+        let model = RegressionSgvb::from_variational(susie, x, prior, config)?;
 
         let mut optimizer = candle_nn::AdamW::new_lr(varmap.all_vars(), 0.05)?;
 
