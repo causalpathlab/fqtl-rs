@@ -18,6 +18,7 @@ use fqtl_rs::summary_stats::pipeline::{
 use fqtl_rs::summary_stats::rss::observed_groups;
 use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
+use fqtl_rs::susie::cavi::CaviSusieParams;
 use fqtl_rs::susie::fit_block_cavi;
 use std::borrow::Cow;
 
@@ -115,11 +116,14 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
     let per_block = &assigned.per_block;
 
     // ── fit ─────────────────────────────────────────────────────────────
-    let prior_vars = args.model.prior_vars()?;
+    let prior_var = args
+        .model
+        .prior_var
+        .map_or(CaviSusieParams::default().prior_variance, f64::from);
     let num_jobs = args.run.num_jobs();
     info!(
-        "CAVI: L={}, prior_vars={:?}, jobs: {}",
-        args.model.num_components, prior_vars, num_jobs
+        "CAVI: L={}, prior_var={}, jobs: {}",
+        args.model.num_components, prior_var, num_jobs
     );
     // a skipped (under 10 variants) or failed block: zero results, but its
     // marginal z-scores are still reported
@@ -155,7 +159,7 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
                 args.model.num_components,
                 args.num_iterations,
                 args.tol,
-                &prior_vars,
+                prior_var,
             )?;
             Ok(BlockTraitFit::new(traits.clone(), fit, z))
         },
@@ -171,7 +175,7 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
             "command": "fit-susie",
             "algorithm": "cavi",
             "num_components": args.model.num_components,
-            "prior_vars": prior_vars,
+            "prior_var": prior_var,
             "num_iterations": args.num_iterations,
             "tol": args.tol,
             "num_individuals": n,

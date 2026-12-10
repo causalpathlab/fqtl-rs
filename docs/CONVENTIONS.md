@@ -25,7 +25,7 @@ existing code in line with them; new code follows them from the start.
 | Settings types | `*Params` in the library; `*Args` only for clap structs in the binary. Results are `*Result`. |
 | Acronyms | Written as words: `SgvbParams`, `RssSvd`, `LdBlock`, `CaviSusieParams`, `McmcParams`. |
 | Fields | Counts `num_*`; variances `*_var`; `max_iter`, `tol`, `learning_rate`, `num_mc_samples`, `seed`. |
-| Functions | `read_*` / `write_*` for files, `parse_*` for strings, `simulate_*` for a public simulator, `sample_*` for one random draw, `fit_*` for estimators, `estimate_*` for a statistical estimate that is not a model fit (LD blocks, LDSC intercept, prior variances), `compute_*` for deterministic values. |
+| Functions | `read_*` / `write_*` for files, `parse_*` for strings, `simulate_*` for a public simulator, `sample_*` for one random draw, `fit_*` for estimators, `estimate_*` for a statistical estimate that is not a model fit (LD blocks, LDSC intercept, a prior variance), `compute_*` for deterministic values. |
 
 ## Command line
 

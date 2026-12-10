@@ -134,17 +134,13 @@ pub struct RssParams {
     pub ldsc_intercept: bool,
 }
 
-/// Build an adaptive prior_var grid centered on `h2 / num_components`.
+/// Prior variance of one effect: `h2 / num_components`, at least 0.01.
 ///
-/// When `n` is provided (RSS mode), the grid is scaled by `n` to convert
-/// from per-SD variance to z-score-scale variance.
-pub fn adaptive_prior_grid(h2_estimate: f32, num_components: usize, n: Option<u64>) -> Vec<f32> {
-    let center = (h2_estimate / num_components as f32).max(0.01);
-    let scale = n.unwrap_or(1) as f32;
-    let multipliers = [0.1, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0];
-    let mut grid: Vec<f32> = multipliers.iter().map(|&m| center * scale * m).collect();
-    grid.iter_mut().for_each(|v| *v = v.clamp(0.001, 1e6));
-    grid
+/// When `n` is provided (RSS mode), it is scaled by `n` to convert from
+/// per-SD variance to z-score-scale variance.
+pub fn adaptive_prior_var(h2_estimate: f32, num_components: usize, n: Option<u64>) -> f32 {
+    let per_effect = (h2_estimate / num_components as f32).max(0.01);
+    (per_effect * n.unwrap_or(1) as f32).clamp(0.001, 1e6)
 }
 
 // ── Settings ────────────────────────────────────────────────────────────────
@@ -389,18 +385,6 @@ pub fn select_ld_blocks(geno: &GenotypeMatrix, args: &LdBlockInputParams) -> Res
     Ok(blocks)
 }
 
-/// Parse comma-separated prior variance string, or return empty vec for adaptive.
-pub fn parse_prior_vars(prior_var_str: &str) -> Result<Vec<f32>> {
-    if prior_var_str.trim().is_empty() {
-        Ok(Vec::new())
-    } else {
-        Ok(prior_var_str
-            .split(',')
-            .map(|s| s.trim().parse::<f32>())
-            .collect::<std::result::Result<Vec<_>, _>>()?)
-    }
-}
-
 /// SVD regularization λ for the RSS likelihood: `lambda`, or `0.1 / max_rank`.
 pub fn rss_lambda(lambda: Option<f64>, max_rank: usize) -> f64 {
     lambda.unwrap_or(0.1 / max_rank as f64)
@@ -417,17 +401,17 @@ impl RssRunParams {
     }
 }
 
-/// Estimate adaptive prior variance grid from LDSC h² across LD blocks.
+/// Estimate the prior variance of one effect from LDSC h² across LD blocks.
 ///
-/// Uses the nalgebra-based RSS SVD (`RssSvd`) for h² estimation. The grid is
+/// Uses the nalgebra-based RSS SVD (`RssSvd`) for h² estimation. The value is
 /// on the z-score scale with `z_scale`, else on the phenotype scale (for
-/// fits to predicted phenotypes); see [`adaptive_prior_grid`].
-pub fn estimate_adaptive_prior_vars(
+/// fits to predicted phenotypes); see [`adaptive_prior_var`].
+pub fn estimate_adaptive_prior_var(
     input: &SumstatInput,
     num_components: usize,
     lambda: Option<f64>,
     z_scale: bool,
-) -> Vec<f32> {
+) -> f32 {
     let t = input.zscores.ncols();
     let block_lambda = rss_lambda(lambda, input.max_rank);
     let mut h2_sum = vec![0.0f32; t];
@@ -472,7 +456,7 @@ pub fn estimate_adaptive_prior_vars(
     );
 
     let n = z_scale.then_some(input.median_n);
-    adaptive_prior_grid(h2_est, num_components, n)
+    adaptive_prior_var(h2_est, num_components, n)
 }
 
 /// Fit every LD block with `fit` and return `(block index, result)` in block order.
@@ -825,6 +809,14 @@ fn credible_set_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_prior_var_is_h2_per_effect() {
+        // h² / L, on the z-score scale times n, floored at 0.01 per effect
+        assert!((adaptive_prior_var(0.3, 10, None) - 0.03).abs() < 1e-7);
+        assert!((adaptive_prior_var(0.3, 10, Some(1000)) - 30.0).abs() < 1e-4);
+        assert!((adaptive_prior_var(0.001, 10, None) - 0.01).abs() < 1e-7);
+    }
 
     fn geno(g: DMatrix<f32>) -> GenotypeMatrix {
         let (n, m) = g.shape();
