@@ -1,17 +1,17 @@
-use crate::io::text::{open_bgzf_writer, open_buf_reader};
+use crate::io::parquet::{ColumnData, TableWriter};
 use anyhow::{bail, ensure, Context, Result};
 use log::{info, warn};
-use std::io::{BufRead, Write};
+use parquet::basic::Type as ParquetType;
 use std::path::Path;
 
 use crate::io::genotype::GenotypeMatrix;
 
 /// A run's parameters: `{out}.parameters.json`.
 pub const PARAMETERS_FILE: &str = "parameters.json";
-/// A fine-mapping run's per-variant results: `{out}.results.bed.gz`.
-pub const RESULTS_FILE: &str = "results.bed.gz";
-/// A fine-mapping run's credible-set members: `{out}.credible_sets.tsv.gz`.
-pub const CREDIBLE_SETS_FILE: &str = "credible_sets.tsv.gz";
+/// A fine-mapping run's per-variant results: `{out}.results.parquet`.
+pub const RESULTS_FILE: &str = "results.parquet";
+/// A fine-mapping run's credible-set members: `{out}.credible_sets.parquet`.
+pub const CREDIBLE_SETS_FILE: &str = "credible_sets.parquet";
 /// NATTO's per-round history: `{out}.history.parquet`.
 pub const HISTORY_FILE: &str = "history.parquet";
 
@@ -104,9 +104,60 @@ impl std::fmt::Display for CsLabel {
     }
 }
 
-/// Write variant-level fine-mapping results to a BED.GZ file.
+/// Write `rows` (in block order) as a parquet table of `names`/`types`, one
+/// row group per block (see [`write_table_by_block`]), with bloom filters on
+/// `bloom_filters`; `columns` builds one block's columns from its rows, so
+/// only one block is copied at a time.
+fn write_rows_by_block<R>(
+    out_file: &str,
+    names: &[Box<str>],
+    types: &[ParquetType],
+    bloom_filters: &[&str],
+    rows: &[R],
+    block: impl Fn(&R) -> usize,
+    columns: impl Fn(&[R]) -> Vec<ColumnData>,
+) -> Result<()> {
+    let mut writer = TableWriter::create(out_file, names, types, bloom_filters)?;
+    let mut start = 0;
+    while start < rows.len() {
+        let b = block(&rows[start]);
+        let len = rows[start..].iter().take_while(|r| block(r) == b).count();
+        let end = start + len;
+        ensure!(
+            end == rows.len() || block(&rows[end]) > b,
+            "{out_file}: rows are not in block order"
+        );
+        let group = columns(&rows[start..end]);
+        writer.write_row_group(&group.iter().map(ColumnData::as_column).collect::<Vec<_>>())?;
+        start = end;
+    }
+    writer.close()
+}
+
+fn names(fixed: &[&str], labels: &[&str], rest: &[&str], extra: &[&str]) -> Vec<Box<str>> {
+    fixed
+        .iter()
+        .chain(labels)
+        .chain(rest)
+        .chain(extra)
+        .map(|&n| n.into())
+        .collect()
+}
+
+/// The label columns: column `k` holds each row's `k`th label.
+fn label_values<'a>(
+    labels: impl Iterator<Item = &'a [Box<str>]> + Clone,
+    num: usize,
+) -> Vec<ColumnData> {
+    (0..num)
+        .map(|k| ColumnData::Str(labels.clone().map(|l| l[k].clone()).collect()))
+        .collect()
+}
+
+/// Write variant-level fine-mapping results as parquet, one row group per
+/// LD block, with bloom filters on `snp_id` and the label columns.
 ///
-/// Columns: `#chr start end snp_id {label_columns...} block pip cs
+/// Columns: `chr start end snp_id {label_columns...} block pip cs
 /// posterior_mean posterior_se z_marginal {extra_columns...}`; a credible
 /// set is named by its labels, `block` and `cs`.
 pub fn write_variant_results(
@@ -117,53 +168,72 @@ pub fn write_variant_results(
     geno: &GenotypeMatrix,
 ) -> Result<()> {
     info!("Writing results to {}", out_file);
-
-    let mut writer = open_bgzf_writer(out_file)?;
-
-    write!(writer, "#chr\tstart\tend\tsnp_id")?;
-    for col in label_columns {
-        write!(writer, "\t{}", col)?;
-    }
-    write!(
-        writer,
-        "\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal"
+    use ParquetType::{BYTE_ARRAY as STR, FLOAT, INT32, INT64};
+    let names = names(
+        &["chr", "start", "end", "snp_id"],
+        label_columns,
+        &[
+            "block",
+            "pip",
+            "cs",
+            "posterior_mean",
+            "posterior_se",
+            "z_marginal",
+        ],
+        extra_columns,
+    );
+    let types: Vec<ParquetType> = [STR, INT64, INT64, STR]
+        .into_iter()
+        .chain(label_columns.iter().map(|_| STR))
+        .chain([INT32, FLOAT, STR, FLOAT, FLOAT, FLOAT])
+        .chain(extra_columns.iter().map(|_| FLOAT))
+        .collect();
+    let bloom: Vec<&str> = ["snp_id"]
+        .into_iter()
+        .chain(label_columns.iter().copied())
+        .collect();
+    let num_extra = extra_columns.len();
+    write_rows_by_block(
+        out_file,
+        &names,
+        &types,
+        &bloom,
+        rows,
+        |r| r.block,
+        |rows| {
+            let str_of =
+                |f: &dyn Fn(&VariantRow) -> Box<str>| ColumnData::Str(rows.iter().map(f).collect());
+            let f32_of =
+                |f: &dyn Fn(&VariantRow) -> f32| ColumnData::F32(rows.iter().map(f).collect());
+            let pos = |r: &VariantRow| geno.positions[r.snp_idx] as i64;
+            let mut cols = vec![
+                str_of(&|r| geno.chromosomes[r.snp_idx].clone()),
+                ColumnData::I64(rows.iter().map(pos).collect()),
+                ColumnData::I64(rows.iter().map(|r| pos(r) + 1).collect()),
+                str_of(&|r| geno.snp_ids[r.snp_idx].clone()),
+            ];
+            cols.extend(label_values(
+                rows.iter().map(|r| r.labels.as_slice()),
+                label_columns.len(),
+            ));
+            cols.extend([
+                ColumnData::I32(rows.iter().map(|r| r.block as i32).collect()),
+                f32_of(&|r| r.pip),
+                str_of(&|r| CsLabel(r.cs).to_string().into()),
+                f32_of(&|r| r.posterior_mean),
+                f32_of(&|r| r.posterior_se),
+                f32_of(&|r| r.z_marginal),
+            ]);
+            cols.extend((0..num_extra).map(|k| f32_of(&|r| r.extra[k])));
+            cols
+        },
     )?;
-    for col in extra_columns {
-        write!(writer, "\t{}", col)?;
-    }
-    writeln!(writer)?;
-
-    for row in rows {
-        let chr = &geno.chromosomes[row.snp_idx];
-        let pos = geno.positions[row.snp_idx];
-        let snp_id = &geno.snp_ids[row.snp_idx];
-
-        write!(writer, "{}\t{}\t{}\t{}", chr, pos, pos + 1, snp_id)?;
-        for label in &row.labels {
-            write!(writer, "\t{}", label)?;
-        }
-        write!(
-            writer,
-            "\t{}\t{:.6}\t{}\t{:.6}\t{:.6}\t{:.4}",
-            row.block,
-            row.pip,
-            CsLabel(row.cs),
-            row.posterior_mean,
-            row.posterior_se,
-            row.z_marginal,
-        )?;
-        for v in &row.extra {
-            write!(writer, "\t{:.6}", v)?;
-        }
-        writeln!(writer)?;
-    }
-
-    writer.finish()?;
     info!("Results written: {}", out_file);
     Ok(())
 }
 
-/// Write credible-set members to a TSV.GZ file.
+/// Write credible-set members as parquet, one row group per LD block, with
+/// bloom filters on `snp_id` and the label columns.
 ///
 /// Columns: `{label_columns...} block cs snp_id alpha cum_alpha`; a set is
 /// identified by its labels, block and `cs`.
@@ -173,26 +243,52 @@ pub fn write_credible_sets(
     rows: &[CredibleSetRow],
     geno: &GenotypeMatrix,
 ) -> Result<()> {
-    let mut writer = open_bgzf_writer(out_file)?;
-    for col in label_columns {
-        write!(writer, "{}\t", col)?;
-    }
-    writeln!(writer, "block\tcs\tsnp_id\talpha\tcum_alpha")?;
-    for row in rows {
-        for label in &row.labels {
-            write!(writer, "{}\t", label)?;
-        }
-        writeln!(
-            writer,
-            "{}\t{}\t{}\t{:.6}\t{:.6}",
-            row.block,
-            CsLabel(Some(row.effect)),
-            geno.snp_ids[row.snp_idx],
-            row.alpha,
-            row.cum_alpha,
-        )?;
-    }
-    writer.finish()?;
+    use ParquetType::{BYTE_ARRAY as STR, FLOAT, INT32};
+    let names = names(
+        &[],
+        label_columns,
+        &["block", "cs", "snp_id", "alpha", "cum_alpha"],
+        &[],
+    );
+    let types: Vec<ParquetType> = label_columns
+        .iter()
+        .map(|_| STR)
+        .chain([INT32, STR, STR, FLOAT, FLOAT])
+        .collect();
+    let bloom: Vec<&str> = ["snp_id"]
+        .into_iter()
+        .chain(label_columns.iter().copied())
+        .collect();
+    write_rows_by_block(
+        out_file,
+        &names,
+        &types,
+        &bloom,
+        rows,
+        |r| r.block,
+        |rows| {
+            let mut cols = label_values(
+                rows.iter().map(|r| r.labels.as_slice()),
+                label_columns.len(),
+            );
+            cols.extend([
+                ColumnData::I32(rows.iter().map(|r| r.block as i32).collect()),
+                ColumnData::Str(
+                    rows.iter()
+                        .map(|r| CsLabel(Some(r.effect)).to_string().into())
+                        .collect(),
+                ),
+                ColumnData::Str(
+                    rows.iter()
+                        .map(|r| geno.snp_ids[r.snp_idx].clone())
+                        .collect(),
+                ),
+                ColumnData::F32(rows.iter().map(|r| r.alpha).collect()),
+                ColumnData::F32(rows.iter().map(|r| r.cum_alpha).collect()),
+            ]);
+            cols
+        },
+    )?;
     info!("Credible sets written: {}", out_file);
     Ok(())
 }
@@ -324,100 +420,6 @@ fn collect_input_files(value: &serde_json::Value, inputs: &mut Vec<serde_json::V
     }
 }
 
-/// Merge the tables `inputs` (gzipped text with one header line, rows in
-/// order of a `block` column) into `output`, rows in block order: each
-/// block's rows as one input holds them. The headers must agree, and a block
-/// may be in one input only. Returns the number of rows written.
-pub fn merge_tables_by_block(inputs: &[String], output: &str) -> Result<usize> {
-    ensure!(!inputs.is_empty(), "no tables to merge into {output}");
-    let mut readers = Vec::with_capacity(inputs.len());
-    let mut header: Option<String> = None;
-    for path in inputs {
-        let mut reader = open_buf_reader(path)?;
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .with_context(|| format!("reading {path}"))?;
-        match &header {
-            None => header = Some(line),
-            Some(h) => ensure!(*h == line, "{path}: header differs from {}'s", inputs[0]),
-        }
-        readers.push(reader);
-    }
-    let header = header.unwrap_or_default();
-    let block_col = header
-        .trim_end_matches(['\n', '\r'])
-        .split('\t')
-        .position(|c| c == "block")
-        .with_context(|| format!("{}: no block column", inputs[0]))?;
-
-    // the next row of each input and its block
-    let next_row = |i: usize, reader: &mut Box<dyn BufRead>| -> Result<Option<(usize, String)>> {
-        let mut line = String::new();
-        if reader
-            .read_line(&mut line)
-            .with_context(|| format!("reading {}", inputs[i]))?
-            == 0
-        {
-            return Ok(None);
-        }
-        let block = line
-            .trim_end_matches(['\n', '\r'])
-            .split('\t')
-            .nth(block_col)
-            .and_then(|b| b.parse::<usize>().ok())
-            .with_context(|| format!("{}: a row without a block: {line}", inputs[i]))?;
-        Ok(Some((block, line)))
-    };
-    let mut heads = Vec::with_capacity(readers.len());
-    for (i, reader) in readers.iter_mut().enumerate() {
-        heads.push(next_row(i, reader)?);
-    }
-
-    let mut writer = open_bgzf_writer(output)?;
-    writer.write_all(header.as_bytes())?;
-    let mut rows = 0usize;
-    // the block written last and the input it came from
-    let mut last: Option<(usize, usize)> = None;
-    // ties go to the first input, so a block in two inputs comes out of them
-    // one after the other
-    while let Some(i) = (0..heads.len())
-        .filter(|&i| heads[i].is_some())
-        .min_by_key(|&i| heads[i].as_ref().map(|(b, _)| *b))
-    {
-        // the input's rows of its next block, all at once
-        while let Some((block, line)) = heads[i].take() {
-            if let Some((b, j)) = last {
-                ensure!(
-                    b != block || i == j,
-                    "block {block} is in both {} and {}",
-                    inputs[j],
-                    inputs[i]
-                );
-            }
-            writer.write_all(line.as_bytes())?;
-            rows += 1;
-            last = Some((block, i));
-            heads[i] = next_row(i, &mut readers[i])?;
-            match &heads[i] {
-                Some((next, _)) if *next == block => {}
-                Some((next, _)) => {
-                    ensure!(
-                        *next > block,
-                        "{}: rows are not in block order ({next} after {block})",
-                        inputs[i]
-                    );
-                    break;
-                }
-                None => break,
-            }
-        }
-    }
-    writer.finish()?;
-    info!("Merged {} tables into {output}: {rows} rows", inputs.len());
-    Ok(rows)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,49 +504,5 @@ mod tests {
         let before = key();
         std::fs::write(format!("{prefix}.bim"), "ab").unwrap();
         assert_ne!(before, key());
-    }
-
-    fn write_gz(path: &str, text: &str) {
-        crate::io::test_support::write_gz_members(Path::new(path), text, 1, true);
-    }
-
-    fn read_gz(path: &str) -> String {
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut open_buf_reader(path).unwrap(), &mut text).unwrap();
-        text
-    }
-
-    #[test]
-    fn tables_merge_in_block_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
-        write_gz(&p("a.gz"), "x\tblock\nr0\t0\nr0b\t0\nr3\t3\n");
-        write_gz(&p("b.gz"), "x\tblock\nr1\t1\nr2\t2\nr4\t4\n");
-        write_gz(&p("c.gz"), "x\tblock\n");
-        let rows = merge_tables_by_block(&[p("a.gz"), p("b.gz"), p("c.gz")], &p("m.gz")).unwrap();
-        assert_eq!(rows, 6);
-        assert_eq!(
-            read_gz(&p("m.gz")),
-            "x\tblock\nr0\t0\nr0b\t0\nr1\t1\nr2\t2\nr3\t3\nr4\t4\n"
-        );
-    }
-
-    #[test]
-    fn tables_with_a_shared_block_or_another_header_are_not_merged() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
-        write_gz(&p("a.gz"), "x\tblock\nr0\t0\nr1\t1\n");
-        write_gz(&p("b.gz"), "x\tblock\nr1\t1\n");
-        write_gz(&p("c.gz"), "y\tblock\nr2\t2\n");
-        write_gz(&p("d.gz"), "x\tblock\nr3\t3\nr2\t2\n");
-        let merge = |inputs: &[&str]| {
-            let inputs: Vec<String> = inputs.iter().map(|f| p(f)).collect();
-            merge_tables_by_block(&inputs, &p("m.gz"))
-                .unwrap_err()
-                .to_string()
-        };
-        assert!(merge(&["a.gz", "b.gz"]).contains("block 1 is in both"));
-        assert!(merge(&["a.gz", "c.gz"]).contains("header differs"));
-        assert!(merge(&["a.gz", "d.gz"]).contains("not in block order"));
     }
 }

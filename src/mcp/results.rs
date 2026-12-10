@@ -2,13 +2,12 @@
 //! read from its output files.
 
 use anyhow::{bail, Context, Result};
+use fqtl_rs::io::parquet::{for_each_row_group, ColumnData};
 use fqtl_rs::io::results::{
     output_files, output_path, read_parameters, CREDIBLE_SETS_FILE, RESULTS_FILE,
 };
-use fqtl_rs::io::text::open_buf_reader;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::BufRead;
 use std::path::Path;
 
 /// Credible sets listed in full; the count says how many there are.
@@ -69,48 +68,47 @@ struct Set {
     coverage: Option<f64>,
 }
 
-/// Stream a tab-separated file with a header line (a leading `#` dropped),
-/// calling `row` with each line's fields named in `names` ("" where a column
-/// is absent or the line is short). The first `required` names must be
-/// columns. One line buffer is reused, so a row allocates nothing.
+/// Stream a parquet table a row group at a time, calling `row` with each
+/// row's values of the columns `names` (as text; "" where the table lacks
+/// the column). The first `required` names must be columns.
 fn for_each_row<const N: usize>(
     path: &str,
     names: [&str; N],
     required: usize,
     mut row: impl FnMut([&str; N]) -> Result<()>,
 ) -> Result<()> {
-    let mut reader = open_buf_reader(path)?;
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .with_context(|| format!("reading {path}"))?;
-    let header: Vec<&str> = line
-        .trim_end()
-        .trim_start_matches('#')
-        .split('\t')
-        .collect();
-    let columns = names.map(|n| header.iter().position(|f| *f == n));
-    if let Some(n) = (0..required).find(|&k| columns[k].is_none()) {
-        bail!("{path}: no {} column", names[n]);
-    }
-    let last = columns.iter().flatten().max().map_or(0, |&k| k + 1);
-    for lineno in 2.. {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .with_context(|| format!("{path}:{lineno}"))?;
-        if read == 0 {
-            break;
-        }
-        let mut fields = [""; N];
-        for (k, field) in line.trim_end().split('\t').take(last).enumerate() {
-            for (slot, _) in columns.iter().enumerate().filter(|(_, c)| **c == Some(k)) {
-                fields[slot] = field;
+    let mut checked = false;
+    let mut row_no = 0;
+    let mut buf: [String; N] = std::array::from_fn(|_| String::new());
+    for_each_row_group(path, Some(&names), |group| {
+        // where each name is in the row group's columns
+        let at = names.map(|n| group.iter().position(|(c, _)| c.as_ref() == n));
+        if !checked {
+            if let Some(k) = (0..required).find(|&k| at[k].is_none()) {
+                bail!("{path}: no {} column", names[k]);
             }
+            checked = true;
         }
-        row(fields).with_context(|| format!("{path}:{lineno}"))?;
-    }
-    Ok(())
+        let rows = group.first().map_or(0, |(_, d)| d.as_column().len());
+        for i in 0..rows {
+            for (k, slot) in at.iter().enumerate() {
+                buf[k].clear();
+                if let Some(c) = slot {
+                    use std::fmt::Write;
+                    match &group[*c].1 {
+                        ColumnData::Str(d) => buf[k].push_str(&d[i]),
+                        ColumnData::F32(d) => write!(buf[k], "{}", d[i])?,
+                        ColumnData::I32(d) => write!(buf[k], "{}", d[i])?,
+                        ColumnData::I64(d) => write!(buf[k], "{}", d[i])?,
+                    }
+                }
+            }
+            row_no += 1;
+            row(std::array::from_fn(|k| buf[k].as_str()))
+                .with_context(|| format!("{path}: row {row_no}"))?;
+        }
+        Ok(())
+    })
 }
 
 /// The first [`MAX_SETS`] credible sets, each with its first

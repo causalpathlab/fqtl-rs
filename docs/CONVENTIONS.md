@@ -65,10 +65,12 @@ existing code in line with them; new code follows them from the start.
   `jobs`) and the size and mtime of each input file; the shards of one run
   share it, and `merge` checks it.
 - A fit command with `--shard I/N` writes under `{out}.shard-I-of-N`, and its
-  files must merge by block: every table a fine-mapping command writes has a
-  `block` column, rows in block order.
-- Fine-mapping methods share one format:
-  - `{out}.results.bed.gz`: `#chr start end snp_id [trait] block pip cs
+  files must merge by block: every table a fine-mapping command writes is
+  parquet with a `block` column, rows in block order, one row group per block
+  (`io::parquet::write_table_by_block`), so `merge` moves whole row groups.
+- Fine-mapping methods share one format, parquet, one row group per LD
+  block, with bloom filters on `snp_id` and `trait`:
+  - `{out}.results.parquet`: `chr start end snp_id [trait] block pip cs
     posterior_mean posterior_se z_marginal`, then method-specific columns.
     - `pip` = 1 − Πₗ(1 − αₗⱼ).
     - `block` is the variant's LD block (its index in the run's block list).
@@ -81,7 +83,7 @@ existing code in line with them; new code follows them from the start.
       round that selected effect l.
     - NATTO adds `theta theta_se`: the final round's unshrunk adjusted
       contrast and its IJ se.
-  - `{out}.credible_sets.tsv.gz`: `[trait] block cs snp_id alpha cum_alpha`,
+  - `{out}.credible_sets.parquet`: `[trait] block cs snp_id alpha cum_alpha`,
     one row per member in decreasing α; (trait, block, cs) names a set.
     SuSiE sets are at 95% coverage and dropped when their members' smallest
     absolute correlation is below 0.5 (susieR's purity filter); NATTO's are

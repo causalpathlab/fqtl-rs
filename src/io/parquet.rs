@@ -6,6 +6,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::{SerializedFileWriter, SerializedRowGroupWriter};
 use parquet::record::RowAccessor;
+use parquet::schema::types::ColumnPath;
 use parquet::schema::types::Type as SchemaType;
 use rustc_hash::FxHashSet as HashSet;
 use std::any::TypeId;
@@ -248,6 +249,7 @@ pub fn parquet_add_numeric_column<'a, T: 'static + num_traits::ToPrimitive>(
 }
 
 /// One column of a tidy table for [`write_named_table`]. Borrows its data.
+#[derive(Clone)]
 pub enum Column<'a> {
     Str(&'a [Box<str>]),
     F32(&'a [f32]),
@@ -256,40 +258,126 @@ pub enum Column<'a> {
 }
 
 /// Write a mixed-type table to parquet with NO leading key column: exactly the
-/// columns given, in that order. The keyless sibling of [`write_named_table`],
-/// for tables whose name column sits elsewhere, or that have none.
+/// columns given, in that order, as one row group. The keyless sibling of
+/// [`write_named_table`], for tables whose name column sits elsewhere, or
+/// that have none.
 pub fn write_table(file_path: &str, columns: &[(Box<str>, Column)]) -> anyhow::Result<()> {
-    let n = columns.first().map_or(0, |(_, c)| c.len());
-    anyhow::ensure!(
-        columns.iter().all(|(_, c)| c.len() == n),
-        "write_table: every column must have the same length"
-    );
-    let names: Vec<Box<str>> = columns.iter().map(|(n, _)| n.clone()).collect();
-    let types: Vec<ParquetType> = columns.iter().map(|(_, c)| c.parquet_type()).collect();
-    let schema = Arc::new(
-        SchemaType::group_type_builder("2dMatrix")
-            .with_fields(column_fields(&names, &types)?)
-            .build()?,
-    );
-    let file = std::fs::File::create(file_path)?;
-    let props = Arc::new(
-        WriterProperties::builder()
-            .set_compression(Compression::ZSTD(ZstdLevel::try_new(5)?))
-            .build(),
-    );
-    let mut fw = SerializedFileWriter::new(file, schema, props)?;
-    let mut rg = fw.next_row_group()?;
-    for (_, col) in columns {
-        match col {
-            Column::Str(d) => parquet_add_string_column(&mut rg, d)?,
-            Column::F32(d) => parquet_add_numeric_column(&mut rg, d)?,
-            Column::I32(d) => parquet_add_numeric_column(&mut rg, d)?,
-            Column::I64(d) => parquet_add_numeric_column(&mut rg, d)?,
+    let (names, cols): (Vec<Box<str>>, Vec<Column>) =
+        columns.iter().map(|(n, c)| (n.clone(), c.clone())).unzip();
+    let types: Vec<ParquetType> = cols.iter().map(Column::parquet_type).collect();
+    let mut writer = TableWriter::create(file_path, &names, &types, &[])?;
+    writer.write_row_group(&cols)?;
+    writer.close()
+}
+
+/// Write a table whose rows are in order of its INT32 `block` column, one
+/// row group per block. Each row group's statistics then name its block
+/// (min = max), so a reader of one block or region skips the rest, and
+/// [`merge_tables_by_block`] can move whole row groups. Columns named in
+/// `bloom_filters` get one, for lookups of a value (a variant, a trait).
+pub fn write_table_by_block(
+    file_path: &str,
+    columns: &[(Box<str>, Column)],
+    bloom_filters: &[&str],
+) -> anyhow::Result<()> {
+    let Some(Column::I32(blocks)) = columns
+        .iter()
+        .find(|(name, _)| name.as_ref() == "block")
+        .map(|(_, c)| c)
+    else {
+        anyhow::bail!("{file_path}: no INT32 block column");
+    };
+    let (names, cols): (Vec<Box<str>>, Vec<Column>) =
+        columns.iter().map(|(n, c)| (n.clone(), c.clone())).unzip();
+    let types: Vec<ParquetType> = cols.iter().map(Column::parquet_type).collect();
+    let mut writer = TableWriter::create(file_path, &names, &types, bloom_filters)?;
+    let mut start = 0;
+    for end in 1..=blocks.len() {
+        if end < blocks.len() && blocks[end] == blocks[start] {
+            continue;
         }
+        anyhow::ensure!(
+            end == blocks.len() || blocks[end] > blocks[start],
+            "{file_path}: rows are not in block order ({} after {})",
+            blocks[end],
+            blocks[start]
+        );
+        let group: Vec<Column> = cols.iter().map(|c| c.slice(start..end)).collect();
+        writer.write_row_group(&group)?;
+        start = end;
     }
-    rg.close()?;
-    fw.close()?;
-    Ok(())
+    writer.close()
+}
+
+/// A parquet table written a row group at a time (ZSTD, with page
+/// statistics).
+pub struct TableWriter {
+    path: String,
+    types: Vec<ParquetType>,
+    writer: SerializedFileWriter<File>,
+}
+
+impl TableWriter {
+    /// Create `path` for a table of these columns; those in `bloom_filters`
+    /// get a bloom filter.
+    pub fn create(
+        path: &str,
+        names: &[Box<str>],
+        types: &[ParquetType],
+        bloom_filters: &[&str],
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let schema = Arc::new(
+            SchemaType::group_type_builder("table")
+                .with_fields(column_fields(names, types)?)
+                .build()?,
+        );
+        let mut props =
+            WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(5)?));
+        for &name in bloom_filters {
+            anyhow::ensure!(
+                names.iter().any(|n| n.as_ref() == name),
+                "{path}: no column {name} for a bloom filter"
+            );
+            props = props.set_column_bloom_filter_enabled(ColumnPath::from(name), true);
+        }
+        let file = File::create(path).with_context(|| format!("creating {path}"))?;
+        Ok(Self {
+            path: path.to_owned(),
+            types: types.to_vec(),
+            writer: SerializedFileWriter::new(file, schema, Arc::new(props.build()))?,
+        })
+    }
+
+    /// Write `columns` (the table's, in order, of one length) as a row group.
+    pub fn write_row_group(&mut self, columns: &[Column]) -> anyhow::Result<()> {
+        let n = columns.first().map_or(0, Column::len);
+        anyhow::ensure!(
+            columns.len() == self.types.len()
+                && columns
+                    .iter()
+                    .zip(&self.types)
+                    .all(|(c, &t)| c.len() == n && c.parquet_type() == t),
+            "{}: a row group's columns must be the table's, of one length",
+            self.path
+        );
+        let mut rg = self.writer.next_row_group()?;
+        for col in columns {
+            match col {
+                Column::Str(d) => parquet_add_string_column(&mut rg, d)?,
+                Column::F32(d) => parquet_add_numeric_column(&mut rg, d)?,
+                Column::I32(d) => parquet_add_numeric_column(&mut rg, d)?,
+                Column::I64(d) => parquet_add_numeric_column(&mut rg, d)?,
+            }
+        }
+        rg.close()?;
+        Ok(())
+    }
+
+    pub fn close(self) -> anyhow::Result<()> {
+        self.writer.close()?;
+        Ok(())
+    }
 }
 
 impl Column<'_> {
@@ -305,6 +393,16 @@ impl Column<'_> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The rows `range` of this column.
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Column<'_> {
+        match self {
+            Column::Str(d) => Column::Str(&d[range]),
+            Column::F32(d) => Column::F32(&d[range]),
+            Column::I32(d) => Column::I32(&d[range]),
+            Column::I64(d) => Column::I64(&d[range]),
+        }
     }
 
     fn parquet_type(&self) -> ParquetType {
@@ -339,6 +437,9 @@ fn column_fields(
         .collect()
 }
 
+/// A table's columns by name, in order, as [`read_table`] returns them.
+pub type Table = Vec<(Box<str>, ColumnData)>;
+
 /// An owned column of a table, as [`read_table`] returns it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColumnData {
@@ -358,38 +459,29 @@ impl ColumnData {
             ColumnData::I64(d) => Column::I64(d),
         }
     }
-
-    /// An empty column of the same type.
-    fn empty_like(&self) -> Self {
-        match self {
-            ColumnData::Str(_) => ColumnData::Str(Vec::new()),
-            ColumnData::F32(_) => ColumnData::F32(Vec::new()),
-            ColumnData::I32(_) => ColumnData::I32(Vec::new()),
-            ColumnData::I64(_) => ColumnData::I64(Vec::new()),
-        }
-    }
-
-    /// Append `other`'s `rows` (a column of the same type).
-    fn extend_from(&mut self, other: &Self, rows: std::ops::Range<usize>) -> anyhow::Result<()> {
-        match (self, other) {
-            (ColumnData::Str(a), ColumnData::Str(b)) => a.extend_from_slice(&b[rows]),
-            (ColumnData::F32(a), ColumnData::F32(b)) => a.extend_from_slice(&b[rows]),
-            (ColumnData::I32(a), ColumnData::I32(b)) => a.extend_from_slice(&b[rows]),
-            (ColumnData::I64(a), ColumnData::I64(b)) => a.extend_from_slice(&b[rows]),
-            _ => anyhow::bail!("columns of different types"),
-        }
-        Ok(())
-    }
 }
 
-/// Read a table [`write_table`] wrote: each column's name and values, in order.
-pub fn read_table(file_path: &str) -> anyhow::Result<Vec<(Box<str>, ColumnData)>> {
+fn open_table(path: &str) -> anyhow::Result<SerializedFileReader<File>> {
     use anyhow::Context;
-    let file = File::open(file_path).with_context(|| format!("opening {file_path}"))?;
-    let reader = SerializedFileReader::new(file).with_context(|| format!("reading {file_path}"))?;
+    let file = File::open(path).with_context(|| format!("opening {path}"))?;
+    SerializedFileReader::new(file).with_context(|| format!("reading {path}"))
+}
+
+/// The table's columns named in `select` (every column if `None`), in the
+/// file's order, each empty and of its type, with the schema that reads them.
+fn table_columns(
+    reader: &SerializedFileReader<File>,
+    path: &str,
+    select: Option<&[&str]>,
+) -> anyhow::Result<(Table, SchemaType)> {
     let schema = reader.metadata().file_metadata().schema();
-    let mut columns = schema
+    let fields: Vec<Arc<SchemaType>> = schema
         .get_fields()
+        .iter()
+        .filter(|f| select.is_none_or(|s| s.contains(&f.name())))
+        .cloned()
+        .collect();
+    let columns = fields
         .iter()
         .map(|f| {
             let data = match f.get_physical_type() {
@@ -397,13 +489,29 @@ pub fn read_table(file_path: &str) -> anyhow::Result<Vec<(Box<str>, ColumnData)>
                 ParquetType::FLOAT => ColumnData::F32(Vec::new()),
                 ParquetType::INT32 => ColumnData::I32(Vec::new()),
                 ParquetType::INT64 => ColumnData::I64(Vec::new()),
-                other => anyhow::bail!("{file_path}: column {} is {other}", f.name()),
+                other => anyhow::bail!("{path}: column {} is {other}", f.name()),
             };
             Ok((Box::<str>::from(f.name()), data))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    for row in reader.get_row_iter(None)? {
-        let row = row.with_context(|| format!("reading {file_path}"))?;
+    let projection = SchemaType::group_type_builder(schema.name())
+        .with_fields(fields)
+        .build()?;
+    Ok((columns, projection))
+}
+
+/// Append row group `index`'s rows of `projection`'s columns to `columns`.
+fn read_row_group(
+    reader: &SerializedFileReader<File>,
+    path: &str,
+    index: usize,
+    projection: &SchemaType,
+    columns: &mut [(Box<str>, ColumnData)],
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let group = reader.get_row_group(index)?;
+    for row in group.get_row_iter(Some(projection.clone()))? {
+        let row = row.with_context(|| format!("reading {path}"))?;
         for (i, (_, data)) in columns.iter_mut().enumerate() {
             match data {
                 ColumnData::Str(d) => d.push(row.get_string(i)?.as_str().into()),
@@ -413,62 +521,112 @@ pub fn read_table(file_path: &str) -> anyhow::Result<Vec<(Box<str>, ColumnData)>
             }
         }
     }
+    Ok(())
+}
+
+/// Read a table [`write_table`] wrote: each column's name and values, in order.
+pub fn read_table(file_path: &str) -> anyhow::Result<Table> {
+    let reader = open_table(file_path)?;
+    let (mut columns, projection) = table_columns(&reader, file_path, None)?;
+    for g in 0..reader.num_row_groups() {
+        read_row_group(&reader, file_path, g, &projection, &mut columns)?;
+    }
     Ok(columns)
 }
 
-/// Merge the tables `inputs` (rows in order of an INT32 `block` column) into
-/// `output`, rows in block order: each block's rows as one input holds them.
-/// The columns must agree, and a block may be in one input only. Returns the
-/// number of rows written.
+/// Call `f` with each row group of the table at `path` in turn: the columns
+/// named in `select` (all if `None`; a name the table lacks is left out), in
+/// the table's order. Only one row group is held at a time.
+pub fn for_each_row_group(
+    path: &str,
+    select: Option<&[&str]>,
+    mut f: impl FnMut(Table) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let reader = open_table(path)?;
+    let (empty, projection) = table_columns(&reader, path, select)?;
+    for g in 0..reader.num_row_groups() {
+        let mut columns = empty.clone();
+        read_row_group(&reader, path, g, &projection, &mut columns)?;
+        f(columns)?;
+    }
+    Ok(())
+}
+
+/// The block of a row group [`write_table_by_block`] wrote, from its INT32
+/// column `block_col`'s statistics; an error unless it holds one block.
+fn row_group_block(
+    group: &parquet::file::metadata::RowGroupMetaData,
+    block_col: usize,
+) -> anyhow::Result<i32> {
+    use parquet::file::statistics::Statistics;
+    let Some(Statistics::Int32(stats)) = group.column(block_col).statistics() else {
+        anyhow::bail!("the block column has no INT32 statistics");
+    };
+    match (stats.min_opt(), stats.max_opt()) {
+        (Some(&min), Some(&max)) if min == max => Ok(min),
+        (Some(min), Some(max)) => {
+            anyhow::bail!("a row group holds blocks {min} to {max}, not one block")
+        }
+        _ => anyhow::bail!("the block column has no min and max"),
+    }
+}
+
+/// Merge the tables `inputs`, each written by [`write_table_by_block`], into
+/// `output`: their row groups (one per block) in block order, each copied
+/// whole, so only one block is held at a time. The columns must agree, and a
+/// block may be in one input only; the bloom filters the inputs have, the
+/// output has too. Returns the number of rows written.
 pub fn merge_tables_by_block(inputs: &[String], output: &str) -> anyhow::Result<usize> {
     use anyhow::{bail, ensure, Context};
-    let tables = inputs
+    let readers = inputs
         .iter()
-        .map(|path| read_table(path))
+        .map(|path| open_table(path))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let Some(first) = tables.first() else {
+    let Some(first) = readers.first() else {
         bail!("no tables to merge into {output}");
     };
-    for (path, table) in inputs.iter().zip(&tables) {
+    let fields = |r: &SerializedFileReader<File>| -> Vec<(String, ParquetType)> {
+        r.metadata()
+            .file_metadata()
+            .schema()
+            .get_fields()
+            .iter()
+            .map(|f| (f.name().to_owned(), f.get_physical_type()))
+            .collect()
+    };
+    let schema = fields(first);
+    for (path, reader) in inputs.iter().zip(&readers) {
         ensure!(
-            table.len() == first.len()
-                && table.iter().zip(first).all(|((a, x), (b, y))| {
-                    a == b && std::mem::discriminant(x) == std::mem::discriminant(y)
-                }),
+            fields(reader) == schema,
             "{path}: columns differ from {}'s",
             inputs[0]
         );
     }
-    let block_col = first
+    let block_col = schema
         .iter()
-        .position(|(name, _)| name.as_ref() == "block")
+        .position(|(name, _)| name == "block")
         .with_context(|| format!("{}: no block column", inputs[0]))?;
 
-    // (block, input, rows) of each run of rows in one block
-    let mut runs: Vec<(i32, usize, std::ops::Range<usize>)> = Vec::new();
-    for (i, table) in tables.iter().enumerate() {
-        let ColumnData::I32(blocks) = &table[block_col].1 else {
-            bail!("{}: the block column is not INT32", inputs[i]);
-        };
-        let mut start = 0;
-        for end in 1..=blocks.len() {
-            if end == blocks.len() || blocks[end] != blocks[start] {
-                if end < blocks.len() {
-                    ensure!(
-                        blocks[end] > blocks[start],
-                        "{}: rows are not in block order ({} after {})",
-                        inputs[i],
-                        blocks[end],
-                        blocks[start]
-                    );
+    // (block, input, row group) of every row group
+    let mut groups: Vec<(i32, usize, usize)> = Vec::new();
+    let mut bloom = HashSet::default();
+    for (i, reader) in readers.iter().enumerate() {
+        for (g, rg) in reader.metadata().row_groups().iter().enumerate() {
+            if rg.num_rows() == 0 {
+                continue;
+            }
+            let block = row_group_block(rg, block_col)
+                .with_context(|| format!("{}, row group {g}", inputs[i]))?;
+            groups.push((block, i, g));
+            for (c, (name, _)) in schema.iter().enumerate() {
+                if rg.column(c).bloom_filter_offset().is_some() {
+                    bloom.insert(name.as_str());
                 }
-                runs.push((blocks[start], i, start..end));
-                start = end;
             }
         }
     }
-    runs.sort_by_key(|(block, input, _)| (*block, *input));
-    for pair in runs.windows(2) {
+    groups.sort_unstable();
+    for pair in groups.windows(2) {
         ensure!(
             pair[0].0 != pair[1].0,
             "block {} is in both {} and {}",
@@ -478,21 +636,23 @@ pub fn merge_tables_by_block(inputs: &[String], output: &str) -> anyhow::Result<
         );
     }
 
-    let mut merged: Vec<(Box<str>, ColumnData)> = first
+    let names: Vec<Box<str>> = schema.iter().map(|(n, _)| n.as_str().into()).collect();
+    let types: Vec<ParquetType> = schema.iter().map(|&(_, t)| t).collect();
+    let bloom: Vec<&str> = schema
         .iter()
-        .map(|(name, data)| (name.clone(), data.empty_like()))
+        .map(|(n, _)| n.as_str())
+        .filter(|n| bloom.contains(n))
         .collect();
-    for (_, i, rows) in &runs {
-        for ((_, out), (_, data)) in merged.iter_mut().zip(&tables[*i]) {
-            out.extend_from(data, rows.clone())?;
-        }
+    let mut writer = TableWriter::create(output, &names, &types, &bloom)?;
+    let mut rows = 0;
+    for &(_, i, g) in &groups {
+        let (mut columns, projection) = table_columns(&readers[i], &inputs[i], None)?;
+        read_row_group(&readers[i], &inputs[i], g, &projection, &mut columns)?;
+        let cols: Vec<Column> = columns.iter().map(|(_, d)| d.as_column()).collect();
+        rows += cols.first().map_or(0, Column::len);
+        writer.write_row_group(&cols)?;
     }
-    let columns: Vec<(Box<str>, Column)> = merged
-        .iter()
-        .map(|(name, data)| (name.clone(), data.as_column()))
-        .collect();
-    write_table(output, &columns)?;
-    let rows = merged.first().map_or(0, |(_, d)| d.as_column().len());
+    writer.close()?;
     log::info!("Merged {} tables into {output}: {rows} rows", inputs.len());
     Ok(rows)
 }
@@ -537,18 +697,64 @@ mod tests {
         }
     }
 
+    /// A table of a string `x`, an INT32 `block` and a float `v`, one row
+    /// group per block, a bloom filter on `x`.
     fn write(path: &str, names: &[&str], blocks: &[i32]) {
         let x: Vec<Box<str>> = names.iter().map(|&n| n.into()).collect();
         let v: Vec<f32> = blocks.iter().map(|&b| b as f32 / 2.0).collect();
-        write_table(
+        write_table_by_block(
             path,
             &[
                 ("x".into(), Column::Str(&x)),
                 ("block".into(), Column::I32(blocks)),
                 ("v".into(), Column::F32(&v)),
             ],
+            &["x"],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn each_block_is_a_row_group_with_its_statistics_and_bloom_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet").to_str().unwrap().to_owned();
+        write(&path, &["a", "b", "c", "d", "e"], &[0, 0, 2, 2, 5]);
+        let reader = SerializedFileReader::new(File::open(&path).unwrap()).unwrap();
+        let groups = reader.metadata().row_groups();
+        assert_eq!(groups.len(), 3);
+        for (rg, block) in groups.iter().zip([0, 2, 5]) {
+            // min = max = the block: a reader skips the other blocks
+            assert_eq!(row_group_block(rg, 1).unwrap(), block);
+            assert!(rg.column(0).bloom_filter_offset().is_some());
+            assert!(rg.column(2).bloom_filter_offset().is_none());
+        }
+
+        // a reader may take a few columns, a row group at a time
+        let mut seen = Vec::new();
+        for_each_row_group(&path, Some(&["v", "x"]), |group| {
+            let names: Vec<&str> = group.iter().map(|(n, _)| n.as_ref()).collect();
+            assert_eq!(names, ["x", "v"]);
+            let ColumnData::Str(x) = &group[0].1 else {
+                panic!("x is a string column")
+            };
+            seen.push(x.join(""));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, ["ab", "cd", "e"]);
+
+        // rows not in block order are refused
+        let x: Vec<Box<str>> = vec!["a".into(), "b".into()];
+        let err = write_table_by_block(
+            &path,
+            &[
+                ("x".into(), Column::Str(&x)),
+                ("block".into(), Column::I32(&[3, 1])),
+            ],
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("block order"), "{err}");
     }
 
     #[test]
@@ -583,8 +789,32 @@ mod tests {
         };
         assert_eq!(x.join(","), "a0,a0b,b1,b2,a3");
 
+        // the merged table keeps a row group per block, and the bloom filter
+        let reader = SerializedFileReader::new(File::open(p("m")).unwrap()).unwrap();
+        assert_eq!(reader.metadata().num_row_groups(), 4);
+        assert!(reader
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .bloom_filter_offset()
+            .is_some());
+
         write(&p("d"), &["d3"], &[3]);
         let err = merge_tables_by_block(&[p("a"), p("d")], &p("m2")).unwrap_err();
         assert!(err.to_string().contains("block 3 is in both"), "{err}");
+
+        // a row group of several blocks cannot be merged by block
+        let x: Vec<Box<str>> = vec!["e1".into(), "e4".into()];
+        write_table(
+            &p("e"),
+            &[
+                ("x".into(), Column::Str(&x)),
+                ("block".into(), Column::I32(&[1, 4])),
+                ("v".into(), Column::F32(&[0.0, 0.0])),
+            ],
+        )
+        .unwrap();
+        let err = merge_tables_by_block(&[p("e")], &p("m3")).unwrap_err();
+        assert!(format!("{err:#}").contains("blocks 1 to 4"), "{err:#}");
     }
 }

@@ -1,9 +1,7 @@
 //! `--shard I/N` and `fqtl merge`: a run split into shards and merged gives
 //! the outputs of the whole run, for every fine-mapping command.
 
-use flate2::read::MultiGzDecoder;
 use fqtl_rs::io::parquet::read_table;
-use std::io::Read;
 use std::process::{Command, Output};
 
 fn fqtl(args: &[&str]) -> Output {
@@ -29,12 +27,12 @@ fn fails(args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-fn text(path: &str) -> String {
-    let mut text = String::new();
-    MultiGzDecoder::new(std::fs::File::open(path).unwrap())
-        .read_to_string(&mut text)
-        .unwrap();
-    text
+/// The number of row groups (one per block) of a parquet table.
+fn row_groups(path: &str) -> usize {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    SerializedFileReader::new(std::fs::File::open(path).unwrap())
+        .unwrap()
+        .num_row_groups()
 }
 
 fn json(path: &str) -> serde_json::Value {
@@ -186,25 +184,27 @@ fn every_fit_command_sharded_and_merged_equals_the_whole_run() {
         merge.extend(shards.iter().rev().map(String::as_str));
         ok(&merge);
 
-        for file in ["results.bed.gz", "credible_sets.tsv.gz"] {
-            let (a, b) = (
-                text(&format!("{whole}.{file}")),
-                text(&format!("{merged}.{file}")),
-            );
-            assert!(a.lines().count() > 1, "{name}: {file} has rows");
-            assert!(a == b, "{name}: merged {file} differs from the whole run's");
-        }
+        let mut files = vec!["results.parquet", "credible_sets.parquet"];
         if name == "natto" {
-            // as printed: the history holds NaNs, which equal nothing
-            let history = |out: &str| {
-                format!(
-                    "{:?}",
-                    read_table(&format!("{out}.history.parquet")).unwrap()
-                )
-            };
+            files.push("history.parquet");
+        }
+        for file in files {
+            // as printed: the NATTO history holds NaNs, which equal nothing
+            let (a, b) = (
+                format!("{:?}", read_table(&format!("{whole}.{file}")).unwrap()),
+                format!("{:?}", read_table(&format!("{merged}.{file}")).unwrap()),
+            );
+            // results cover every block; credible sets may be in one
+            let min = if file == "results.parquet" { 2 } else { 1 };
             assert!(
-                history(&whole) == history(&merged),
-                "natto: history differs"
+                row_groups(&format!("{whole}.{file}")) >= min,
+                "{name}: {file} has blocks"
+            );
+            assert!(a == b, "{name}: merged {file} differs from the whole run's");
+            assert_eq!(
+                row_groups(&format!("{whole}.{file}")),
+                row_groups(&format!("{merged}.{file}")),
+                "{name}: {file}: one row group per block"
             );
         }
         let mut params = json(&format!("{merged}.parameters.json"));

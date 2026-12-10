@@ -1,8 +1,7 @@
 //! Every fine-mapping command writes the same results and credible-set
 //! format: NATTO and SuSiE on one simulated dataset.
 
-use flate2::read::MultiGzDecoder;
-use std::io::Read;
+use fqtl_rs::io::parquet::{read_table, ColumnData};
 use std::process::Command;
 
 fn run(args: &[&str]) {
@@ -17,16 +16,27 @@ fn run(args: &[&str]) {
     );
 }
 
+/// A parquet table as tab-separated lines: its column names, then its rows.
 fn lines(path: &str) -> Vec<String> {
-    let mut text = String::new();
-    MultiGzDecoder::new(std::fs::File::open(path).unwrap())
-        .read_to_string(&mut text)
-        .unwrap();
-    text.lines().map(str::to_owned).collect()
+    let table = read_table(path).unwrap();
+    let cell = |data: &ColumnData, i: usize| match data {
+        ColumnData::Str(d) => d[i].to_string(),
+        ColumnData::F32(d) => d[i].to_string(),
+        ColumnData::I32(d) => d[i].to_string(),
+        ColumnData::I64(d) => d[i].to_string(),
+    };
+    let rows = table.first().map_or(0, |(_, d)| d.as_column().len());
+    let header = table.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>();
+    std::iter::once(header.join("\t"))
+        .chain((0..rows).map(|i| {
+            let row: Vec<String> = table.iter().map(|(_, d)| cell(d, i)).collect();
+            row.join("\t")
+        }))
+        .collect()
 }
 
 const SHARED: &str =
-    "#chr\tstart\tend\tsnp_id\ttrait\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal";
+    "chr\tstart\tend\tsnp_id\ttrait\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal";
 
 #[test]
 fn natto_and_susie_share_the_output_format() {
@@ -60,13 +70,13 @@ fn natto_and_susie_share_the_output_format() {
     fit(&["fit-natto"], "natto");
     fit(&["fit-susie", "--chromosome", "1"], "susie");
 
-    let natto = lines(&p("natto.results.bed.gz"));
-    let susie = lines(&p("susie.results.bed.gz"));
+    let natto = lines(&p("natto.results.parquet"));
+    let susie = lines(&p("susie.results.parquet"));
     assert_eq!(susie[0], SHARED);
     assert_eq!(natto[0], format!("{SHARED}\ttheta\ttheta_se"));
     // every cs is `.` or `L<n>`, and each labelled variant is in the set file
     for (rows, out) in [(&natto, "natto"), (&susie, "susie")] {
-        let sets = lines(&p(&format!("{out}.credible_sets.tsv.gz")));
+        let sets = lines(&p(&format!("{out}.credible_sets.parquet")));
         assert_eq!(sets[0], "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha");
         // (block, cs, snp_id) of every member
         let members: Vec<(String, String, String)> = sets[1..]

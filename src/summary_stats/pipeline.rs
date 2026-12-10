@@ -584,7 +584,7 @@ pub fn run_blocks<F: RssBlockFitter>(
     Ok(block_results)
 }
 
-/// Write `{output}.results.bed.gz` and `{output}.credible_sets.tsv.gz` for
+/// Write `{output}.results.parquet` and `{output}.credible_sets.parquet` for
 /// an RSS run; returns its summary (sizes, the median sample size, the LD
 /// rank and λ) for the parameters file.
 pub fn write_sumstat_output(
@@ -732,9 +732,9 @@ fn variant_rows(
     rows
 }
 
-/// Write a fine-mapping run's `{out}.results.bed.gz` (with `extra_columns`,
+/// Write a fine-mapping run's `{out}.results.parquet` (with `extra_columns`,
 /// the names of each result's [`BlockTraitFit::extra`]) and
-/// `{out}.credible_sets.tsv.gz`.
+/// `{out}.credible_sets.parquet`.
 pub fn write_fine_mapping(
     out: &str,
     results: &[(usize, BlockTraitFit)],

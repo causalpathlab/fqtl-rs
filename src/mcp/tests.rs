@@ -202,6 +202,38 @@ fn a_run_is_checked_before_anything_starts() {
         .contains("sim.bed"));
 }
 
+/// A parquet table from tab-separated text: `block` (and `start`, `end`)
+/// as integers, the other numbers as floats, the rest as strings; one row
+/// group per block when there is a block column.
+fn table(path: String, text: &str) {
+    use fqtl_rs::io::parquet::{write_table, write_table_by_block, ColumnData};
+    let mut lines = text.lines();
+    let names: Vec<&str> = lines.next().unwrap().split('\t').collect();
+    let rows: Vec<Vec<&str>> = lines.map(|l| l.split('\t').collect()).collect();
+    let column = |k: usize| {
+        let cells = rows.iter().map(|r| r[k]);
+        match names[k] {
+            "block" => ColumnData::I32(cells.map(|c| c.parse().unwrap()).collect()),
+            "start" | "end" => ColumnData::I64(cells.map(|c| c.parse().unwrap()).collect()),
+            "pip" | "alpha" | "cum_alpha" | "posterior_mean" | "posterior_se" | "z_marginal" => {
+                ColumnData::F32(cells.map(|c| c.parse().unwrap()).collect())
+            }
+            _ => ColumnData::Str(cells.map(Into::into).collect()),
+        }
+    };
+    let data: Vec<ColumnData> = (0..names.len()).map(column).collect();
+    let columns: Vec<_> = names
+        .iter()
+        .zip(&data)
+        .map(|(&n, d)| (n.into(), d.as_column()))
+        .collect();
+    if names.contains(&"block") {
+        write_table_by_block(&path, &columns, &["snp_id"]).unwrap();
+    } else {
+        write_table(&path, &columns).unwrap();
+    }
+}
+
 #[test]
 fn results_summarize_credible_sets_and_top_variants() {
     let dir = tempfile::tempdir().unwrap();
@@ -211,23 +243,15 @@ fn results_summarize_credible_sets_and_top_variants() {
         json!({"command": "fit-susie", "version": "0", "args": {}, "num_blocks": 1}).to_string(),
     )
     .unwrap();
-    let gz = |path: String, text: &str| {
-        let mut w = flate2::write::GzEncoder::new(
-            std::fs::File::create(path).unwrap(),
-            flate2::Compression::default(),
-        );
-        w.write_all(text.as_bytes()).unwrap();
-        w.finish().unwrap();
-    };
-    gz(
-        format!("{out}.results.bed.gz"),
-        "#chr\tstart\tend\tsnp_id\ttrait\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal\n\
+    table(
+        format!("{out}.results.parquet"),
+        "chr\tstart\tend\tsnp_id\ttrait\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal\n\
          1\t99\t100\trs1\ty\t0\t0.900000\tL1\t0.5\t0.1\t6.0\n\
          1\t199\t200\trs2\ty\t0\t0.080000\tL1\t0.0\t0.1\t5.0\n\
          1\t299\t300\trs3\ty\t0\t0.010000\t.\t0.0\t0.1\t0.2\n",
     );
-    gz(
-        format!("{out}.credible_sets.tsv.gz"),
+    table(
+        format!("{out}.credible_sets.parquet"),
         "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha\n\
          y\t0\tL1\trs1\t0.900000\t0.900000\n\
          y\t0\tL1\trs2\t0.080000\t0.980000\n",
@@ -278,19 +302,19 @@ fn a_run_owns_its_files_but_not_a_longer_runs() {
     let p = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
     for f in [
         "fit.v2.log",
-        "fit.v2.results.bed.gz",
-        "fit.results.bed.gz",
+        "fit.v2.results.parquet",
+        "fit.results.parquet",
         "fitx.log",
     ] {
         std::fs::write(p(f), "").unwrap();
     }
     assert_eq!(
         fqtl_rs::io::results::output_files(&p("fit")).unwrap(),
-        [p("fit.results.bed.gz")]
+        [p("fit.results.parquet")]
     );
     assert_eq!(
         fqtl_rs::io::results::output_files(&p("fit.v2")).unwrap(),
-        [p("fit.v2.log"), p("fit.v2.results.bed.gz")]
+        [p("fit.v2.log"), p("fit.v2.results.parquet")]
     );
     assert!(fqtl_rs::io::results::output_files(&p("new"))
         .unwrap()
@@ -302,29 +326,20 @@ fn results_keep_the_highest_pips_over_many_rows_and_skip_nan() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("fit").to_str().unwrap().to_owned();
     std::fs::write(format!("{out}.parameters.json"), "{}").unwrap();
-    let gz = |path: String, text: String| {
-        let mut w = flate2::write::GzEncoder::new(
-            std::fs::File::create(path).unwrap(),
-            flate2::Compression::default(),
-        );
-        w.write_all(text.as_bytes()).unwrap();
-        w.finish().unwrap();
-    };
     // pips in a scrambled order, so the top list fills, drops and refills
-    let mut rows = String::from("#chr\tstart\tend\tsnp_id\ttrait\tpip\tcs\n");
+    let mut rows = String::from("chr\tstart\tend\tsnp_id\ttrait\tpip\tcs\n");
     for k in 0..200 {
         let pip = ((k * 37) % 200) as f64 / 200.0;
         rows += &format!("1\t{k}\t{}\trs{k}\ty\t{pip}\t.\n", k + 1);
     }
     rows += "1\t500\t501\trsnan\ty\tNaN\t.\n";
-    gz(format!("{out}.results.bed.gz"), rows);
-    gz(
-        format!("{out}.credible_sets.tsv.gz"),
+    table(format!("{out}.results.parquet"), &rows);
+    table(
+        format!("{out}.credible_sets.parquet"),
         "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha\n\
          y\t0\tL1\trs1\t0.6\t0.6\n\
          y\t0\tL1\trs2\t0.38\t0.98\n\
-         y\t0\tL2\trs2\t0.97\t0.97\n"
-            .to_owned(),
+         y\t0\tL2\trs2\t0.97\t0.97\n",
     );
 
     let r = call("results", json!({"output": out}))["structuredContent"].clone();

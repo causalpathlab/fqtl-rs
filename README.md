@@ -56,6 +56,21 @@ naming what the run computes, every argument (defaults included) and a summary o
 A run claims its prefix by creating that file (empty until the run finishes), so it never
 overwrites another run's outputs: a second run on the same `-o` stops at once.
 
+The fine-mapping commands (`fit-natto`, `fit-susie`, `fit-susie-rss`) write their results as
+parquet: `{out}.results.parquet` (one row per variant and trait: `chr start end snp_id trait
+block pip cs posterior_mean posterior_se z_marginal`, plus method extras) and
+`{out}.credible_sets.parquet` (one row per member). Each LD block is one row group, whose
+statistics let a reader skip to a region, and `snp_id` and `trait` have bloom filters, so
+lookups of a variant or a gene are fast, e.g. in DuckDB:
+
+```sql
+SELECT * FROM 'run.results.parquet' WHERE chr = '1' AND start BETWEEN 1e6 AND 2e6 AND pip > 0.5;
+SELECT * FROM 'run.credible_sets.parquet' WHERE trait = 'ENSG00000141510';
+```
+
+pandas, polars and R's arrow read them too. Inputs (summary statistics, BED, phenotype
+tables) and the simulators' outputs stay text.
+
 ### Splitting a run into shards
 
 `fit-natto`, `fit-susie` and `fit-susie-rss` take `--shard I/N` (I from 1 to N), to split
