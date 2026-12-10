@@ -1,4 +1,5 @@
 mod cli;
+mod mcp;
 
 use cli::fit_natto::FitNattoArgs;
 use cli::fit_regression::FitRegressionArgs;
@@ -69,20 +70,29 @@ enum Commands {
     FitSusieRss(FitSusieRssArgs),
     /// Generic SGVB regression (Gaussian/NB/Poisson likelihoods × mean-field/SuSiE variational)
     FitRegression(FitRegressionArgs),
+    /// Serve these commands to an AI assistant as MCP tools (JSON-RPC on stdin/stdout)
+    Mcp(McpArgs),
 }
 
+/// `fqtl mcp` takes no flags: register it with an MCP client, e.g.
+/// `claude mcp add fqtl -- fqtl mcp`.
+#[derive(clap::Args, Serialize)]
+struct McpArgs {}
+
 impl Commands {
-    /// The output prefix: `{out}.parameters.json` and the command's files.
-    fn output(&self) -> &str {
+    /// The output prefix: `{out}.parameters.json` and the command's files;
+    /// none for `mcp`, which writes no files.
+    fn output(&self) -> Option<&str> {
         match self {
-            Commands::SimGeno(a) => &a.output,
-            Commands::SimSumstat(a) => &a.output,
-            Commands::SimMediation(a) => &a.output,
-            Commands::SimNatto(a) => &a.output,
-            Commands::FitNatto(a) => &a.run.output,
-            Commands::FitSusie(a) => &a.run.output,
-            Commands::FitSusieRss(a) => &a.run.output,
-            Commands::FitRegression(a) => &a.run.output,
+            Commands::SimGeno(a) => Some(&a.output),
+            Commands::SimSumstat(a) => Some(&a.output),
+            Commands::SimMediation(a) => Some(&a.output),
+            Commands::SimNatto(a) => Some(&a.output),
+            Commands::FitNatto(a) => Some(&a.run.output),
+            Commands::FitSusie(a) => Some(&a.run.output),
+            Commands::FitSusieRss(a) => Some(&a.run.output),
+            Commands::FitRegression(a) => Some(&a.run.output),
+            Commands::Mcp(_) => None,
         }
     }
 
@@ -97,6 +107,7 @@ impl Commands {
             Commands::FitSusie(a) => cli::fit_susie::run(a),
             Commands::FitSusieRss(a) => cli::fit_susie_rss::run(a),
             Commands::FitRegression(a) => cli::fit_regression::run(a),
+            Commands::Mcp(_) => mcp::serve().map(|()| serde_json::Value::Null),
         }
     }
 }
@@ -126,7 +137,9 @@ fn main() -> Result<()> {
     let started = std::time::Instant::now();
     info!("fqtl {name} {}: started", env!("CARGO_PKG_VERSION"));
     let summary = command.run()?;
-    fqtl_rs::io::results::write_parameters(command.output(), &name, args, summary)?;
+    if let Some(out) = command.output() {
+        fqtl_rs::io::results::write_parameters(out, &name, args, summary)?;
+    }
     info!(
         "fqtl {name}: finished in {:.1}s",
         started.elapsed().as_secs_f64()

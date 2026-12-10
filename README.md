@@ -51,6 +51,28 @@ Single-cell count / pseudobulk paths are out of scope.
 fqtl --help
 ```
 
+Every command writes `{out}.parameters.json`: the command, fqtl's version, every argument
+(defaults included) and a summary of the run.
+
+## Driving fqtl from an AI assistant (MCP)
+
+`fqtl mcp` serves the commands above as [Model Context Protocol](https://modelcontextprotocol.io)
+tools on stdin/stdout. Register it with a client, for example Claude Code:
+
+```bash
+claude mcp add fqtl -- fqtl mcp
+```
+
+| Tool | What it does |
+|---|---|
+| `commands` | the subcommands, or one command's flags (help, default, choices) |
+| `run` | checks a command's flags with fqtl's own parser, then starts it as a background job; refuses if any `{output}.*` file exists |
+| `job_status`, `job_wait`, `job_cancel` | a job's state and the end of its log; wait (up to 120 s per call); stop it |
+| `results` | a finished run's parameters, credible sets with their top variants and PIPs, and the highest-PIP variants |
+
+A job runs fqtl's own binary in its own process group, logs to `{output}.log`, and leaves
+`{output}.cmd.sh` to replay it. Jobs end when the server ends.
+
 ## License
 
 MIT

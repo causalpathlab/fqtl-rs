@@ -91,6 +91,8 @@ existing code in line with them; new code follows them from the start.
 - No `unwrap`/`expect`/`assert!` on user input; keep those for internal
   invariants.
 - Each command logs one start line and one finish line (written by `main`).
+- Logs go to stderr (`log`/`env_logger`), never stdout: `fqtl mcp` speaks
+  JSON-RPC on stdout, and its jobs' output goes to `{out}.log`.
 
 ## Checks before every commit
 

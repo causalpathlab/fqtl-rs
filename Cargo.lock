@@ -1122,6 +1122,7 @@ dependencies = [
  "colored",
  "env_logger",
  "flate2",
+ "libc",
  "log",
  "nalgebra 0.34.2",
  "nalgebra-sparse",
