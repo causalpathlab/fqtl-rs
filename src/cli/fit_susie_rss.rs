@@ -1,7 +1,7 @@
 //! `fit-susie-rss`: SuSiE fine-mapping from GWAS summary statistics and an LD
-//! reference panel, fit by CAVI or MCMC on the RSS likelihood, or by the
+//! reference panel, fit by IBSS or MCMC on the RSS likelihood, or by the
 //! ridge-PRS route (`--prs`: predict phenotypes from z-scores, then fit SuSiE on
-//! them with CAVI).
+//! them with IBSS).
 
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
@@ -17,8 +17,8 @@ use fqtl_rs::summary_stats::pipeline::{
 };
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
 use fqtl_rs::summary_stats::rss::RssSvd;
-use fqtl_rs::susie::cavi::CaviSusieParams;
-use fqtl_rs::susie::{fit_block_cavi, BlockFitResult, CaviRss, McmcFitParams, McmcSampler};
+use fqtl_rs::susie::ibss::IbssParams;
+use fqtl_rs::susie::{fit_block_ibss, BlockFitResult, IbssRss, McmcFitParams, McmcSampler};
 
 use super::common::{
     at_least, non_negative, positive, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, RunArgs,
@@ -30,7 +30,7 @@ use super::common::{
 #[serde(rename_all = "kebab-case")]
 pub enum RssAlgorithm {
     /// Coordinate ascent (IBSS), as susieR's susie_rss
-    Cavi,
+    Ibss,
     /// Gibbs sampling of SuSiE's model, each effect on one variant or off,
     /// with the share of effects off sampled too (not with --prs)
     Mcmc,
@@ -104,7 +104,7 @@ pub struct FitSusieRssArgs {
     #[arg(
         long,
         value_enum,
-        default_value = "cavi",
+        default_value = "ibss",
         help_heading = "Algorithm",
         help = "Inference algorithm"
     )]
@@ -131,7 +131,7 @@ pub struct FitSusieRssArgs {
         long,
         default_value_t = 100,
         help_heading = "Algorithm",
-        help = "Max CAVI (IBSS) sweeps"
+        help = "Max IBSS sweeps"
     )]
     pub num_iterations: usize,
 
@@ -140,7 +140,7 @@ pub struct FitSusieRssArgs {
         value_parser = non_negative::<f64>(),
         default_value_t = 1e-3,
         help_heading = "Algorithm",
-        help = "ELBO convergence tolerance (cavi)"
+        help = "ELBO convergence tolerance (ibss)"
     )]
     pub tol: f64,
 
@@ -189,7 +189,7 @@ impl FitSusieRssArgs {
     /// The algorithm to run, after checking it against `--prs`.
     fn algorithm(&self) -> Result<RssAlgorithm> {
         if self.prs && self.algorithm == RssAlgorithm::Mcmc {
-            bail!("--prs runs cavi, not mcmc");
+            bail!("--prs runs ibss, not mcmc");
         }
         Ok(self.algorithm)
     }
@@ -248,7 +248,7 @@ pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
     let results = match (algo, args.prs) {
         (RssAlgorithm::Mcmc, _) => fit_mcmc(args, &input, &blocks, &run)?,
         (_, true) => fit_prs(args, &input, &blocks, &run)?,
-        (RssAlgorithm::Cavi, false) => fit_cavi(args, &input, &blocks, &run)?,
+        (RssAlgorithm::Ibss, false) => fit_ibss(args, &input, &blocks, &run)?,
     };
 
     let out = args.shard.output(&args.run.output);
@@ -289,29 +289,29 @@ fn assign_traits_to_blocks(
     Ok(assigned.skipped)
 }
 
-/// CAVI settings; each block sets the starting prior variance.
-fn cavi_params(args: &FitSusieRssArgs, run: &RssRunParams) -> CaviSusieParams {
+/// IBSS settings; each block sets the starting prior variance.
+fn ibss_params(args: &FitSusieRssArgs, run: &RssRunParams) -> IbssParams {
     info!(
-        "CAVI: L={}, num_iterations={}, tol={}",
+        "IBSS: L={}, num_iterations={}, tol={}",
         run.num_components, args.num_iterations, args.tol
     );
-    CaviSusieParams {
+    IbssParams {
         num_components: run.num_components,
         max_iter: args.num_iterations,
         tol: args.tol,
-        ..CaviSusieParams::default()
+        ..IbssParams::default()
     }
 }
 
-/// CAVI on the RSS likelihood.
-fn fit_cavi(
+/// IBSS on the RSS likelihood.
+fn fit_ibss(
     args: &FitSusieRssArgs,
     input: &SumstatInput,
     blocks: &[usize],
     run: &RssRunParams,
 ) -> Result<BlockResults> {
-    let fitter = CaviRss {
-        params: cavi_params(args, run),
+    let fitter = IbssRss {
+        params: ibss_params(args, run),
     };
     run_blocks(input, blocks, &fitter, run)
 }
@@ -360,7 +360,7 @@ fn fit_prs(
         yhat.ncols(),
         args.ridge_lambda,
     );
-    let params = cavi_params(args, run);
+    let params = ibss_params(args, run);
     // the predicted phenotypes are on the phenotype scale
     let rss = RssParams {
         prior_scale: 1.0,
@@ -379,7 +379,7 @@ fn fit_prs(
         let y = subset_columns(&yhat, traits.iter().copied())?;
         let x_block = block_genotypes(&input.geno, block);
         // on the phenotype scale: h²/L from this block's own LDSC h²
-        // the h² only sets where CAVI starts: a failed SVD leaves the floor
+        // the h² only sets where IBSS starts: a failed SVD leaves the floor
         let prior_variance = match rss.prior_var {
             Some(v) => v,
             None => match RssSvd::from_genotypes(&x_block, rss.max_rank, rss.lambda) {
@@ -400,13 +400,13 @@ fn fit_prs(
             },
         };
         log::debug!("block {}: prior_var {prior_variance}", block.block_idx);
-        let params = CaviSusieParams {
+        let params = IbssParams {
             prior_variance: prior_variance.into(),
             // already on the phenotype scale
             scale_prior_variance: false,
             ..params.clone()
         };
-        let fit = fit_block_cavi(&x_block, &y, &params)?;
+        let fit = fit_block_ibss(&x_block, &y, &params)?;
         // back to every trait's column; the others stay zero
         let mut full = BlockFitResult::zeros(block.num_snps(), t, fit.avg_elbo);
         let variants: Vec<usize> = (0..block.num_snps()).collect();

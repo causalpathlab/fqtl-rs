@@ -380,7 +380,7 @@ pub struct SusieModelArgs {
         help_heading = "Model",
         value_parser = positive::<f32>(),
         help = "Prior variance of one effect",
-        long_help = "Prior variance of one effect. CAVI starts each effect there and then\n\
+        long_help = "Prior variance of one effect. IBSS starts each effect there and then\n\
                      estimates its own prior variance (an effect estimated at 0 is\n\
                      inactive), as susieR; MCMC starts there and samples it (a conjugate\n\
                      inverse-gamma Gibbs step, prior InvGamma(1, 0.01) on the z-score scale).\n\

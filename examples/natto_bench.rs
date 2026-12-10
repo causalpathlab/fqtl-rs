@@ -1,4 +1,4 @@
-//! Benchmark: NATTO vs CAVI SuSiE under confounding. Writes a long TSV of
+//! Benchmark: NATTO vs IBSS SuSiE under confounding. Writes a long TSV of
 //! per-variant PIPs, with NATTO's round-1 z (NaN for SuSiE).
 //! Usage: cargo run --release --example natto_bench -- OUT.tsv [REPS] [w|noise]
 
@@ -8,7 +8,7 @@ use fqtl_rs::natto::{compute_genotype_pcs, fit_natto, NattoParams};
 use fqtl_rs::simulation::dosage_confounded::{
     simulate_dosage_confounded, DosageSimParams, NoiseModel,
 };
-use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviSusieParams};
+use fqtl_rs::susie::ibss::{fit_susie_ibss, IbssParams};
 use nalgebra::{DMatrix, DVector};
 use std::io::Write;
 
@@ -36,7 +36,7 @@ fn susie_pip(g: &DMatrix<f64>, y: &[f64]) -> Vec<f64> {
     let dev = Device::Cpu;
     let xt = Tensor::from_vec(xv, (n, p), &dev).unwrap();
     let yt = Tensor::from_vec(yv, (n,), &dev).unwrap();
-    fit_susie_cavi(&xt, &yt, &CaviSusieParams::default())
+    fit_susie_ibss(&xt, &yt, &IbssParams::default())
         .unwrap()
         .pip
 }

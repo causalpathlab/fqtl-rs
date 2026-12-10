@@ -1,6 +1,6 @@
 //! Shared pipeline infrastructure for summary-statistics fine-mapping.
 //!
-//! `fit-susie-rss` (CAVI, MCMC and the ridge-PRS route) and `fit-susie` share
+//! `fit-susie-rss` (IBSS, MCMC and the ridge-PRS route) and `fit-susie` share
 //! the input parsing, LD block selection and the per-block runner
 //! ([`fit_blocks`]). The RSS fitting strategy is abstracted via
 //! [`RssBlockFitter`].
@@ -31,7 +31,7 @@ use crate::summary_stats::{
 
 // ── Shared result types ─────────────────────────────────────────────────────
 
-/// Result from fitting a single block (shared by CAVI and MCMC).
+/// Result from fitting a single block (shared by IBSS and MCMC).
 #[derive(Debug)]
 pub struct BlockFitResult {
     /// Per-(SNP, trait) posterior inclusion probabilities, shape (p, k).
@@ -40,7 +40,7 @@ pub struct BlockFitResult {
     pub posterior_mean: DMatrix<f32>,
     /// Posterior std of effect sizes, shape (p, k).
     pub posterior_se: DMatrix<f32>,
-    /// Diagnostic score (mean ELBO over the fitted traits for CAVI, NaN for
+    /// Diagnostic score (mean ELBO over the fitted traits for IBSS, NaN for
     /// MCMC).
     pub avg_elbo: f32,
     /// Per trait column, its credible sets over the block's variants; none for
@@ -924,14 +924,14 @@ mod tests {
     /// variance included, must not depend on the other blocks.
     #[test]
     fn a_blocks_fit_does_not_depend_on_the_other_blocks() {
-        use crate::susie::cavi::CaviSusieParams;
-        use crate::susie::rss::CaviRss;
+        use crate::susie::ibss::IbssParams;
+        use crate::susie::rss::IbssRss;
         let signal = block_data(300, 15, 2, Some(7), 5);
         let null = block_data(300, 20, 2, None, 6);
-        let fitter = CaviRss {
-            params: CaviSusieParams {
+        let fitter = IbssRss {
+            params: IbssParams {
                 num_components: 3,
-                ..CaviSusieParams::default()
+                ..IbssParams::default()
             },
         };
         let alone = run_blocks(&input_of(&[&signal]), &[0], &fitter, &run_params()).unwrap();

@@ -15,7 +15,7 @@ use fqtl_rs::summary_stats::pipeline::{
     write_fine_mapping, BlockFitResult, BlockTraitFit, GenotypeInputParams,
 };
 use fqtl_rs::summary_stats::LdBlock;
-use fqtl_rs::susie::cavi::CaviSusieParams;
+use fqtl_rs::susie::ibss::IbssParams;
 use fqtl_rs::susie::individual::{block_marginal_z, fit_block_susie, unusable_traits};
 
 use super::common::{
@@ -52,7 +52,7 @@ pub struct FitSusieArgs {
         long,
         default_value_t = 100,
         help_heading = "Algorithm",
-        help = "Max CAVI (IBSS) sweeps"
+        help = "Max IBSS sweeps"
     )]
     pub num_iterations: usize,
 
@@ -126,18 +126,18 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
     let per_block = &assigned.per_block;
 
     // ── fit ─────────────────────────────────────────────────────────────
-    let mut params = CaviSusieParams {
+    let mut params = IbssParams {
         num_components: args.model.num_components,
         max_iter: args.num_iterations,
         tol: args.tol,
-        ..CaviSusieParams::default()
+        ..IbssParams::default()
     };
     if let Some(v) = args.model.prior_var {
         params.prior_variance = v.into();
     }
     let num_jobs = args.run.num_jobs();
     info!(
-        "CAVI: L={}, prior_var={}, jobs: {}",
+        "IBSS: L={}, prior_var={}, jobs: {}",
         params.num_components, params.prior_variance, num_jobs
     );
     // the block's dosages (missing calls NaN) and its traits

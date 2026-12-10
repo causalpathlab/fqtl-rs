@@ -12,8 +12,8 @@ use crate::stats::mean_sd_sample;
 use crate::summary_stats::pipeline::{BlockFitResult, ElboMean};
 use crate::summary_stats::rss::{observed_groups, ObservedGroup};
 use crate::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
-use crate::susie::cavi::{fit_susie_cavi_traits, CaviSusieParams};
-use crate::susie::prs::cavi_block_result;
+use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams};
+use crate::susie::prs::ibss_block_result;
 use anyhow::{anyhow, ensure, Result};
 use nalgebra::DMatrix;
 
@@ -183,14 +183,14 @@ fn fit_group(
     y: &DMatrix<f64>,
     w: &DMatrix<f64>,
     group: &ObservedGroup,
-    params: &CaviSusieParams,
+    params: &IbssParams,
     z: &mut DMatrix<f32>,
 ) -> Result<(BlockFitResult, usize, Vec<usize>)> {
     let g = prepare(x, y, w, group)?;
     ensure!(!g.kept.is_empty(), "no variant has variance left");
     let x32 = g.x.map(|v| v as f32);
-    let fits = fit_susie_cavi_traits(&g.x.to_tensor(&Device::Cpu)?, &g.y, params)?;
-    let (mut fit, num_fitted) = cavi_block_result(fits, &x32, &group.cols);
+    let fits = fit_susie_ibss_traits(&g.x.to_tensor(&Device::Cpu)?, &g.y, params)?;
+    let (mut fit, num_fitted) = ibss_block_result(fits, &x32, &group.cols);
     // per allele, as susieR's coef and susie_get_posterior_sd
     for (r, &sd) in g.csd.iter().enumerate() {
         let sd = sd as f32;
@@ -221,7 +221,7 @@ pub fn fit_block_susie(
     x: &DMatrix<f32>,
     y: &DMatrix<f64>,
     w: &DMatrix<f64>,
-    params: &CaviSusieParams,
+    params: &IbssParams,
 ) -> Result<(BlockFitResult, DMatrix<f32>)> {
     let (p, k) = (x.ncols(), y.ncols());
     let mut out = BlockFitResult::zeros(p, k, 0.0);
@@ -287,9 +287,9 @@ mod tests {
             x[(i, 4)] = (3.0 * w[(i, 0)]) as f32;
         }
         assert!(unusable_traits(&y, &w).is_empty());
-        let params = CaviSusieParams {
+        let params = IbssParams {
             num_components: 3,
-            ..CaviSusieParams::default()
+            ..IbssParams::default()
         };
         let (fit, z) = fit_block_susie(&x, &y, &w, &params).unwrap();
         for j in [0, 4] {
@@ -311,7 +311,7 @@ mod tests {
         y2.set_column(0, &y.column(0));
         y2[(0, 1)] = 1.0;
         y2[(1, 1)] = 2.0;
-        let (fit, z) = fit_block_susie(&x, &y2, &w, &CaviSusieParams::default()).unwrap();
+        let (fit, z) = fit_block_susie(&x, &y2, &w, &IbssParams::default()).unwrap();
         assert!(fit.pip[(2, 0)] > 0.99);
         assert!(fit.pip.column(1).iter().all(|&v| v == 0.0));
         assert!(z.column(1).iter().all(|v| v.is_nan()));

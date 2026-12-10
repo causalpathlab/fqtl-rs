@@ -36,13 +36,13 @@ cargo build --release --features cuda    # Linux + CUDA
   genotypes (the finemapping vignette's recipe), then `susie()` at its defaults (checked
   against susieR 0.14.2 in `tests/susier_reference.rs`)
 - **`fit-susie-rss`** — SuSiE from GWAS z-scores and an LD reference panel
-  (`--algorithm cavi|mcmc`, CAVI as susieR's `susie_rss`; `--prs` predicts phenotypes by
-  ridge PRS, then fits SuSiE on them with CAVI)
+  (`--algorithm ibss|mcmc`, IBSS as susieR's `susie_rss`; `--prs` predicts phenotypes by
+  ridge PRS, then fits SuSiE on them with IBSS)
 - **`fit-regression`** — generic SGVB regression
   (`--likelihood gaussian|poisson|negbin` × `--model gaussian|susie`)
 
 Flags mean the same thing in every command: `-L/--num-components`, `--num-iterations`,
-`--jobs`, `-o/--output`; for CAVI (`fit-susie`, `fit-susie-rss`), `--tol`; for SGVB
+`--jobs`, `-o/--output`; for IBSS (`fit-susie`, `fit-susie-rss`), `--tol`; for SGVB
 (`fit-regression`), `--learning-rate`, `--num-mc-samples` and `--device`/`--device-id`.
 See `docs/CONVENTIONS.md`.
 

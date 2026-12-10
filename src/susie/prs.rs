@@ -1,39 +1,39 @@
-//! Per-block fine-mapping for the ridge-PRS route: runs CAVI SuSiE (`susie::cavi`) on
+//! Per-block fine-mapping for the ridge-PRS route: runs IBSS SuSiE (`susie::ibss`) on
 //! every trait of an LD block at once and returns a `BlockFitResult`.
 
 use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
 use crate::summary_stats::pipeline::BlockFitResult;
-use crate::susie::cavi::{fit_susie_cavi_traits, CaviSusieParams, CaviSusieResult};
+use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams, IbssResult};
 use crate::susie::susie_credible_sets;
 use anyhow::Result;
 use log::warn;
 use nalgebra::DMatrix;
 
-/// Fit a single block using CAVI SuSiE on individual-level data: every column of
+/// Fit a single block using IBSS SuSiE on individual-level data: every column of
 /// `y_block` (NaN = missing) at once, sharing the work on `x_block`. A column that
 /// cannot be fitted gets zero PIPs and effects, with a warning.
 ///
-pub fn fit_block_cavi(
+pub fn fit_block_ibss(
     x_block: &DMatrix<f32>,
     y_block: &DMatrix<f32>,
-    params: &CaviSusieParams,
+    params: &IbssParams,
 ) -> Result<BlockFitResult> {
     let x = x_block.to_tensor(&Device::Cpu)?;
-    let fits = fit_susie_cavi_traits(&x, &y_block.map(f64::from), params)?;
+    let fits = fit_susie_ibss_traits(&x, &y_block.map(f64::from), params)?;
     let traits: Vec<usize> = (0..y_block.ncols()).collect();
-    Ok(cavi_block_result(fits, x_block, &traits).0)
+    Ok(ibss_block_result(fits, x_block, &traits).0)
 }
 
-/// Per-trait CAVI fits (a failed trait gets zero results, with a warning) as
+/// Per-trait IBSS fits (a failed trait gets zero results, with a warning) as
 /// one block result, with credible sets pure in `x` (the genotypes of the
 /// fitted variants), and the number of traits fitted. The ELBO is the mean
 /// over the fitted traits. Posterior means and sds are susieR's
 /// (`coef`, `susie_get_posterior_sd`) per unit of the design's columns.
 /// `traits` names each fit's trait (its column in the caller's block) in
 /// warnings.
-pub(crate) fn cavi_block_result(
-    fits: Vec<Result<CaviSusieResult>>,
+pub(crate) fn ibss_block_result(
+    fits: Vec<Result<IbssResult>>,
     x: &DMatrix<f32>,
     traits: &[usize],
 ) -> (BlockFitResult, usize) {
@@ -44,7 +44,7 @@ pub(crate) fn cavi_block_result(
         let result = match result {
             Ok(r) => r,
             Err(e) => {
-                warn!("CAVI: trait {} skipped: {e}", traits[tt]);
+                warn!("IBSS: trait {} skipped: {e}", traits[tt]);
                 continue;
             }
         };

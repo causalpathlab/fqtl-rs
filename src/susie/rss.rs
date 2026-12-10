@@ -1,4 +1,4 @@
-//! SuSiE on summary statistics by CAVI, as susieR's `susie_rss`: the
+//! SuSiE on summary statistics by IBSS, as susieR's `susie_rss`: the
 //! z-scores are projected into the eigen-space of the LD reference
 //! ([`RssSvd`]), where they follow a regression on the projected design with
 //! unit residual variance.
@@ -7,19 +7,19 @@ use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
 use crate::summary_stats::pipeline::{BlockFitResult, ElboMean, RssBlockFitter, RssParams};
 use crate::summary_stats::rss::{fittable_groups, ObservedGroup, RssSvd};
-use crate::susie::cavi::{fit_susie_cavi_traits, CaviResponse, CaviSusieParams};
-use crate::susie::prs::cavi_block_result;
+use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams, IbssResponse};
+use crate::susie::prs::ibss_block_result;
 use anyhow::Result;
 use nalgebra::DMatrix;
 
-/// CAVI SuSiE on summary statistics (deterministic: the seed is unused).
-pub struct CaviRss {
-    /// CAVI settings; the response is set to [`CaviResponse::Rss`] and the
+/// IBSS SuSiE on summary statistics (deterministic: the seed is unused).
+pub struct IbssRss {
+    /// IBSS settings; the response is set to [`IbssResponse::Rss`] and the
     /// starting prior variance to [`RssParams::start_prior_var`] here.
-    pub params: CaviSusieParams,
+    pub params: IbssParams,
 }
 
-impl RssBlockFitter for CaviRss {
+impl RssBlockFitter for IbssRss {
     fn fit_block(
         &self,
         x_block: &DMatrix<f32>,
@@ -27,8 +27,8 @@ impl RssBlockFitter for CaviRss {
         rss_params: &RssParams,
         _seed: u64,
     ) -> Result<BlockFitResult> {
-        let mut params = CaviSusieParams {
-            response: CaviResponse::Rss,
+        let mut params = IbssParams {
+            response: IbssResponse::Rss,
             ..self.params.clone()
         };
         fit_rss_groups(
@@ -39,14 +39,14 @@ impl RssBlockFitter for CaviRss {
             |x_obs, svd, y, group, prior_var| {
                 params.prior_variance = prior_var.into();
                 let design = svd.x_design().to_tensor(&Device::Cpu)?;
-                let fits = fit_susie_cavi_traits(&design, &y.map(f64::from), &params)?;
-                Ok(cavi_block_result(fits, x_obs, &group.cols))
+                let fits = fit_susie_ibss_traits(&design, &y.map(f64::from), &params)?;
+                Ok(ibss_block_result(fits, x_obs, &group.cols))
             },
         )
     }
 
     fn method_name(&self) -> &str {
-        "CAVI"
+        "IBSS"
     }
 }
 
@@ -119,12 +119,12 @@ mod tests {
         (xs, z)
     }
 
-    fn fitter() -> CaviRss {
-        CaviRss {
-            params: CaviSusieParams {
+    fn fitter() -> IbssRss {
+        IbssRss {
+            params: IbssParams {
                 num_components: 3,
                 tol: 1e-6,
-                ..CaviSusieParams::default()
+                ..IbssParams::default()
             },
         }
     }
