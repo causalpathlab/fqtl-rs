@@ -1,6 +1,8 @@
 //! `fit-susie`: SuSiE fine-mapping on individual-level genotypes and a phenotype,
-//! one fit per LD block, by CAVI (IBSS). Covariates are regressed out of
-//! the phenotype first; genotypes and the residual phenotype are standardized.
+//! one fit per LD block, as susieR documents for covariates: the covariates
+//! and an intercept are regressed out of both the phenotype and the
+//! genotypes, then `susie()` runs at its defaults
+//! ([`fqtl_rs::susie::individual`]).
 
 use anyhow::{ensure, Result};
 use clap::Args;
@@ -8,19 +10,13 @@ use log::{info, warn};
 use nalgebra::DMatrix;
 use serde::Serialize;
 
-use fqtl_rs::linalg::dmatrix::{subset_columns, subset_rows};
-use fqtl_rs::linalg::traits::MatOps;
-use fqtl_rs::stats::{is_degenerate, mean_sd, standardize};
 use fqtl_rs::summary_stats::pipeline::{
-    block_genotypes, filter_individuals, fit_blocks_with, read_genotypes, report_top_hits,
-    select_ld_blocks, write_fine_mapping, BlockFitResult, BlockTraitFit, GenotypeInputParams,
+    filter_individuals, fit_blocks_with, read_genotypes, report_top_hits, select_ld_blocks,
+    write_fine_mapping, BlockFitResult, BlockTraitFit, GenotypeInputParams,
 };
-use fqtl_rs::summary_stats::rss::observed_groups;
 use fqtl_rs::summary_stats::LdBlock;
-use fqtl_rs::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
 use fqtl_rs::susie::cavi::CaviSusieParams;
-use fqtl_rs::susie::fit_block_cavi;
-use std::borrow::Cow;
+use fqtl_rs::susie::individual::{block_marginal_z, fit_block_susie, unusable_traits};
 
 use super::common::{
     at_least, block_costs, non_negative, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs,
@@ -87,7 +83,7 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
     args.run.init()?;
 
     // ── data ────────────────────────────────────────────────────────────
-    // missing calls stay missing: each block is standardized on its observed calls
+    // missing calls stay missing: each block fills them with the variant's mean
     let mut geno = read_genotypes(&GenotypeInputParams {
         impute_missing: false,
         ..GenotypeInputParams::from(&args.genotypes)
@@ -104,7 +100,7 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
         pheno.w.ncols()
     );
     let names = &pheno.names;
-    let (y, mut skipped) = residual_phenotypes(&pheno.y, &pheno.w);
+    let mut skipped = unusable_traits(&pheno.y, &pheno.w);
     for (t, why) in &skipped {
         warn!("trait {}: {why}; not fitted", names[*t]);
     }
@@ -144,6 +140,14 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
         "CAVI: L={}, prior_var={}, jobs: {}",
         params.num_components, params.prior_variance, num_jobs
     );
+    // the block's dosages (missing calls NaN) and its traits
+    let block_data = |block_idx: usize, block: &LdBlock| {
+        let x = geno
+            .genotypes
+            .columns(block.snp_start, block.num_snps())
+            .clone_owned();
+        (x, pheno.y.select_columns(&per_block[block_idx]))
+    };
     // a skipped (under 10 variants) or failed block: zero results, but its
     // marginal z-scores are still reported
     let zeros = |block_idx: usize, block: &LdBlock, avg_elbo: f32| {
@@ -152,9 +156,8 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
         let z = if k == 0 {
             DMatrix::zeros(m, 0)
         } else {
-            subset_columns(&y, traits.iter().copied())
-                .and_then(|y_block| marginal_z(&block_genotypes(&geno, block), &y_block))
-                .unwrap_or_else(|_| DMatrix::from_element(m, k, f32::NAN))
+            let (x, y_block) = block_data(block_idx, block);
+            block_marginal_z(&x, &y_block, &pheno.w)
         };
         BlockTraitFit::new(traits.clone(), BlockFitResult::zeros(m, k, avg_elbo), z)
     };
@@ -170,10 +173,8 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
             if traits.is_empty() {
                 return Ok(zeros(block_idx, block, 0.0));
             }
-            let x_block = block_genotypes(&geno, block);
-            let y_block = subset_columns(&y, traits.iter().copied())?;
-            let z = marginal_z(&x_block, &y_block)?;
-            let fit = fit_block_cavi(&x_block, &y_block, &params)?;
+            let (x, y_block) = block_data(block_idx, block);
+            let (fit, z) = fit_block_susie(&x, &y_block, &pheno.w, &params)?;
             Ok(BlockTraitFit::new(traits.clone(), fit, z))
         },
     )?;
@@ -191,97 +192,4 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
         "traits": names,
         "skipped_traits": skipped_json(names, &skipped),
     }))
-}
-
-/// Each column of `y` (NaN = missing) on its observed rows: the residual after
-/// least squares on an intercept and the covariates `w`, scaled to unit
-/// variance; NaN where missing. Columns missing the same rows share one fit.
-/// Columns that cannot be used come back as `(column, reason)`, all NaN.
-fn residual_phenotypes(y: &DMatrix<f64>, w: &DMatrix<f64>) -> (DMatrix<f32>, Vec<(usize, String)>) {
-    let mut out = DMatrix::<f32>::from_element(y.nrows(), y.ncols(), f32::NAN);
-    let mut skipped = Vec::new();
-    for group in observed_groups(y) {
-        let fitted = (|| {
-            let rows = || group.rows.iter().copied();
-            let y_obs = subset_rows(&subset_columns(y, group.cols.iter().copied())?, rows())?;
-            residual_phenotype(&y_obs, &subset_rows(w, rows())?)
-        })();
-        match fitted {
-            Ok(resids) => {
-                for (c, res) in group.cols.iter().zip(resids) {
-                    match res {
-                        Ok(r) => {
-                            for (&i, &v) in group.rows.iter().zip(r.iter()) {
-                                out[(i, *c)] = v;
-                            }
-                        }
-                        Err(e) => skipped.push((*c, e.to_string())),
-                    }
-                }
-            }
-            Err(e) => skipped.extend(group.cols.iter().map(|&c| (c, e.to_string()))),
-        }
-    }
-    skipped.sort_by_key(|(c, _)| *c);
-    (out, skipped)
-}
-
-/// Marginal z-scores (variants × traits) of the columns of `y` (NaN = missing)
-/// on the block's variants. Each group of traits missing the same rows is
-/// computed on those observed rows, with the genotypes re-standardized there.
-fn marginal_z(x_block: &DMatrix<f32>, y: &DMatrix<f32>) -> Result<DMatrix<f32>> {
-    let mut z = DMatrix::<f32>::zeros(x_block.ncols(), y.ncols());
-    for group in observed_groups(y) {
-        let x = if group.rows.len() == x_block.nrows() {
-            Cow::Borrowed(x_block)
-        } else {
-            let mut x = subset_rows(x_block, group.rows.iter().copied())?;
-            x.scale_columns_inplace();
-            Cow::Owned(x)
-        };
-        let y_obs = subset_rows(
-            &subset_columns(y, group.cols.iter().copied())?,
-            group.rows.iter().copied(),
-        )?;
-        let yty = compute_yty_diagonal(&y_obs);
-        for rec in compute_block_sumstats(&x, &y_obs, &yty, 0) {
-            z[(rec.snp_idx, group.cols[rec.trait_idx])] = rec.z;
-        }
-    }
-    Ok(z)
-}
-
-/// Residuals of the columns of `y` (n × k, all observed) after least squares on
-/// an intercept and the covariates `w`, each scaled to unit variance (n × 1).
-/// One decomposition of the design for all columns; a column with no variance
-/// left is an error of its own.
-fn residual_phenotype(y: &DMatrix<f64>, w: &DMatrix<f64>) -> Result<Vec<Result<DMatrix<f32>>>> {
-    let n = y.nrows();
-    ensure!(
-        n > w.ncols() + 2,
-        "only {n} observed values for {} covariates",
-        w.ncols()
-    );
-    let design = DMatrix::from_fn(
-        n,
-        w.ncols() + 1,
-        |i, j| if j == 0 { 1.0 } else { w[(i, j - 1)] },
-    );
-    let svd = design.clone().svd(true, true);
-    Ok(y.column_iter()
-        .map(|col| {
-            let yv = col.into_owned();
-            let coef = svd
-                .solve(&yv, 1e-10)
-                .map_err(|e| anyhow::anyhow!("regressing out covariates: {e}"))?;
-            let mut resid: Vec<f64> = (yv - &design * coef).iter().copied().collect();
-            let (m, sd) = mean_sd(&resid);
-            ensure!(
-                !is_degenerate(m, sd),
-                "phenotype has no variance left after regressing out covariates"
-            );
-            standardize(&mut resid);
-            Ok(DMatrix::from_fn(n, 1, |i, _| resid[i] as f32))
-        })
-        .collect())
 }

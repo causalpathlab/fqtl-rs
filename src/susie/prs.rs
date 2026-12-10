@@ -3,7 +3,6 @@
 
 use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
-use crate::stats::mixture_mean_se;
 use crate::summary_stats::pipeline::BlockFitResult;
 use crate::susie::cavi::{fit_susie_cavi_traits, CaviSusieParams, CaviSusieResult};
 use crate::susie::susie_credible_sets;
@@ -22,16 +21,21 @@ pub fn fit_block_cavi(
 ) -> Result<BlockFitResult> {
     let x = x_block.to_tensor(&Device::Cpu)?;
     let fits = fit_susie_cavi_traits(&x, &y_block.map(f64::from), params)?;
-    Ok(cavi_block_result(fits, x_block).0)
+    let traits: Vec<usize> = (0..y_block.ncols()).collect();
+    Ok(cavi_block_result(fits, x_block, &traits).0)
 }
 
 /// Per-trait CAVI fits (a failed trait gets zero results, with a warning) as
 /// one block result, with credible sets pure in `x` (the genotypes of the
 /// fitted variants), and the number of traits fitted. The ELBO is the mean
-/// over the fitted traits.
+/// over the fitted traits. Posterior means and sds are susieR's
+/// (`coef`, `susie_get_posterior_sd`) per unit of the design's columns.
+/// `traits` names each fit's trait (its column in the caller's block) in
+/// warnings.
 pub(crate) fn cavi_block_result(
     fits: Vec<Result<CaviSusieResult>>,
     x: &DMatrix<f32>,
+    traits: &[usize],
 ) -> (BlockFitResult, usize) {
     let (p, t) = (x.ncols(), fits.len());
     let mut out = BlockFitResult::zeros(p, t, 0.0);
@@ -40,27 +44,22 @@ pub(crate) fn cavi_block_result(
         let result = match result {
             Ok(r) => r,
             Err(e) => {
-                warn!("CAVI: trait {tt} skipped: {e}");
+                warn!("CAVI: trait {} skipped: {e}", traits[tt]);
                 continue;
             }
         };
-        let sd: Vec<Vec<f64>> = result
-            .s2
-            .iter()
-            .map(|s| s.iter().map(|v| v.sqrt()).collect())
-            .collect();
-        let (mean, se) = mixture_mean_se(p, &result.alpha, &result.mu, &sd);
+        let (mean, sd) = (result.beta_mean(), result.beta_sd());
         for j in 0..p {
             out.pip[(j, tt)] = result.pip[j] as f32;
             out.posterior_mean[(j, tt)] = mean[j] as f32;
-            out.posterior_se[(j, tt)] = se[j] as f32;
+            out.posterior_se[(j, tt)] = sd[j] as f32;
         }
         let alpha: Vec<Vec<f32>> = result
             .alpha
             .iter()
             .map(|a| a.iter().map(|&w| w as f32).collect())
             .collect();
-        out.credible_sets[tt] = susie_credible_sets(&alpha, x);
+        out.credible_sets[tt] = susie_credible_sets(&alpha, Some(&result.active()), x);
         if let Some(&last_elbo) = result.elbo_trace.last() {
             out.avg_elbo += last_elbo as f32;
             num_fitted += 1;

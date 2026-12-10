@@ -31,8 +31,10 @@ cargo build --release --features cuda    # Linux + CUDA
 ### Fine-mapping and regression
 
 - **`fit-natto`** — NATTO: nuisance-adjusted causal selection of 0/1/2 variants (individual-level)
-- **`fit-susie`** — SuSiE on individual-level genotypes and a phenotype, per LD block
-  by CAVI (covariates are regressed out of the phenotype)
+- **`fit-susie`** — SuSiE on individual-level genotypes and a phenotype, per LD block,
+  as susieR: covariates and an intercept are regressed out of both the phenotype and the
+  genotypes (the finemapping vignette's recipe), then `susie()` at its defaults (checked
+  against susieR 0.14.2 in `tests/susier_reference.rs`)
 - **`fit-susie-rss`** — SuSiE from GWAS z-scores and an LD reference panel
   (`--algorithm cavi|mcmc`, CAVI as susieR's `susie_rss`; `--prs` predicts phenotypes by
   ridge PRS, then fits SuSiE on them with CAVI)

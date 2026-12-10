@@ -402,18 +402,15 @@ fn fit_prs(
         log::debug!("block {}: prior_var {prior_variance}", block.block_idx);
         let params = CaviSusieParams {
             prior_variance: prior_variance.into(),
+            // already on the phenotype scale
+            scale_prior_variance: false,
             ..params.clone()
         };
-        let mut fit = fit_block_cavi(&x_block, &y, &params)?;
+        let fit = fit_block_cavi(&x_block, &y, &params)?;
         // back to every trait's column; the others stay zero
         let mut full = BlockFitResult::zeros(block.num_snps(), t, fit.avg_elbo);
-        for (c, &k) in traits.iter().enumerate() {
-            full.pip.set_column(k, &fit.pip.column(c));
-            full.posterior_mean
-                .set_column(k, &fit.posterior_mean.column(c));
-            full.posterior_se.set_column(k, &fit.posterior_se.column(c));
-            full.credible_sets[k] = std::mem::take(&mut fit.credible_sets[c]);
-        }
+        let variants: Vec<usize> = (0..block.num_snps()).collect();
+        full.absorb(fit, &variants, &traits);
         Ok(full)
     })?;
 

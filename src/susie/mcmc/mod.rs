@@ -131,7 +131,7 @@ impl RssBlockFitter for McmcSampler {
                         .column_mut(c)
                         .copy_from_slice(&result.posterior_std_beta);
                     let alphas = mean_alphas(&result.samples, p_obs);
-                    fit.credible_sets[c] = susie_credible_sets(&alphas, x_obs);
+                    fit.credible_sets[c] = susie_credible_sets(&alphas, None, x_obs);
                 }
                 // no ELBO
                 Ok((fit, 0))

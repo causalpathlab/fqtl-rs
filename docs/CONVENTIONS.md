@@ -87,19 +87,24 @@ existing code in line with them; new code follows them from the start.
     - `cs` is the number (1, 2, …) of the effect whose credible set holds the
       variant, null for none, within the block, so (trait, block, cs) names
       a set; a variant in several sets gets the one where its α is largest.
-    - `posterior_mean` = Σₗ αₗⱼ bₗⱼ; `posterior_se` =
-      √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − posterior_mean²). For SuSiE, bₗⱼ and sₗⱼ are
-      effect l's posterior mean and sd; for NATTO, θⱼ and its IJ se from the
-      round that selected effect l.
+    - `posterior_mean` = Σₗ αₗⱼ bₗⱼ, with bₗⱼ and sₗⱼ effect l's posterior
+      mean and sd (SuSiE) or θⱼ and its IJ se from the round that selected
+      effect l (NATTO). `posterior_se` is, for SuSiE, susieR's
+      `susie_get_posterior_sd`, √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − (αₗⱼbₗⱼ)²) (the
+      effects independent a posteriori); for NATTO,
+      √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − posterior_mean²).
+    - fit-susie reports them per allele (susieR's `coef`); fit-susie-rss per
+      sd of the genotype.
     - NATTO adds `theta theta_se`: the final round's unshrunk adjusted
       contrast and its IJ se.
   - `{out}.credible_sets.parquet`: `[trait] block cs snp_id alpha cum_alpha`,
     one row per member in decreasing α; (trait, block, cs) names a set.
     SuSiE sets are at 95% coverage and dropped when their members' smallest
     absolute correlation is below 0.5 (susieR's purity filter); NATTO's are
-    its selected effects' sets at `--coverage`. An inactive CAVI effect (prior
-    variance estimated at 0) is dropped: it has no set and no part in `pip`, and a set equal
-    to an earlier effect's is listed once, under the earlier label.
+    its selected effects' sets at `--coverage`. As susieR's `susie_get_cs`, an
+    inactive CAVI effect (prior variance at most 1e-9) has no set and no part
+    in `pip`, and a set with the same members as an earlier effect's is listed
+    once, under the earlier label.
 - Other tables are `{out}.<what>.parquet`. The variant column is always
   `snp_id`.
 - Simulations write `{out}.ground_truth.tsv.gz`, `{out}.pheno.tsv.gz` and

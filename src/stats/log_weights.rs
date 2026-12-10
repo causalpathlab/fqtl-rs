@@ -16,6 +16,32 @@ pub fn normalize_log_weights<T: Float>(lw: &[T]) -> Option<Vec<T>> {
     Some(w)
 }
 
+/// The sum of `xs` with Neumaier's compensation: about as accurate as R's
+/// `sum`, which accumulates in extended (80-bit) precision, so results that
+/// depend on the last bits (an optimizer's path) follow R's.
+pub fn sum_extended(xs: impl IntoIterator<Item = f64>) -> f64 {
+    let (mut sum, mut comp) = (0.0f64, 0.0f64);
+    for x in xs {
+        let t = sum + x;
+        comp += if sum.abs() >= x.abs() {
+            (sum - t) + x
+        } else {
+            (x - t) + sum
+        };
+        sum = t;
+    }
+    sum + comp
+}
+
+/// [`log_sum_exp`] with the sum accumulated as R's ([`sum_extended`]).
+pub fn log_sum_exp_extended(lw: &[f64]) -> f64 {
+    let max = lw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !max.is_finite() {
+        return max;
+    }
+    max + sum_extended(lw.iter().map(|v| (v - max).exp())).ln()
+}
+
 /// `log sum_i exp(lw_i)`, shifted by the maximum for stability: the
 /// maximum itself when it is not finite (`-inf` for empty input).
 pub fn log_sum_exp<T: Float>(lw: &[T]) -> T {
