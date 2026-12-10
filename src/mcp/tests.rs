@@ -1,4 +1,6 @@
 use super::*;
+use fqtl_rs::io::parquet::ColumnType;
+use fqtl_rs::io::results::{credible_sets_schema, results_schema};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -202,36 +204,45 @@ fn a_run_is_checked_before_anything_starts() {
         .contains("sim.bed"));
 }
 
-/// A parquet table from tab-separated text: `block` (and `start`, `end`)
-/// as integers, the other numbers as floats, the rest as strings; one row
-/// group per block when there is a block column.
-fn table(path: String, text: &str) {
-    use fqtl_rs::io::parquet::{write_table, write_table_by_block, ColumnData};
+/// A table of `schema` (the writer's own) from tab-separated text with a
+/// header: the columns the text lacks are 0, "" or null; `cs` may be `.`
+/// for null. One row group per block.
+fn table(path: String, schema: &[(&str, ColumnType)], text: &str) {
+    use fqtl_rs::io::parquet::{write_table_by_block, ColumnData};
     let mut lines = text.lines();
     let names: Vec<&str> = lines.next().unwrap().split('\t').collect();
     let rows: Vec<Vec<&str>> = lines.map(|l| l.split('\t').collect()).collect();
-    let column = |k: usize| {
-        let cells = rows.iter().map(|r| r[k]);
-        match names[k] {
-            "block" => ColumnData::I32(cells.map(|c| c.parse().unwrap()).collect()),
-            "start" | "end" => ColumnData::I64(cells.map(|c| c.parse().unwrap()).collect()),
-            "pip" | "alpha" | "cum_alpha" | "posterior_mean" | "posterior_se" | "z_marginal" => {
-                ColumnData::F32(cells.map(|c| c.parse().unwrap()).collect())
+    let data: Vec<ColumnData> = schema
+        .iter()
+        .map(|&(name, ty)| {
+            let k = names.iter().position(|&n| n == name);
+            let cells = rows.iter().map(|r| k.map_or("", |k| r[k]));
+            let num = |c: &str| if c.is_empty() { "0" } else { c }.to_owned();
+            match ty {
+                ColumnType::Str => ColumnData::Str(cells.map(Into::into).collect()),
+                ColumnType::F32 => {
+                    ColumnData::F32(cells.map(|c| num(c).parse().unwrap()).collect())
+                }
+                ColumnType::I32 => {
+                    ColumnData::I32(cells.map(|c| num(c).parse().unwrap()).collect())
+                }
+                ColumnType::I64 => {
+                    ColumnData::I64(cells.map(|c| num(c).parse().unwrap()).collect())
+                }
+                ColumnType::OptI32 => ColumnData::OptI32(
+                    cells
+                        .map(|c| (!c.is_empty() && c != ".").then(|| c.parse().unwrap()))
+                        .collect(),
+                ),
             }
-            _ => ColumnData::Str(cells.map(Into::into).collect()),
-        }
-    };
-    let data: Vec<ColumnData> = (0..names.len()).map(column).collect();
-    let columns: Vec<_> = names
+        })
+        .collect();
+    let columns: Vec<_> = schema
         .iter()
         .zip(&data)
-        .map(|(&n, d)| (n.into(), d.as_column()))
+        .map(|(&(n, _), d)| (n, d.as_column()))
         .collect();
-    if names.contains(&"block") {
-        write_table_by_block(&path, &columns, &["snp_id"]).unwrap();
-    } else {
-        write_table(&path, &columns).unwrap();
-    }
+    write_table_by_block(&path, &columns, &["snp_id"]).unwrap();
 }
 
 #[test]
@@ -245,16 +256,18 @@ fn results_summarize_credible_sets_and_top_variants() {
     .unwrap();
     table(
         format!("{out}.results.parquet"),
-        "chr\tstart\tend\tsnp_id\ttrait\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal\n\
-         1\t99\t100\trs1\ty\t0\t0.900000\tL1\t0.5\t0.1\t6.0\n\
-         1\t199\t200\trs2\ty\t0\t0.080000\tL1\t0.0\t0.1\t5.0\n\
-         1\t299\t300\trs3\ty\t0\t0.010000\t.\t0.0\t0.1\t0.2\n",
+        &results_schema(&["trait"], &[]),
+        "chr\tpos\tsnp_id\ttrait\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal\n\
+         1\t100\trs1\ty\t0\t0.900000\t1\t0.5\t0.1\t6.0\n\
+         1\t200\trs2\ty\t0\t0.080000\t1\t0.0\t0.1\t5.0\n\
+         1\t300\trs3\ty\t0\t0.010000\t.\t0.0\t0.1\t0.2\n",
     );
     table(
         format!("{out}.credible_sets.parquet"),
+        &credible_sets_schema(&["trait"]),
         "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha\n\
-         y\t0\tL1\trs1\t0.900000\t0.900000\n\
-         y\t0\tL1\trs2\t0.080000\t0.980000\n",
+         y\t0\t1\trs1\t0.900000\t0.900000\n\
+         y\t0\t1\trs2\t0.080000\t0.980000\n",
     );
 
     let got = call("results", json!({"output": out}));
@@ -265,7 +278,7 @@ fn results_summarize_credible_sets_and_top_variants() {
     let set = &r["credible_sets"][0];
     assert_eq!(
         (set["trait"].clone(), set["cs"].clone(), set["size"].clone()),
-        (json!("y"), json!("L1"), json!(2))
+        (json!("y"), json!(1), json!(2))
     );
     assert_eq!(set["top"][0]["snp_id"], "rs1");
     assert_eq!(set["top"][0]["pip"], 0.9);
@@ -327,19 +340,24 @@ fn results_keep_the_highest_pips_over_many_rows_and_skip_nan() {
     let out = dir.path().join("fit").to_str().unwrap().to_owned();
     std::fs::write(format!("{out}.parameters.json"), "{}").unwrap();
     // pips in a scrambled order, so the top list fills, drops and refills
-    let mut rows = String::from("chr\tstart\tend\tsnp_id\ttrait\tpip\tcs\n");
+    let mut rows = String::from("pos\tsnp_id\ttrait\tpip\n");
     for k in 0..200 {
         let pip = ((k * 37) % 200) as f64 / 200.0;
-        rows += &format!("1\t{k}\t{}\trs{k}\ty\t{pip}\t.\n", k + 1);
+        rows += &format!("{}\trs{k}\ty\t{pip}\n", k + 1);
     }
-    rows += "1\t500\t501\trsnan\ty\tNaN\t.\n";
-    table(format!("{out}.results.parquet"), &rows);
+    rows += "501\trsnan\ty\tNaN\n";
+    table(
+        format!("{out}.results.parquet"),
+        &results_schema(&["trait"], &[]),
+        &rows,
+    );
     table(
         format!("{out}.credible_sets.parquet"),
+        &credible_sets_schema(&["trait"]),
         "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha\n\
-         y\t0\tL1\trs1\t0.6\t0.6\n\
-         y\t0\tL1\trs2\t0.38\t0.98\n\
-         y\t0\tL2\trs2\t0.97\t0.97\n",
+         y\t0\t1\trs1\t0.6\t0.6\n\
+         y\t0\t1\trs2\t0.38\t0.98\n\
+         y\t0\t2\trs2\t0.97\t0.97\n",
     );
 
     let r = call("results", json!({"output": out}))["structuredContent"].clone();

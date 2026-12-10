@@ -63,14 +63,7 @@ pub fn run(args: &MergeArgs) -> Result<Value> {
             .map(|s| output_path(&s.prefix, file))
             .collect();
         let merged_file = output_path(out, file);
-        let done = if file.ends_with(".parquet") {
-            merge_tables_by_block(&inputs, &merged_file)
-        } else {
-            Err(anyhow::anyhow!(
-                "{file}: only parquet tables, one row group per block, are merged"
-            ))
-        };
-        if let Err(e) = done {
+        if let Err(e) = merge_tables_by_block(&inputs, &merged_file) {
             // no partial run left behind
             for file in &files[..=k] {
                 let _ = std::fs::remove_file(output_path(out, file));
@@ -119,12 +112,9 @@ fn shard_files(shards: &[ShardRun]) -> Result<Vec<String>> {
             );
         }
     }
-    if let Some(f) = files
-        .iter()
-        .find(|f| !f.ends_with(".gz") && !f.ends_with(".parquet"))
-    {
+    if let Some(f) = files.iter().find(|f| !f.ends_with(".parquet")) {
         bail!(
-            "{}.{f}: only gzipped text and parquet tables merge",
+            "{}.{f}: only parquet tables, one row group per block, merge",
             first.prefix
         );
     }

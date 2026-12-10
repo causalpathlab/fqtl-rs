@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::genomics::coordinates::canonical_chr;
 use crate::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
 use crate::linalg::masked::fill_missing_with_means;
 
@@ -277,7 +278,13 @@ impl PlinkBed {
         let allele1 = bim_cols.pop().unwrap();
         let bp_strings = bim_cols.pop().unwrap();
         let sid = bim_cols.pop().unwrap();
-        let chromosome = bim_cols.pop().unwrap();
+        // one name per chromosome, whatever the .bim's convention (23 = X)
+        let chromosome: Vec<String> = bim_cols
+            .pop()
+            .unwrap()
+            .iter()
+            .map(|c| canonical_chr(c).to_owned())
+            .collect();
 
         let bp_position: Vec<i32> = bp_strings
             .iter()
@@ -565,8 +572,8 @@ mod tests {
 
         // .bim (2 SNPs)
         let mut bim = File::create(format!("{}.bim", prefix_str)).unwrap();
-        writeln!(bim, "1 snp1 0 100 A T").unwrap();
-        writeln!(bim, "1 snp2 0 200 C G").unwrap();
+        writeln!(bim, "chr1 snp1 0 100 A T").unwrap();
+        writeln!(bim, "23 snp2 0 200 C G").unwrap();
 
         // .bed
         let mut bed = File::create(format!("{}.bed", prefix_str)).unwrap();
@@ -580,7 +587,8 @@ mod tests {
         assert_eq!(plink.sid_count(), 2);
         assert_eq!(plink.iid, vec!["ind1", "ind2", "ind3"]);
         assert_eq!(plink.sid, vec!["snp1", "snp2"]);
-        assert_eq!(plink.chromosome, vec!["1", "1"]);
+        // read in fqtl's one form: no prefix, PLINK's 23 as X
+        assert_eq!(plink.chromosome, vec!["1", "X"]);
         assert_eq!(plink.bp_position, vec![100, 200]);
 
         let val = plink.read_f32(None).unwrap();

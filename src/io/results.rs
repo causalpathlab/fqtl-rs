@@ -1,7 +1,6 @@
-use crate::io::parquet::{ColumnData, TableWriter};
+use crate::io::parquet::{ColumnData, ColumnType, TableWriter};
 use anyhow::{bail, ensure, Context, Result};
 use log::{info, warn};
-use parquet::basic::Type as ParquetType;
 use std::path::Path;
 
 use crate::io::genotype::GenotypeMatrix;
@@ -71,7 +70,7 @@ pub struct VariantRow {
     pub block: usize,
     pub pip: f32,
     /// The single effect (0-based) whose credible set holds the variant, if
-    /// any; written `L{effect + 1}`, else `.`.
+    /// any; written as its number, `effect + 1`, else null.
     pub cs: Option<usize>,
     pub posterior_mean: f32,
     pub posterior_se: f32,
@@ -84,7 +83,7 @@ pub struct VariantRow {
 pub struct CredibleSetRow {
     pub labels: Vec<Box<str>>,
     pub block: usize,
-    /// Single effect, 0-based (written `L{effect + 1}`).
+    /// Single effect, 0-based (written as its number, `effect + 1`).
     pub effect: usize,
     pub snp_idx: usize,
     pub alpha: f32,
@@ -92,74 +91,95 @@ pub struct CredibleSetRow {
     pub cum_alpha: f32,
 }
 
-/// A credible-set label: `L{effect + 1}`, or `.` for none.
-struct CsLabel(Option<usize>);
-
-impl std::fmt::Display for CsLabel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            Some(l) => write!(f, "L{}", l + 1),
-            None => f.write_str("."),
-        }
-    }
-}
-
-/// Write `rows` (in block order) as a parquet table of `names`/`types`, one
-/// row group per block (see [`write_table_by_block`]), with bloom filters on
-/// `bloom_filters`; `columns` builds one block's columns from its rows, so
-/// only one block is copied at a time.
+/// Write `rows` (in block order) as a parquet table of `schema`'s columns,
+/// one row group per block (see [`TableWriter`]), with bloom filters on
+/// `snp_id` and the label columns; `columns` builds one block's columns from
+/// its rows, so only one block is copied at a time.
 fn write_rows_by_block<R>(
     out_file: &str,
-    names: &[Box<str>],
-    types: &[ParquetType],
-    bloom_filters: &[&str],
+    schema: &[(&str, ColumnType)],
+    label_columns: &[&str],
     rows: &[R],
     block: impl Fn(&R) -> usize,
     columns: impl Fn(&[R]) -> Vec<ColumnData>,
 ) -> Result<()> {
-    let mut writer = TableWriter::create(out_file, names, types, bloom_filters)?;
-    let mut start = 0;
-    while start < rows.len() {
-        let b = block(&rows[start]);
-        let len = rows[start..].iter().take_while(|r| block(r) == b).count();
-        let end = start + len;
-        ensure!(
-            end == rows.len() || block(&rows[end]) > b,
-            "{out_file}: rows are not in block order"
-        );
-        let group = columns(&rows[start..end]);
+    let bloom: Vec<&str> = std::iter::once("snp_id")
+        .chain(label_columns.iter().copied())
+        .collect();
+    let mut writer = TableWriter::create(out_file, schema, &bloom)?;
+    for group in rows.chunk_by(|a, b| block(a) == block(b)) {
+        let group = columns(group);
         writer.write_row_group(&group.iter().map(ColumnData::as_column).collect::<Vec<_>>())?;
-        start = end;
     }
     writer.close()
 }
 
-fn names(fixed: &[&str], labels: &[&str], rest: &[&str], extra: &[&str]) -> Vec<Box<str>> {
-    fixed
-        .iter()
-        .chain(labels)
-        .chain(rest)
-        .chain(extra)
-        .map(|&n| n.into())
+/// The columns of `rows`' labels: column `k` holds each row's `k`th label.
+fn label_values<R>(rows: &[R], labels: impl Fn(&R) -> &[Box<str>], num: usize) -> Vec<ColumnData> {
+    (0..num)
+        .map(|k| ColumnData::Str(rows.iter().map(|r| labels(r)[k].clone()).collect()))
         .collect()
 }
 
-/// The label columns: column `k` holds each row's `k`th label.
-fn label_values<'a>(
-    labels: impl Iterator<Item = &'a [Box<str>]> + Clone,
-    num: usize,
-) -> Vec<ColumnData> {
-    (0..num)
-        .map(|k| ColumnData::Str(labels.clone().map(|l| l[k].clone()).collect()))
+/// Every row's labels must match the label columns.
+fn check_labels<'a>(
+    out_file: &str,
+    label_columns: &[&str],
+    mut labels: impl Iterator<Item = &'a [Box<str>]>,
+) -> Result<()> {
+    ensure!(
+        labels.all(|l| l.len() == label_columns.len()),
+        "{out_file}: a row without one label per column {label_columns:?}"
+    );
+    Ok(())
+}
+
+/// The columns of a results table ([`write_variant_results`]): `chr pos
+/// snp_id {label_columns...} block pip cs posterior_mean posterior_se
+/// z_marginal {extra_columns...}`.
+pub fn results_schema<'a>(
+    label_columns: &[&'a str],
+    extra_columns: &[&'a str],
+) -> Vec<(&'a str, ColumnType)> {
+    use ColumnType::{OptI32, Str, F32, I32, I64};
+    [("chr", Str), ("pos", I64), ("snp_id", Str)]
+        .into_iter()
+        .chain(label_columns.iter().map(|&n| (n, Str)))
+        .chain([
+            ("block", I32),
+            ("pip", F32),
+            ("cs", OptI32),
+            ("posterior_mean", F32),
+            ("posterior_se", F32),
+            ("z_marginal", F32),
+        ])
+        .chain(extra_columns.iter().map(|&n| (n, F32)))
+        .collect()
+}
+
+/// The columns of a credible-sets table ([`write_credible_sets`]):
+/// `{label_columns...} block cs snp_id alpha cum_alpha`.
+pub fn credible_sets_schema<'a>(label_columns: &[&'a str]) -> Vec<(&'a str, ColumnType)> {
+    use ColumnType::{Str, F32, I32};
+    label_columns
+        .iter()
+        .map(|&n| (n, Str))
+        .chain([
+            ("block", I32),
+            ("cs", I32),
+            ("snp_id", Str),
+            ("alpha", F32),
+            ("cum_alpha", F32),
+        ])
         .collect()
 }
 
 /// Write variant-level fine-mapping results as parquet, one row group per
-/// LD block, with bloom filters on `snp_id` and the label columns.
-///
-/// Columns: `chr start end snp_id {label_columns...} block pip cs
-/// posterior_mean posterior_se z_marginal {extra_columns...}`; a credible
-/// set is named by its labels, `block` and `cs`.
+/// LD block, with bloom filters on `snp_id` and the label columns; the
+/// columns are [`results_schema`]'s. `pos` is the variant's position as in
+/// its `.bim` (1-based); `cs` is the number (1, 2, …) of the effect whose
+/// credible set holds the variant, null if none, so (labels, block, cs)
+/// names a set.
 pub fn write_variant_results(
     out_file: &str,
     label_columns: &[&str],
@@ -168,63 +188,51 @@ pub fn write_variant_results(
     geno: &GenotypeMatrix,
 ) -> Result<()> {
     info!("Writing results to {}", out_file);
-    use ParquetType::{BYTE_ARRAY as STR, FLOAT, INT32, INT64};
-    let names = names(
-        &["chr", "start", "end", "snp_id"],
+    check_labels(
+        out_file,
         label_columns,
-        &[
-            "block",
-            "pip",
-            "cs",
-            "posterior_mean",
-            "posterior_se",
-            "z_marginal",
-        ],
-        extra_columns,
+        rows.iter().map(|r| r.labels.as_slice()),
+    )?;
+    ensure!(
+        rows.iter().all(|r| r.extra.len() == extra_columns.len()),
+        "{out_file}: a row without one value per column {extra_columns:?}"
     );
-    let types: Vec<ParquetType> = [STR, INT64, INT64, STR]
-        .into_iter()
-        .chain(label_columns.iter().map(|_| STR))
-        .chain([INT32, FLOAT, STR, FLOAT, FLOAT, FLOAT])
-        .chain(extra_columns.iter().map(|_| FLOAT))
-        .collect();
-    let bloom: Vec<&str> = ["snp_id"]
-        .into_iter()
-        .chain(label_columns.iter().copied())
-        .collect();
-    let num_extra = extra_columns.len();
     write_rows_by_block(
         out_file,
-        &names,
-        &types,
-        &bloom,
+        &results_schema(label_columns, extra_columns),
+        label_columns,
         rows,
         |r| r.block,
         |rows| {
-            let str_of =
-                |f: &dyn Fn(&VariantRow) -> Box<str>| ColumnData::Str(rows.iter().map(f).collect());
             let f32_of =
                 |f: &dyn Fn(&VariantRow) -> f32| ColumnData::F32(rows.iter().map(f).collect());
-            let pos = |r: &VariantRow| geno.positions[r.snp_idx] as i64;
             let mut cols = vec![
-                str_of(&|r| geno.chromosomes[r.snp_idx].clone()),
-                ColumnData::I64(rows.iter().map(pos).collect()),
-                ColumnData::I64(rows.iter().map(|r| pos(r) + 1).collect()),
-                str_of(&|r| geno.snp_ids[r.snp_idx].clone()),
+                ColumnData::Str(
+                    rows.iter()
+                        .map(|r| geno.chromosomes[r.snp_idx].clone())
+                        .collect(),
+                ),
+                ColumnData::I64(
+                    rows.iter()
+                        .map(|r| geno.positions[r.snp_idx] as i64)
+                        .collect(),
+                ),
+                ColumnData::Str(
+                    rows.iter()
+                        .map(|r| geno.snp_ids[r.snp_idx].clone())
+                        .collect(),
+                ),
             ];
-            cols.extend(label_values(
-                rows.iter().map(|r| r.labels.as_slice()),
-                label_columns.len(),
-            ));
+            cols.extend(label_values(rows, |r| &r.labels, label_columns.len()));
             cols.extend([
                 ColumnData::I32(rows.iter().map(|r| r.block as i32).collect()),
                 f32_of(&|r| r.pip),
-                str_of(&|r| CsLabel(r.cs).to_string().into()),
+                ColumnData::OptI32(rows.iter().map(|r| r.cs.map(|l| l as i32 + 1)).collect()),
                 f32_of(&|r| r.posterior_mean),
                 f32_of(&|r| r.posterior_se),
                 f32_of(&|r| r.z_marginal),
             ]);
-            cols.extend((0..num_extra).map(|k| f32_of(&|r| r.extra[k])));
+            cols.extend((0..extra_columns.len()).map(|k| f32_of(&|r| r.extra[k])));
             cols
         },
     )?;
@@ -233,51 +241,31 @@ pub fn write_variant_results(
 }
 
 /// Write credible-set members as parquet, one row group per LD block, with
-/// bloom filters on `snp_id` and the label columns.
-///
-/// Columns: `{label_columns...} block cs snp_id alpha cum_alpha`; a set is
-/// identified by its labels, block and `cs`.
+/// bloom filters on `snp_id` and the label columns; the columns are
+/// [`credible_sets_schema`]'s, a set named by its labels, `block` and `cs`
+/// (the effect's number, as in the results).
 pub fn write_credible_sets(
     out_file: &str,
     label_columns: &[&str],
     rows: &[CredibleSetRow],
     geno: &GenotypeMatrix,
 ) -> Result<()> {
-    use ParquetType::{BYTE_ARRAY as STR, FLOAT, INT32};
-    let names = names(
-        &[],
+    check_labels(
+        out_file,
         label_columns,
-        &["block", "cs", "snp_id", "alpha", "cum_alpha"],
-        &[],
-    );
-    let types: Vec<ParquetType> = label_columns
-        .iter()
-        .map(|_| STR)
-        .chain([INT32, STR, STR, FLOAT, FLOAT])
-        .collect();
-    let bloom: Vec<&str> = ["snp_id"]
-        .into_iter()
-        .chain(label_columns.iter().copied())
-        .collect();
+        rows.iter().map(|r| r.labels.as_slice()),
+    )?;
     write_rows_by_block(
         out_file,
-        &names,
-        &types,
-        &bloom,
+        &credible_sets_schema(label_columns),
+        label_columns,
         rows,
         |r| r.block,
         |rows| {
-            let mut cols = label_values(
-                rows.iter().map(|r| r.labels.as_slice()),
-                label_columns.len(),
-            );
+            let mut cols = label_values(rows, |r| &r.labels, label_columns.len());
             cols.extend([
                 ColumnData::I32(rows.iter().map(|r| r.block as i32).collect()),
-                ColumnData::Str(
-                    rows.iter()
-                        .map(|r| CsLabel(Some(r.effect)).to_string().into())
-                        .collect(),
-                ),
+                ColumnData::I32(rows.iter().map(|r| r.effect as i32 + 1).collect()),
                 ColumnData::Str(
                     rows.iter()
                         .map(|r| geno.snp_ids[r.snp_idx].clone())

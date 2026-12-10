@@ -699,8 +699,8 @@ pub fn filter_individuals(geno: &mut GenotypeMatrix, indices: &[usize]) {
 }
 
 /// Result rows: one per variant and fitted trait of each block, labelled by
-/// trait name, by position and then trait (the order tabix needs; `results`
-/// are in block order).
+/// trait name, by position and then trait within each block (`results` are
+/// in block order), so a block's row group bounds its positions.
 fn variant_rows(
     results: &[(usize, BlockTraitFit)],
     blocks: &[LdBlock],

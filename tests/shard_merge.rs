@@ -194,15 +194,13 @@ fn every_fit_command_sharded_and_merged_equals_the_whole_run() {
                 format!("{:?}", read_table(&format!("{whole}.{file}")).unwrap()),
                 format!("{:?}", read_table(&format!("{merged}.{file}")).unwrap()),
             );
+            let groups = row_groups(&format!("{whole}.{file}"));
             // results cover every block; credible sets may be in one
             let min = if file == "results.parquet" { 2 } else { 1 };
-            assert!(
-                row_groups(&format!("{whole}.{file}")) >= min,
-                "{name}: {file} has blocks"
-            );
+            assert!(groups >= min, "{name}: {file} has blocks");
             assert!(a == b, "{name}: merged {file} differs from the whole run's");
             assert_eq!(
-                row_groups(&format!("{whole}.{file}")),
+                groups,
                 row_groups(&format!("{merged}.{file}")),
                 "{name}: {file}: one row group per block"
             );

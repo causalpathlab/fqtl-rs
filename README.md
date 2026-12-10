@@ -57,18 +57,21 @@ A run claims its prefix by creating that file (empty until the run finishes), so
 overwrites another run's outputs: a second run on the same `-o` stops at once.
 
 The fine-mapping commands (`fit-natto`, `fit-susie`, `fit-susie-rss`) write their results as
-parquet: `{out}.results.parquet` (one row per variant and trait: `chr start end snp_id trait
-block pip cs posterior_mean posterior_se z_marginal`, plus method extras) and
+parquet: `{out}.results.parquet` (one row per variant and trait: `chr pos snp_id trait
+block pip cs posterior_mean posterior_se z_marginal`, plus method extras; `cs` is the
+number of the effect whose credible set holds the variant, or null) and
 `{out}.credible_sets.parquet` (one row per member). Each LD block is one row group, whose
 statistics let a reader skip to a region, and `snp_id` and `trait` have bloom filters, so
 lookups of a variant or a gene are fast, e.g. in DuckDB:
 
 ```sql
-SELECT * FROM 'run.results.parquet' WHERE chr = '1' AND start BETWEEN 1e6 AND 2e6 AND pip > 0.5;
+SELECT * FROM 'run.results.parquet' WHERE chr = '1' AND pos BETWEEN 1e6 AND 2e6 AND pip > 0.5;
 SELECT * FROM 'run.credible_sets.parquet' WHERE trait = 'ENSG00000141510';
 ```
 
-pandas, polars and R's arrow read them too. Inputs (summary statistics, BED, phenotype
+pandas, polars and R's arrow read them too. Chromosomes are named one way (`1`–`22`, `X`,
+`Y`, `XY`, `MT`; no `chr` prefix), whatever the inputs used: PLINK's 23–26 read as
+`X`, `Y`, `XY`, `MT`. Inputs (summary statistics, BED, phenotype
 tables) and the simulators' outputs stay text.
 
 ### Splitting a run into shards
