@@ -32,45 +32,6 @@ pub struct CredibleSet {
 /// first), as in susieR.
 const PURITY_MAX_MEMBERS: usize = 100;
 
-/// Credible sets of the single effects `alpha[l][j]` (each summing to 1) at
-/// `coverage`. An effect with non-finite weights (a failed fit) gets no
-/// set, and a set with the same members as an earlier effect's is reported
-/// once, under the earlier effect (as susieR).
-///
-/// With `purity = Some((x, min))`, a set whose members' smallest absolute
-/// correlation in `x` (columns = variables) is below `min` is dropped: the
-/// common SuSiE filter for effects spread over unlinked variables.
-pub fn credible_sets(
-    alpha: &[Vec<f32>],
-    coverage: f32,
-    purity_filter: Option<(&DMatrix<f32>, f32)>,
-) -> Vec<CredibleSet> {
-    let mut seen: Vec<Vec<usize>> = Vec::new();
-    let mut sets = Vec::new();
-    for (l, a) in alpha.iter().enumerate() {
-        if a.iter().any(|v| !v.is_finite()) {
-            continue;
-        }
-        let cs = credible_set(a, coverage);
-        let mut key = cs.clone();
-        key.sort_unstable();
-        if cs.is_empty() || seen.contains(&key) {
-            continue;
-        }
-        seen.push(key);
-        if let Some((x, min)) = purity_filter {
-            if !is_pure(x, &cs, min) {
-                continue;
-            }
-        }
-        sets.push(CredibleSet {
-            effect: l,
-            members: cs.iter().map(|&j| (j, a[j])).collect(),
-        });
-    }
-    sets
-}
-
 /// Whether every pair among the `members` columns of `x` (at most the first
 /// [`PURITY_MAX_MEMBERS`]) has absolute Pearson correlation at least `min`;
 /// stops at the first pair below it. A single member is pure.
@@ -128,19 +89,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_set_for_failed_effects_and_none_twice() {
-        let alpha = vec![
-            vec![0.9f32, 0.1, 0.0],
-            vec![f32::NAN; 3],     // a failed one
-            vec![0.88, 0.12, 0.0], // the same set as effect 0
-            vec![0.0, 0.05, 0.95],
-        ];
-        let sets = credible_sets(&alpha, 0.95, None);
-        let effects: Vec<usize> = sets.iter().map(|s| s.effect).collect();
-        assert_eq!(effects, vec![0, 3]);
-    }
-
-    #[test]
     fn smallest_covering_set() {
         let a = [0.05, 0.6, 0.3, 0.05];
         assert_eq!(credible_set(&a, 0.85), vec![1, 2]);
@@ -148,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn credible_sets_keep_their_effect_and_drop_impure_ones() {
+    fn purity_is_the_smallest_absolute_correlation() {
         // columns 0-1 identical, 2 independent of both
         let x = nalgebra::DMatrix::from_row_slice(
             6,
@@ -158,22 +106,9 @@ mod tests {
                 0.0, 0.0, -1.0,
             ],
         );
-        let alpha = vec![
-            vec![0.5f32, 0.48, 0.02], // a tight set {0, 1}
-            vec![0.4, 0.1, 0.5],      // {2, 0, 1}: 2 and 0 uncorrelated
-        ];
-        let sets = credible_sets(&alpha, 0.95, None);
-        assert_eq!(sets.len(), 2);
-        assert_eq!(sets[1].effect, 1);
-        assert_eq!(sets[1].members, vec![(2, 0.5), (0, 0.4), (1, 0.1)]);
-        let pure = credible_sets(&alpha, 0.95, Some((&x, 0.5)));
-        assert_eq!(pure.len(), 1);
-        assert_eq!(pure[0].effect, 0);
-        assert_eq!(pure[0].members, vec![(0, 0.5), (1, 0.48)]);
         assert!(is_pure(&x, &[0, 1], 0.999));
         assert!(!is_pure(&x, &[0, 2], 1e-6));
         assert!(is_pure(&x, &[2], 1.0));
-        assert_eq!(set_of_each_variable(&pure, 3), vec![Some(0), Some(0), None]);
     }
 
     #[test]

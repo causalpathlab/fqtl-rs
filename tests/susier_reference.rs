@@ -4,8 +4,9 @@
 
 use candle_core::{Device, Tensor};
 use fqtl_rs::linalg::traits::ConvertMatOps;
+use fqtl_rs::stats::mean_sd_sample;
 use fqtl_rs::susie::cavi::{fit_susie_cavi_traits, CaviSusieParams};
-use fqtl_rs::susie::individual::{fit_block_susie, remove_covariate_effects, residual_traits};
+use fqtl_rs::susie::individual::{fit_block_susie, remove_covariate_effects, unusable_traits};
 use nalgebra::DMatrix;
 use serde_json::Value;
 
@@ -85,9 +86,7 @@ fn ibss_matches_susie() {
         // standardized by each column's sd, as susie(standardize = TRUE)
         let mut xs = x.clone();
         for mut col in xs.column_iter_mut() {
-            let n = col.len() as f64;
-            let mean = col.sum() / n;
-            let sd = (col.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+            let (mean, sd) = mean_sd_sample(col.as_slice());
             col.apply(|v| *v = (*v - mean) / sd);
         }
         let xt: Tensor = xs.to_tensor(&Device::Cpu).unwrap();
@@ -130,10 +129,10 @@ fn ibss_matches_susie() {
 #[test]
 fn block_fit_matches_susie() {
     let r = reference();
-    let (y, skipped) = residual_traits(&r.y, &r.z);
+    let skipped = unusable_traits(&r.y, &r.z);
     assert!(skipped.is_empty(), "{skipped:?}");
     let x = r.x.map(|v| v as f32);
-    let (fit, z) = fit_block_susie(&x, &y, &r.z, &params()).unwrap();
+    let (fit, z) = fit_block_susie(&x, &r.y, &r.z, &params()).unwrap();
     assert_eq!(z.shape(), (r.x.ncols(), r.y.ncols()));
     for (t, f) in r.fits.iter().enumerate() {
         let name = f["trait"].as_str().unwrap();

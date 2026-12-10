@@ -59,6 +59,59 @@ impl BlockFitResult {
             credible_sets: vec![Vec::new(); k],
         }
     }
+
+    /// Write `sub`, fitted on some of the block's variants and traits, into
+    /// those rows (`variants[r]` for its row `r`) and columns (`traits[c]`
+    /// for its column `c`); credible-set members are renumbered the same way.
+    /// The ELBO is left to the caller.
+    pub fn absorb(&mut self, sub: BlockFitResult, variants: &[usize], traits: &[usize]) {
+        for (c, &t) in traits.iter().enumerate() {
+            for (r, &j) in variants.iter().enumerate() {
+                self.pip[(j, t)] = sub.pip[(r, c)];
+                self.posterior_mean[(j, t)] = sub.posterior_mean[(r, c)];
+                self.posterior_se[(j, t)] = sub.posterior_se[(r, c)];
+            }
+        }
+        for (&t, sets) in traits.iter().zip(sub.credible_sets) {
+            self.credible_sets[t] = sets
+                .into_iter()
+                .map(|s| CredibleSet {
+                    effect: s.effect,
+                    members: s
+                        .members
+                        .into_iter()
+                        .map(|(j, a)| (variants[j], a))
+                        .collect(),
+                })
+                .collect();
+        }
+    }
+}
+
+/// The mean ELBO over the traits fitted in a block's sub-fits: add each
+/// sub-fit's mean with its count; NaN when nothing was fitted.
+#[derive(Default)]
+pub struct ElboMean {
+    sum: f32,
+    count: usize,
+}
+
+impl ElboMean {
+    /// Add a sub-fit's mean ELBO over `count` fitted traits.
+    pub fn add(&mut self, mean: f32, count: usize) {
+        if count > 0 {
+            self.sum += mean * count as f32;
+            self.count += count;
+        }
+    }
+
+    /// The mean so far (NaN if nothing was fitted).
+    pub fn mean(&self) -> f32 {
+        match self.count {
+            0 => f32::NAN,
+            n => self.sum / n as f32,
+        }
+    }
 }
 
 /// One block's results for the traits fitted there; column `c` of every

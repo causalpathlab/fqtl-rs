@@ -16,7 +16,7 @@ use fqtl_rs::summary_stats::pipeline::{
 };
 use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::susie::cavi::CaviSusieParams;
-use fqtl_rs::susie::individual::{block_marginal_z, fit_block_susie, residual_traits};
+use fqtl_rs::susie::individual::{block_marginal_z, fit_block_susie, unusable_traits};
 
 use super::common::{
     at_least, block_costs, non_negative, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs,
@@ -100,7 +100,7 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
         pheno.w.ncols()
     );
     let names = &pheno.names;
-    let (y, mut skipped) = residual_traits(&pheno.y, &pheno.w);
+    let mut skipped = unusable_traits(&pheno.y, &pheno.w);
     for (t, why) in &skipped {
         warn!("trait {}: {why}; not fitted", names[*t]);
     }
@@ -140,16 +140,16 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
         "CAVI: L={}, prior_var={}, jobs: {}",
         params.num_components, params.prior_variance, num_jobs
     );
-    // a skipped (under 10 variants) or failed block: zero results, but its
-    // marginal z-scores are still reported
-    // the block's dosages (missing calls NaN) and its traits' residuals
+    // the block's dosages (missing calls NaN) and its traits
     let block_data = |block_idx: usize, block: &LdBlock| {
         let x = geno
             .genotypes
             .columns(block.snp_start, block.num_snps())
             .clone_owned();
-        (x, y.select_columns(&per_block[block_idx]))
+        (x, pheno.y.select_columns(&per_block[block_idx]))
     };
+    // a skipped (under 10 variants) or failed block: zero results, but its
+    // marginal z-scores are still reported
     let zeros = |block_idx: usize, block: &LdBlock, avg_elbo: f32| {
         let traits = &per_block[block_idx];
         let (m, k) = (block.num_snps(), traits.len());

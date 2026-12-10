@@ -5,7 +5,7 @@
 
 use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
-use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
+use crate::summary_stats::pipeline::{BlockFitResult, ElboMean, RssBlockFitter, RssParams};
 use crate::summary_stats::rss::{fittable_groups, ObservedGroup, RssSvd};
 use crate::susie::cavi::{fit_susie_cavi_traits, CaviResponse, CaviSusieParams};
 use crate::susie::prs::cavi_block_result;
@@ -40,8 +40,7 @@ impl RssBlockFitter for CaviRss {
                 params.prior_variance = prior_var.into();
                 let design = svd.x_design().to_tensor(&Device::Cpu)?;
                 let fits = fit_susie_cavi_traits(&design, &y.map(f64::from), &params)?;
-                let scale = vec![1.0; x_obs.ncols()];
-                Ok(cavi_block_result(fits, x_obs, &scale, &group.cols))
+                Ok(cavi_block_result(fits, x_obs, &group.cols))
             },
         )
     }
@@ -78,7 +77,7 @@ where
 {
     let (p, t) = z_block.shape();
     let mut out = BlockFitResult::zeros(p, t, 0.0);
-    let (mut elbo_sum, mut num_counted) = (0.0f32, 0usize);
+    let mut elbo = ElboMean::default();
     for group in fittable_groups(z_block) {
         let (x_obs, z_obs) = group.subset(x_block, z_block)?;
         let svd = RssSvd::from_genotypes(&x_obs, rss.max_rank, rss.lambda)?;
@@ -90,21 +89,10 @@ where
         );
         let y = svd.project_zscores_ldsc(&z_obs, rss.ldsc_intercept);
         let (fit, counted) = fit(&x_obs, &svd, &y, &group, prior_var)?;
-        group.scatter(&fit.pip, &mut out.pip);
-        group.scatter(&fit.posterior_mean, &mut out.posterior_mean);
-        group.scatter(&fit.posterior_se, &mut out.posterior_se);
-        for (&k, sets) in group.cols.iter().zip(&fit.credible_sets) {
-            out.credible_sets[k] = group.scatter_sets(sets);
-        }
-        if counted > 0 {
-            elbo_sum += fit.avg_elbo * counted as f32;
-            num_counted += counted;
-        }
+        elbo.add(fit.avg_elbo, counted);
+        out.absorb(fit, &group.rows, &group.cols);
     }
-    out.avg_elbo = match num_counted {
-        0 => f32::NAN,
-        n => elbo_sum / n as f32,
-    };
+    out.avg_elbo = elbo.mean();
     Ok(out)
 }
 

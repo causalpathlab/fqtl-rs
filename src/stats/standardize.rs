@@ -8,6 +8,15 @@ pub fn mean_sd<T: Float>(v: &[T]) -> (T, T) {
     (m, (ss / n).sqrt())
 }
 
+/// Mean and sample standard deviation (divisor `n - 1`, as R's `sd`), with
+/// the sums accumulated as R's ([`super::sum_extended`]).
+pub fn mean_sd_sample(v: &[f64]) -> (f64, f64) {
+    let n = v.len() as f64;
+    let m = super::sum_extended(v.iter().copied()) / n;
+    let ss = super::sum_extended(v.iter().map(|x| (x - m) * (x - m)));
+    (m, (ss / (n - 1.0)).sqrt())
+}
+
 /// Whether a spread `sd` around mean `m` is indistinguishable from rounding
 /// noise: `sd <= sqrt(eps) * max(|m|, 1)`, relative to the type's precision so
 /// the same rule holds for `f32` and `f64`.

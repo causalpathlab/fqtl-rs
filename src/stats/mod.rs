@@ -12,11 +12,11 @@ pub mod single_effect;
 pub mod standardize;
 
 pub use brent::brent_fmin;
-pub use credible_set::{credible_set, credible_sets, set_of_each_variable, CredibleSet};
-pub use log_weights::{log_sum_exp, normalize_log_weights, sum_extended};
+pub use credible_set::{credible_set, set_of_each_variable, CredibleSet};
+pub use log_weights::{log_sum_exp, log_sum_exp_extended, normalize_log_weights, sum_extended};
 pub use mixture::mixture_mean_se;
 pub use normal::chi2_2df_to_z;
 pub use pip::pip;
 pub use sigmoid::sigmoid;
 pub use single_effect::{ser_log_bf, ser_posterior};
-pub use standardize::{is_degenerate, mean_sd, standardize};
+pub use standardize::{is_degenerate, mean_sd, mean_sd_sample, standardize};

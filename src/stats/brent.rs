@@ -1,11 +1,11 @@
 //! One-dimensional minimization by Brent's method, as R's `optimize` (and
 //! `optim(method = "Brent")`), so fits that call it match R's step for step.
 
-/// The minimizer of `f` on `[lower, upper]` by Brent's golden-section and
+/// The minimizer of `f` on `[lower, upper]`, and `f` there, by Brent's golden-section and
 /// parabolic-interpolation search, to tolerance `tol`: a port of R's
 /// `Brent_fmin` (`src/library/stats/src/optimize.c`, after Brent 1973). R's
 /// `optim(method = "Brent")` calls it with `tol = sqrt(.Machine$double.eps)`.
-pub fn brent_fmin(lower: f64, upper: f64, tol: f64, mut f: impl FnMut(f64) -> f64) -> f64 {
+pub fn brent_fmin(lower: f64, upper: f64, tol: f64, mut f: impl FnMut(f64) -> f64) -> (f64, f64) {
     // the squared inverse of the golden ratio
     let c = (3.0 - 5f64.sqrt()) * 0.5;
     let eps = f64::EPSILON.sqrt();
@@ -83,7 +83,7 @@ pub fn brent_fmin(lower: f64, upper: f64, tol: f64, mut f: impl FnMut(f64) -> f6
             }
         }
     }
-    x
+    (x, fx)
 }
 
 #[cfg(test)]
@@ -95,7 +95,8 @@ mod tests {
     #[test]
     fn matches_r_optimize() {
         let check = |f: &dyn Fn(f64) -> f64, expected: f64| {
-            let got = brent_fmin(-30.0, 15.0, f64::EPSILON.sqrt(), f);
+            let (got, f_got) = brent_fmin(-30.0, 15.0, f64::EPSILON.sqrt(), f);
+            assert_eq!(f_got, f(got));
             assert!(
                 (got - expected).abs() <= 1e-15 * expected.abs().max(1.0),
                 "{got} vs {expected}"
@@ -107,7 +108,7 @@ mod tests {
         check(
             &|x| {
                 let terms = [0.3, 1.2, -0.5].map(|b: f64| (b * x - 0.5 * x * x).exp());
-                -crate::stats::sum_extended(&terms).ln()
+                -crate::stats::sum_extended(terms).ln()
             },
             0.6259481676880876,
         );

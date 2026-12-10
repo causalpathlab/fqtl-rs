@@ -8,8 +8,8 @@
 
 use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
-use crate::stats::{is_degenerate, mean_sd};
-use crate::summary_stats::pipeline::BlockFitResult;
+use crate::stats::mean_sd_sample;
+use crate::summary_stats::pipeline::{BlockFitResult, ElboMean};
 use crate::summary_stats::rss::{observed_groups, ObservedGroup};
 use crate::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
 use crate::susie::cavi::{fit_susie_cavi_traits, CaviSusieParams};
@@ -45,26 +45,29 @@ pub fn remove_covariate_effects(m: &DMatrix<f64>, w: &DMatrix<f64>) -> Result<DM
     Ok(m - z * coef)
 }
 
-/// Each column of `y` (NaN = missing) with the covariates `w` regressed out
-/// on its observed rows ([`remove_covariate_effects`]); NaN where missing.
-/// Columns missing the same rows share one fit. A column that cannot be used
-/// (too few observed values for the covariates, or no variance left) comes
-/// back as `(column, reason)`, all NaN.
-pub fn residual_traits(y: &DMatrix<f64>, w: &DMatrix<f64>) -> (DMatrix<f64>, Vec<(usize, String)>) {
-    let mut out = DMatrix::<f64>::from_element(y.nrows(), y.ncols(), f64::NAN);
+/// Whether a column with sd `before` has none left once the covariates are
+/// regressed out (sd `after`): the covariates explain it, and what remains is
+/// rounding. Data may come in f32 (precision about 1e-7), so the threshold
+/// sits above that.
+fn explained_by_covariates(before: f64, after: f64) -> bool {
+    after <= 1e-6 * before
+}
+
+/// The traits (columns of `y`, NaN = missing) that cannot be fitted with the
+/// covariates `w`, with the reason: too few observed values for the
+/// covariates, or no variance left once they are regressed out on the
+/// trait's observed rows.
+pub fn unusable_traits(y: &DMatrix<f64>, w: &DMatrix<f64>) -> Vec<(usize, String)> {
     let mut skipped = Vec::new();
     for group in observed_groups(y) {
         let n = group.rows.len();
-        let fitted = (|| {
-            ensure!(
-                n > w.ncols() + 2,
-                "only {n} observed values for {} covariates",
-                w.ncols()
-            );
-            let y_obs = y.select_rows(&group.rows).select_columns(&group.cols);
-            remove_covariate_effects(&y_obs, &w.select_rows(&group.rows))
-        })();
-        let resid = match fitted {
+        if n <= w.ncols() + 2 {
+            let why = format!("only {n} observed values for {} covariates", w.ncols());
+            skipped.extend(group.cols.iter().map(|&c| (c, why.clone())));
+            continue;
+        }
+        let y_obs = y.select_rows(&group.rows).select_columns(&group.cols);
+        let resid = match remove_covariate_effects(&y_obs, &w.select_rows(&group.rows)) {
             Ok(r) => r,
             Err(e) => {
                 skipped.extend(group.cols.iter().map(|&c| (c, e.to_string())));
@@ -72,19 +75,15 @@ pub fn residual_traits(y: &DMatrix<f64>, w: &DMatrix<f64>) -> (DMatrix<f64>, Vec
             }
         };
         for (k, &c) in group.cols.iter().enumerate() {
-            let r: Vec<f64> = resid.column(k).iter().copied().collect();
-            let (m, sd) = mean_sd(&r);
-            if is_degenerate(m, sd) {
+            let (_, before) = mean_sd_sample(y_obs.column(k).as_slice());
+            let (_, after) = mean_sd_sample(resid.column(k).as_slice());
+            if explained_by_covariates(before, after) {
                 skipped.push((c, "no variance left after regressing out covariates".into()));
-                continue;
-            }
-            for (&i, &v) in group.rows.iter().zip(&r) {
-                out[(i, c)] = v;
             }
         }
     }
     skipped.sort_by_key(|(c, _)| *c);
-    (out, skipped)
+    skipped
 }
 
 /// One group of traits observing the same samples, ready for `susie()`.
@@ -96,98 +95,128 @@ struct Prepared {
     x: DMatrix<f64>,
     /// Their sds after the covariates are regressed out (susieR's `csd`).
     csd: Vec<f64>,
-    /// The group's residual traits.
+    /// The group's traits, the covariates regressed out.
     y: DMatrix<f64>,
 }
 
-/// A variant whose sd after the covariates are regressed out is at most this
-/// fraction of its sd before has none left: the covariates explain it, and
-/// what remains is rounding. Genotypes are stored in f32 (precision about
-/// 1e-7), so the threshold sits above that.
-const RESIDUAL_SD_TOL: f64 = 1e-6;
-
-/// The sample sd (n - 1) of `v`, and its mean.
-fn mean_sd_n1(v: impl Iterator<Item = f64> + Clone) -> (f64, f64) {
-    let n = v.clone().count() as f64;
-    let mean = v.clone().sum::<f64>() / n;
-    let ss: f64 = v.map(|x| (x - mean).powi(2)).sum();
-    (mean, (ss / (n - 1.0)).sqrt())
-}
-
-/// The genotypes `x` (dosages, NaN = missing call) on the group's rows, with
-/// the covariates regressed out ([`remove_covariate_effects`]) and each
-/// column centred and scaled by its sd (n - 1), as `susie(standardize =
-/// TRUE)`. A missing call is filled with the variant's mean on these rows
-/// before the covariates are regressed out (susieR takes no missing
-/// genotypes). A variant with no variance left ([`RESIDUAL_SD_TOL`]) is left
-/// out: it carries no information, and susieR would hand it about p times
-/// the prior weight of the others.
+/// The group's traits and the genotypes `x` (dosages, NaN = missing call) on
+/// its rows, with the covariates regressed out of both
+/// ([`remove_covariate_effects`], one solve), and the genotypes centred and
+/// scaled by their sd (n - 1), as `susie(standardize = TRUE)`. A missing
+/// call is filled with the variant's mean on these rows first (susieR takes
+/// no missing genotypes). A variant with no variance left
+/// ([`explained_by_covariates`]) is left out: it carries no information, and
+/// susieR would hand it about p times the prior weight of the others.
 fn prepare(
     x: &DMatrix<f32>,
     y: &DMatrix<f64>,
     w: &DMatrix<f64>,
     group: &ObservedGroup,
 ) -> Result<Prepared> {
-    let rows = &group.rows;
+    let (rows, p, k) = (&group.rows, x.ncols(), group.cols.len());
     let n = rows.len();
-    ensure!(n > 2, "only {n} observed values");
-    let mut xg = DMatrix::<f64>::zeros(n, x.ncols());
-    for j in 0..x.ncols() {
+    ensure!(
+        n > w.ncols() + 2,
+        "only {n} observed values for {} covariates",
+        w.ncols()
+    );
+    // [X | y] on the group's rows
+    let mut xy = DMatrix::<f64>::zeros(n, p + k);
+    let mut raw_sd = Vec::with_capacity(p);
+    for j in 0..p {
         let obs = rows
             .iter()
             .map(|&i| f64::from(x[(i, j)]))
             .filter(|v| !v.is_nan());
         let mean = obs.clone().sum::<f64>() / obs.count().max(1) as f64;
+        let mut col = xy.column_mut(j);
         for (r, &i) in rows.iter().enumerate() {
             let v = f64::from(x[(i, j)]);
-            xg[(r, j)] = if v.is_nan() { mean } else { v };
+            col[r] = if v.is_nan() { mean } else { v };
+        }
+        raw_sd.push(mean_sd_sample(col.as_slice()).1);
+    }
+    for (c, &t) in group.cols.iter().enumerate() {
+        for (r, &i) in rows.iter().enumerate() {
+            xy[(r, p + c)] = y[(i, t)];
         }
     }
-    let xr = remove_covariate_effects(&xg, &w.select_rows(rows))?;
-    let (mut kept, mut csd, mut cols) = (Vec::new(), Vec::new(), Vec::new());
-    for j in 0..x.ncols() {
-        let (_, raw_sd) = mean_sd_n1(xg.column(j).iter().copied());
-        let (mean, sd) = mean_sd_n1(xr.column(j).iter().copied());
-        if raw_sd > 0.0 && sd > RESIDUAL_SD_TOL * raw_sd {
+    let resid = remove_covariate_effects(&xy, &w.select_rows(rows))?;
+    drop(xy);
+    let mut kept = Vec::new();
+    let mut csd = Vec::new();
+    for (j, &before) in raw_sd.iter().enumerate() {
+        let (_, sd) = mean_sd_sample(resid.column(j).as_slice());
+        if before > 0.0 && !explained_by_covariates(before, sd) {
             kept.push(j);
             csd.push(sd);
-            cols.push(xr.column(j).map(|v| (v - mean) / sd));
         }
+    }
+    let mut xs = resid.select_columns(&kept);
+    for (mut col, &sd) in xs.column_iter_mut().zip(&csd) {
+        let mean = col.mean();
+        col.apply(|v| *v = (*v - mean) / sd);
     }
     Ok(Prepared {
         kept,
-        x: if cols.is_empty() {
-            DMatrix::zeros(n, 0)
-        } else {
-            DMatrix::from_columns(&cols)
-        },
+        x: xs,
         csd,
-        y: y.select_rows(rows).select_columns(&group.cols),
+        y: resid.columns(p, k).into_owned(),
     })
 }
 
-/// Marginal z-scores (the block's variants × the group's traits) of the
-/// prepared data; NaN for a variant left out.
-fn marginal_z(p: &Prepared, num_snps: usize) -> DMatrix<f32> {
-    let (x, y) = (p.x.map(|v| v as f32), p.y.map(|v| v as f32));
-    let mut z = DMatrix::<f32>::from_element(num_snps, y.ncols(), f32::NAN);
-    for rec in compute_block_sumstats(&x, &y, &compute_yty_diagonal(&y), 0) {
-        z[(p.kept[rec.snp_idx], rec.trait_idx)] = rec.z;
+/// The prepared group's marginal z-scores, into `z` (the block's variants ×
+/// traits) at its kept variants and its traits; `x32` is its genotypes in
+/// f32.
+fn marginal_z_into(g: &Prepared, x32: &DMatrix<f32>, cols: &[usize], z: &mut DMatrix<f32>) {
+    let y = g.y.map(|v| v as f32);
+    for rec in compute_block_sumstats(x32, &y, &compute_yty_diagonal(&y), 0) {
+        z[(g.kept[rec.snp_idx], cols[rec.trait_idx])] = rec.z;
     }
-    z
+}
+
+/// Fit one group's traits: its block result over the kept variants
+/// (posterior means and sds per allele), the number of traits fitted, its
+/// marginal z-scores written into `z`, and the kept variants.
+fn fit_group(
+    x: &DMatrix<f32>,
+    y: &DMatrix<f64>,
+    w: &DMatrix<f64>,
+    group: &ObservedGroup,
+    params: &CaviSusieParams,
+    z: &mut DMatrix<f32>,
+) -> Result<(BlockFitResult, usize, Vec<usize>)> {
+    let g = prepare(x, y, w, group)?;
+    ensure!(!g.kept.is_empty(), "no variant has variance left");
+    let x32 = g.x.map(|v| v as f32);
+    let fits = fit_susie_cavi_traits(&g.x.to_tensor(&Device::Cpu)?, &g.y, params)?;
+    let (mut fit, num_fitted) = cavi_block_result(fits, &x32, &group.cols);
+    // per allele, as susieR's coef and susie_get_posterior_sd
+    for (r, &sd) in g.csd.iter().enumerate() {
+        let sd = sd as f32;
+        fit.posterior_mean
+            .row_mut(r)
+            .iter_mut()
+            .for_each(|v| *v /= sd);
+        fit.posterior_se
+            .row_mut(r)
+            .iter_mut()
+            .for_each(|v| *v /= sd);
+    }
+    marginal_z_into(&g, &x32, &group.cols, z);
+    Ok((fit, num_fitted, g.kept))
 }
 
 /// Fit one LD block's traits as `susie()` after susieR's covariate recipe:
 /// `x` the block's dosages (individuals × variants, NaN = missing call), `y`
-/// the traits with the covariates `w` already regressed out
-/// ([`residual_traits`]; NaN = missing). Each group of traits observing the
-/// same individuals is fitted on those, with the covariates regressed out of
-/// the genotypes there ([`prepare`]). Returns the block result (posterior
-/// means and sds per allele, as susieR's `coef` and
-/// `susie_get_posterior_sd`; credible sets pure in the residual genotypes)
-/// and the marginal z-scores (variants × traits) of the residual genotypes.
-/// A group that cannot be fitted gets zero results and NaN z-scores, with a
-/// warning; so does a variant left out.
+/// its traits (NaN = missing), `w` the covariates. Each group of traits
+/// observing the same individuals is fitted on those, with the covariates
+/// regressed out of the traits and the genotypes there ([`prepare`]).
+/// Returns the block result (posterior means and sds per allele, as susieR's
+/// `coef` and `susie_get_posterior_sd`; credible sets pure in the residual
+/// genotypes) and the marginal z-scores (variants × traits) of the residual
+/// genotypes. A group that cannot be fitted gets zero results and NaN
+/// z-scores, with a warning; so does a variant left out.
 pub fn fit_block_susie(
     x: &DMatrix<f32>,
     y: &DMatrix<f64>,
@@ -197,42 +226,17 @@ pub fn fit_block_susie(
     let (p, k) = (x.ncols(), y.ncols());
     let mut out = BlockFitResult::zeros(p, k, 0.0);
     let mut z = DMatrix::<f32>::from_element(p, k, f32::NAN);
-    let (mut elbo_sum, mut num_fitted) = (0.0f32, 0usize);
+    let mut elbo = ElboMean::default();
     for group in observed_groups(y) {
-        let fitted = (|| {
-            let g = prepare(x, y, w, &group)?;
-            ensure!(!g.kept.is_empty(), "no variant has variance left");
-            let fits = fit_susie_cavi_traits(&g.x.to_tensor(&Device::Cpu)?, &g.y, params)?;
-            let x32 = g.x.map(|v| v as f32);
-            Ok((cavi_block_result(fits, &x32, &g.csd, &group.cols), g))
-        })();
-        let ((mut fit, nf), g) = match fitted {
-            Ok(f) => f,
-            Err(e) => {
-                log::warn!("traits {:?} not fitted: {e:#}", group.cols);
-                continue;
+        match fit_group(x, y, w, &group, params, &mut z) {
+            Ok((fit, num_fitted, kept)) => {
+                elbo.add(fit.avg_elbo, num_fitted);
+                out.absorb(fit, &kept, &group.cols);
             }
-        };
-        let zg = marginal_z(&g, p);
-        for (c, &t) in group.cols.iter().enumerate() {
-            for (jj, &j) in g.kept.iter().enumerate() {
-                out.pip[(j, t)] = fit.pip[(jj, c)];
-                out.posterior_mean[(j, t)] = fit.posterior_mean[(jj, c)];
-                out.posterior_se[(j, t)] = fit.posterior_se[(jj, c)];
-            }
-            let mut sets = std::mem::take(&mut fit.credible_sets[c]);
-            for cs in &mut sets {
-                for m in &mut cs.members {
-                    m.0 = g.kept[m.0];
-                }
-            }
-            out.credible_sets[t] = sets;
-            z.set_column(t, &zg.column(c));
+            Err(e) => log::warn!("traits {:?} not fitted: {e:#}", group.cols),
         }
-        elbo_sum += fit.avg_elbo * nf as f32;
-        num_fitted += nf;
     }
-    out.avg_elbo = elbo_sum / num_fitted.max(1) as f32;
+    out.avg_elbo = elbo.mean();
     Ok((out, z))
 }
 
@@ -243,12 +247,7 @@ pub fn block_marginal_z(x: &DMatrix<f32>, y: &DMatrix<f64>, w: &DMatrix<f64>) ->
     let mut z = DMatrix::<f32>::from_element(x.ncols(), y.ncols(), f32::NAN);
     for group in observed_groups(y) {
         match prepare(x, y, w, &group) {
-            Ok(g) => {
-                let zg = marginal_z(&g, x.ncols());
-                for (c, &t) in group.cols.iter().enumerate() {
-                    z.set_column(t, &zg.column(c));
-                }
-            }
+            Ok(g) => marginal_z_into(&g, &g.x.map(|v| v as f32), &group.cols, &mut z),
             Err(e) => log::warn!("traits {:?}: no marginal z-scores: {e:#}", group.cols),
         }
     }
@@ -287,7 +286,7 @@ mod tests {
         for i in 0..x.nrows() {
             x[(i, 4)] = (3.0 * w[(i, 0)]) as f32;
         }
-        let (y, _) = residual_traits(&y, &w);
+        assert!(unusable_traits(&y, &w).is_empty());
         let params = CaviSusieParams {
             num_components: 3,
             ..CaviSusieParams::default()
