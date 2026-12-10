@@ -22,7 +22,7 @@ use fqtl_rs::susie::{fit_block_cavi, BlockFitResult, CaviRss, McmcFitParams, Mcm
 
 use super::common::{
     at_least, non_negative, positive, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, RunArgs,
-    SeedArgs, SusieModelArgs,
+    SeedArgs, ShardArgs, SusieModelArgs,
 };
 
 /// Inference algorithm for `fit-susie-rss`.
@@ -179,6 +179,10 @@ pub struct FitSusieRssArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub run: RunArgs,
+
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub shard: ShardArgs,
 }
 
 impl FitSusieRssArgs {
@@ -229,13 +233,26 @@ pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
         None => info!("prior_var: h²/L from each block's own LDSC h²"),
     }
 
+    // a block's cost: its LD SVD, p², and each trait's fit, p × L (both × rank)
+    let costs: Vec<f64> = input
+        .blocks
+        .iter()
+        .map(|block| {
+            let p = block.num_snps() as f64;
+            let z = input.zscores.rows(block.snp_start, block.num_snps());
+            let m = observed_traits(&z).len() as f64;
+            p * (p + m * run.num_components as f64)
+        })
+        .collect();
+    let blocks = args.shard.blocks(&costs);
     let results = match (algo, args.prs) {
-        (RssAlgorithm::Mcmc, _) => fit_mcmc(args, &input, &run)?,
-        (_, true) => fit_prs(args, &input, &run)?,
-        (RssAlgorithm::Cavi, false) => fit_cavi(args, &input, &run)?,
+        (RssAlgorithm::Mcmc, _) => fit_mcmc(args, &input, &blocks, &run)?,
+        (_, true) => fit_prs(args, &input, &blocks, &run)?,
+        (RssAlgorithm::Cavi, false) => fit_cavi(args, &input, &blocks, &run)?,
     };
 
-    let mut summary = write_sumstat_output(&input, &results, &run, &args.run.output)?;
+    let out = args.shard.output(&args.run.output);
+    let mut summary = write_sumstat_output(&input, &results, &run, &out)?;
     summary["skipped_traits"] = skipped_json(&input.trait_names, &skipped);
     Ok(summary)
 }
@@ -290,18 +307,20 @@ fn cavi_params(args: &FitSusieRssArgs, run: &RssRunParams) -> CaviSusieParams {
 fn fit_cavi(
     args: &FitSusieRssArgs,
     input: &SumstatInput,
+    blocks: &[usize],
     run: &RssRunParams,
 ) -> Result<BlockResults> {
     let fitter = CaviRss {
         params: cavi_params(args, run),
     };
-    run_blocks(input, &fitter, run)
+    run_blocks(input, blocks, &fitter, run)
 }
 
 /// MCMC (Gibbs sampling of SuSiE's model) on the RSS likelihood.
 fn fit_mcmc(
     args: &FitSusieRssArgs,
     input: &SumstatInput,
+    blocks: &[usize],
     run: &RssRunParams,
 ) -> Result<BlockResults> {
     info!(
@@ -316,13 +335,14 @@ fn fit_mcmc(
         thin: args.thin,
     });
 
-    run_blocks(input, &fitter, run)
+    run_blocks(input, blocks, &fitter, run)
 }
 
 /// Ridge-PRS route: predict phenotypes from z-scores, then fit SuSiE on them.
 fn fit_prs(
     args: &FitSusieRssArgs,
     input: &SumstatInput,
+    blocks: &[usize],
     run: &RssRunParams,
 ) -> Result<BlockResults> {
     let t = input.zscores.ncols();
@@ -347,12 +367,13 @@ fn fit_prs(
         ..run.rss_params(input)
     };
     info!(
-        "Fitting individual-level SuSiE for {} blocks ({} jobs)",
+        "Fitting individual-level SuSiE for {} of {} blocks ({} jobs)",
+        blocks.len(),
         input.blocks.len(),
         run.num_jobs,
     );
 
-    let results = fit_blocks(&input.blocks, t, run.num_jobs, |_, block| {
+    let results = fit_blocks(&input.blocks, blocks, t, run.num_jobs, |_, block| {
         // only the traits with z-scores in this block (all, without --genes)
         let traits = observed_traits(&input.zscores.rows(block.snp_start, block.num_snps()));
         let y = subset_columns(&yhat, traits.iter().copied())?;

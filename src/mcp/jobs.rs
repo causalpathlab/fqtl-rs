@@ -2,6 +2,7 @@
 //! `{out}.log`.
 
 use anyhow::{bail, Context, Result};
+use fqtl_rs::io::results::output_files;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -326,47 +327,6 @@ impl Job {
         status
     }
 }
-
-/// The files of the run with prefix `out`: `{out}.*`, but not the files of
-/// another run whose prefix starts with it (`{out}.v2.*` beside a
-/// `{out}.v2.log`, `.cmd.sh` or `.parameters.json`).
-pub fn output_files(out: &str) -> Result<Vec<String>> {
-    let path = Path::new(out);
-    let dir = match path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
-    let Some(base) = path.file_name().and_then(|b| b.to_str()) else {
-        bail!("output '{out}' names no file");
-    };
-    if !dir.is_dir() {
-        return Ok(vec![]);
-    }
-    let prefix = format!("{base}.");
-    let names: Vec<String> = std::fs::read_dir(dir)
-        .with_context(|| format!("listing {}", dir.display()))?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.starts_with(&prefix))
-        .collect();
-    // longer prefixes of other runs, each with its own `.`
-    let others: Vec<String> = names
-        .iter()
-        .filter_map(|n| RUN_MARKERS.iter().find_map(|m| n.strip_suffix(m)))
-        .filter(|p| *p != base)
-        .map(|p| format!("{p}."))
-        .collect();
-    let mut files: Vec<String> = names
-        .into_iter()
-        .filter(|n| !others.iter().any(|o| n.starts_with(o.as_str())))
-        .map(|n| dir.join(n).to_string_lossy().into_owned())
-        .collect();
-    files.sort();
-    Ok(files)
-}
-
-/// Files every run started here or by fqtl itself leaves: they mark a prefix
-/// as a run's.
-const RUN_MARKERS: [&str; 3] = [".parameters.json", ".log", ".cmd.sh"];
 
 /// The last `n` lines of the file at `path` (read from its last 64 KiB).
 fn log_tail(path: &Path, n: usize) -> Vec<String> {

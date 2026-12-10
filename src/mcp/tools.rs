@@ -1,11 +1,12 @@
 //! The tools: `commands`, `run`, `job_status`, `job_wait`, `job_cancel` and
 //! `results`. Command and flag names come from clap's definition of fqtl.
 
-use super::jobs::{output_files, Job};
+use super::jobs::Job;
 use super::protocol::Server;
 use super::results;
 use anyhow::{bail, Context, Result};
 use clap::{ArgAction, CommandFactory, FromArgMatches};
+use fqtl_rs::io::results::output_files;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -145,7 +146,14 @@ fn commands(name: Option<&str>) -> Result<Value> {
         .get_arguments()
         .filter(|a| !a.is_hide_set())
         .filter_map(|a| {
-            let flag = a.get_long()?;
+            // a positional argument goes by its name, and its values after
+            // `--`; a flag by its long name (one without is left out)
+            let positional = a.is_positional();
+            let flag = if positional {
+                a.get_id().as_str()
+            } else {
+                a.get_long()?
+            };
             let switch = matches!(a.get_action(), ArgAction::SetTrue | ArgAction::SetFalse);
             let mut f = json!({
                 "flag": flag,
@@ -153,6 +161,9 @@ fn commands(name: Option<&str>) -> Result<Value> {
                 "switch": switch,
                 "required": a.is_required_set(),
             });
+            if positional {
+                f["positional"] = true.into();
+            }
             if let Some(heading) = a.get_help_heading() {
                 f["heading"] = heading.into();
             }
@@ -170,7 +181,11 @@ fn commands(name: Option<&str>) -> Result<Value> {
             if !choices.is_empty() && !switch {
                 f["choices"] = choices.into();
             }
-            if a.get_value_delimiter().is_some() || matches!(a.get_action(), ArgAction::Append) {
+            let many = a.get_num_args().is_some_and(|n| n.max_values() > 1);
+            if many
+                || a.get_value_delimiter().is_some()
+                || matches!(a.get_action(), ArgAction::Append)
+            {
                 f["multiple"] = true.into();
             }
             Some(f)
@@ -202,9 +217,13 @@ fn start(server: &Server, args: &Value) -> Result<Arc<Job>> {
         .as_str()
         .context("`command` must be a command name")?;
     let mut cli = crate::Cli::command();
-    runnable(&cli, command)?;
+    let positionals: Vec<String> = runnable(&cli, command)?
+        .get_positionals()
+        .map(|a| a.get_id().to_string())
+        .collect();
+    let positionals: Vec<&str> = positionals.iter().map(String::as_str).collect();
     let argv = match &args["flags"] {
-        Value::Object(flags) => flags_to_argv(flags)?,
+        Value::Object(flags) => flags_to_argv(flags, &positionals)?,
         Value::Null => vec![],
         _ => bail!("`flags` must be an object of flag names to values"),
     };
@@ -222,8 +241,7 @@ fn start(server: &Server, args: &Value) -> Result<Arc<Job>> {
     let out = parsed
         .commands
         .output()
-        .context("this command writes no outputs")?
-        .to_owned();
+        .context("this command writes no outputs")?;
     let existing = output_files(&out)?;
     if !existing.is_empty() {
         bail!(
@@ -241,9 +259,11 @@ fn start(server: &Server, args: &Value) -> Result<Arc<Job>> {
 }
 
 /// Flags as long options: `{"a": 1}` → `--a=1`, `true` → `--a`, `false` and
-/// null → nothing, a list → the flag once per item.
-pub fn flags_to_argv(flags: &Map<String, Value>) -> Result<Vec<String>> {
+/// null → nothing, a list → the flag once per item. The values of the
+/// `positionals` (by name) come last, after `--`, in that order.
+pub fn flags_to_argv(flags: &Map<String, Value>, positionals: &[&str]) -> Result<Vec<String>> {
     let mut argv = Vec::new();
+    let mut trailing = Vec::new();
     for (name, value) in flags {
         let name = name.trim_start_matches('-');
         let scalar = |v: &Value| -> Result<String> {
@@ -254,16 +274,22 @@ pub fn flags_to_argv(flags: &Map<String, Value>) -> Result<Vec<String>> {
                 _ => bail!("flag '{name}': {v} is not a number, string or switch"),
             })
         };
-        match value {
-            Value::Bool(true) => argv.push(format!("--{name}")),
-            Value::Bool(false) | Value::Null => {}
-            Value::Array(items) => {
-                for item in items {
-                    argv.push(format!("--{name}={}", scalar(item)?));
-                }
-            }
-            v => argv.push(format!("--{name}={}", scalar(v)?)),
+        let values = match value {
+            Value::Bool(_) | Value::Null => vec![],
+            Value::Array(items) => items.iter().map(scalar).collect::<Result<_>>()?,
+            v => vec![scalar(v)?],
+        };
+        if positionals.contains(&name) {
+            trailing.extend(values);
+        } else if *value == Value::Bool(true) {
+            argv.push(format!("--{name}"));
+        } else {
+            argv.extend(values.into_iter().map(|v| format!("--{name}={v}")));
         }
+    }
+    if !trailing.is_empty() {
+        argv.push("--".into());
+        argv.extend(trailing);
     }
     Ok(argv)
 }

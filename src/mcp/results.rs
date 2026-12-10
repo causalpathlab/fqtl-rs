@@ -1,8 +1,10 @@
 //! `results`: a finished run's parameters, credible sets and top variants,
 //! read from its output files.
 
-use super::jobs::output_files;
 use anyhow::{bail, Context, Result};
+use fqtl_rs::io::results::{
+    output_files, output_path, read_parameters, CREDIBLE_SETS_FILE, RESULTS_FILE,
+};
 use fqtl_rs::io::text::open_buf_reader;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -17,15 +19,11 @@ const TOP_PER_SET: usize = 5;
 const TOP_VARIANTS: usize = 20;
 
 pub fn summarize(out: &str) -> Result<Value> {
-    let param_file = format!("{out}.parameters.json");
-    let text = std::fs::read_to_string(&param_file)
-        .with_context(|| format!("reading {param_file}: has the run finished?"))?;
-    let parameters: Value =
-        serde_json::from_str(&text).with_context(|| format!("parsing {param_file}"))?;
+    let parameters = read_parameters(out)?;
     let mut summary = json!({ "parameters": parameters, "files": output_files(out)? });
 
-    let sets_file = format!("{out}.credible_sets.tsv.gz");
-    let results_file = format!("{out}.results.bed.gz");
+    let sets_file = output_path(out, CREDIBLE_SETS_FILE);
+    let results_file = output_path(out, RESULTS_FILE);
     if !Path::new(&results_file).is_file() {
         return Ok(summary); // not a fine-mapping run
     }

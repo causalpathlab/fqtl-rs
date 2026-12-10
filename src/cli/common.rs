@@ -7,7 +7,9 @@ use fqtl_rs::genomics::annotations::read_gene_annotations;
 use fqtl_rs::io::genotype::GenotypeMatrix;
 use fqtl_rs::io::text::{read_lines_of_words, read_lines_of_words_delim};
 use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
-use fqtl_rs::summary_stats::pipeline::{GenotypeInputParams, LdBlockInputParams};
+use fqtl_rs::summary_stats::pipeline::{
+    compute_block_shards, GenotypeInputParams, LdBlockInputParams,
+};
 use fqtl_rs::summary_stats::{assign_traits, LdBlock, LdBlockParams, TraitAssignment};
 use log::{info, warn};
 use nalgebra::{DMatrix, DVector};
@@ -56,6 +58,103 @@ impl RunArgs {
     pub fn num_jobs(&self) -> usize {
         rayon::current_num_threads()
     }
+}
+
+/// One of `count` shards of a run: `index` in `1..=count`. Written `I/N`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shard {
+    pub index: usize,
+    pub count: usize,
+}
+
+impl std::str::FromStr for Shard {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let (i, n) = s
+            .split_once('/')
+            .with_context(|| format!("'{s}' is not I/N, e.g. 2/8"))?;
+        let parse = |v: &str| {
+            v.trim()
+                .parse::<usize>()
+                .with_context(|| format!("'{s}' is not I/N, e.g. 2/8"))
+        };
+        let (index, count) = (parse(i)?, parse(n)?);
+        ensure!(
+            (1..=count).contains(&index),
+            "shard {s}: I counts from 1 to N"
+        );
+        Ok(Shard { index, count })
+    }
+}
+
+impl std::fmt::Display for Shard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.index, self.count)
+    }
+}
+
+impl Serialize for Shard {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+/// `--shard`: fit a share of the LD blocks, for runs split across jobs.
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ShardArgs {
+    #[arg(
+        long,
+        value_parser = |s: &str| s.parse::<Shard>(),
+        help_heading = "Run",
+        help = "Fit shard I of N (I/N, from 1): its stretch of the LD blocks",
+        long_help = "Fit shard I of N (written I/N, I from 1 to N): a stretch of consecutive\n\
+                     LD blocks, the N stretches of about equal expected cost. Everything\n\
+                     the blocks share (the blocks themselves, the traits of each block,\n\
+                     NATTO's default cutoff) still comes from the whole input, and so is\n\
+                     computed in every shard: estimated LD blocks (give --ld-blocks to\n\
+                     skip that), fit-natto's --pc-bed PCs, fit-susie-rss --prs's ridge PRS.\n\
+                     Outputs go to {output}.shard-I-of-N.*; `fqtl merge -o {output}\n\
+                     {output}.shard-*-of-N` joins them into the outputs of one run."
+    )]
+    pub shard: Option<Shard>,
+}
+
+impl ShardArgs {
+    /// The prefix this run writes to: `{output}.shard-I-of-N`, or `output`.
+    pub fn output(&self, output: &str) -> String {
+        match self.shard {
+            Some(Shard { index, count }) => format!("{output}.shard-{index}-of-{count}"),
+            None => output.to_owned(),
+        }
+    }
+
+    /// The blocks this run fits, in order, given every block's expected cost:
+    /// all of them, or this shard's stretch.
+    pub fn blocks(&self, costs: &[f64]) -> Vec<usize> {
+        let Some(shard) = self.shard else {
+            return (0..costs.len()).collect();
+        };
+        let blocks: Vec<usize> = compute_block_shards(costs, shard.count)
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, k)| k + 1 == shard.index)
+            .map(|(b, _)| b)
+            .collect();
+        info!("shard {shard}: {} of {} blocks", blocks.len(), costs.len());
+        blocks
+    }
+}
+
+/// Each block's expected cost for an individual-level fit: variants × traits
+/// (the sample size, and SuSiE's L, are the same for every block).
+pub fn block_costs(blocks: &[LdBlock], per_block: &[Vec<usize>]) -> Vec<f64> {
+    blocks
+        .iter()
+        .zip(per_block)
+        .map(|(block, traits)| (block.num_snps() * traits.len()) as f64)
+        .collect()
 }
 
 /// Random seed, for commands whose randomness can be seeded.
@@ -666,6 +765,43 @@ mod tests {
     struct Model {
         #[command(flatten)]
         model: SusieModelArgs,
+    }
+
+    #[derive(Parser)]
+    struct Sharded {
+        #[command(flatten)]
+        shard: ShardArgs,
+    }
+
+    #[test]
+    fn a_shard_is_i_of_n_from_one() {
+        let parse = |s: &str| Sharded::try_parse_from(["x", "--shard", s]).map(|a| a.shard);
+        let shard = parse("2/8").unwrap();
+        assert_eq!(shard.shard, Some(Shard { index: 2, count: 8 }));
+        assert_eq!(shard.output("run"), "run.shard-2-of-8");
+        assert_eq!(serde_json::to_value(&shard).unwrap()["shard"], "2/8");
+        for bad in ["0/8", "9/8", "1/0", "2", "a/8", "-1/8"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let whole = Sharded::try_parse_from(["x"]).unwrap().shard;
+        assert_eq!(whole.output("run"), "run");
+        assert_eq!(whole.blocks(&[1.0, 2.0, 3.0]), [0, 1, 2]);
+    }
+
+    #[test]
+    fn the_shards_of_a_run_fit_every_block_once() {
+        let costs = [5.0, 1.0, 8.0, 2.0, 2.0, 0.0, 7.0];
+        let mut seen = Vec::new();
+        for index in 1..=3 {
+            let shard = ShardArgs {
+                shard: Some(Shard { index, count: 3 }),
+            };
+            let blocks = shard.blocks(&costs);
+            assert!(blocks.windows(2).all(|w| w[0] < w[1]), "in order");
+            seen.extend(blocks);
+        }
+        seen.sort();
+        assert_eq!(seen, (0..costs.len()).collect::<Vec<_>>());
     }
 
     #[test]

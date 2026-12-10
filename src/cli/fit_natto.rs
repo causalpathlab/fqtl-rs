@@ -3,6 +3,7 @@ use clap::Args;
 use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::parquet::{write_table, Column};
 use fqtl_rs::io::plink::BedReader;
+use fqtl_rs::io::results::{output_path, HISTORY_FILE};
 use fqtl_rs::linalg::dmatrix::subset_columns;
 use fqtl_rs::natto::logistic::LogitParams;
 use fqtl_rs::natto::rounds::{bonferroni_cutoff, NUM_CUTS};
@@ -19,8 +20,8 @@ use rustc_hash::FxHashMap as HashMap;
 use serde::Serialize;
 
 use super::common::{
-    at_least, positive, skipped_json, within, GeneArgs, GenotypeArgs, LdBlockArgs, PhenotypeArgs,
-    RunArgs, SeedArgs,
+    at_least, block_costs, positive, skipped_json, within, GeneArgs, GenotypeArgs, LdBlockArgs,
+    PhenotypeArgs, RunArgs, SeedArgs, ShardArgs,
 };
 use std::ops::Bound::Excluded;
 
@@ -165,6 +166,10 @@ pub struct FitNattoArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub run: RunArgs,
+
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub shard: ShardArgs,
 }
 
 /// One trait's fit in one block.
@@ -214,11 +219,12 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     let assigned =
         args.genes
             .assign(&blocks, &geno, names, args.genotypes.chromosome.as_deref())?;
-    let mut skipped = assigned.skipped;
     let mut is_skipped = vec![false; names.len()];
-    for (t, _) in &skipped {
+    for (t, _) in &assigned.skipped {
         is_skipped[*t] = true;
     }
+    // (trait, block, reason) of the traits a block could not fit
+    let mut failed: Vec<(usize, usize, String)> = Vec::new();
 
     // ── fit ─────────────────────────────────────────────────────────────
     let params = NattoParams {
@@ -242,8 +248,11 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     };
     let mut fits: Vec<TraitFit> = Vec::new();
     let mut n_rounded = 0usize;
-    for (b, block) in blocks.iter().enumerate() {
-        let traits = &assigned.per_block[b];
+    for b in args
+        .shard
+        .blocks(&block_costs(&blocks, &assigned.per_block))
+    {
+        let (block, traits) = (&blocks[b], &assigned.per_block[b]);
         if traits.is_empty() {
             continue;
         }
@@ -269,7 +278,7 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
                 // be fitted fails the same way in every block
                 Err(e) if !is_skipped[t] => {
                     warn!("trait {} in block {b}: {e}; not fitted", names[t]);
-                    skipped.push((t, format!("block {b}: {e}")));
+                    failed.push((t, b, e.to_string()));
                     is_skipped[t] = true;
                 }
                 Err(_) => {}
@@ -282,9 +291,9 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     }
 
     // ── output ──────────────────────────────────────────────────────────
-    let out = &args.run.output;
+    let out = args.shard.output(&args.run.output);
     write_fine_mapping(
-        out,
+        &out,
         &block_results(&fits, &blocks),
         &blocks,
         names,
@@ -292,7 +301,7 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
         &geno,
     )?;
     write_history(
-        &format!("{out}.history.parquet"),
+        &output_path(&out, HISTORY_FILE),
         &fits,
         &blocks,
         names,
@@ -319,8 +328,26 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
         "num_covariates": w.ncols(),
         "num_blocks": blocks.len(),
         "traits": per_trait,
-        "skipped_traits": skipped_json(names, &skipped),
+        "skipped_traits": skipped_traits_json(names, &assigned.skipped, &failed),
     }))
+}
+
+/// The traits not fitted: those with no block, then those a block could not
+/// fit, with that block (the first, in block order).
+fn skipped_traits_json(
+    names: &[Box<str>],
+    skipped: &[(usize, String)],
+    failed: &[(usize, usize, String)],
+) -> serde_json::Value {
+    let mut list = skipped_json(names, skipped);
+    if let Some(list) = list.as_array_mut() {
+        list.extend(
+            failed.iter().map(
+                |(t, b, why)| serde_json::json!({"trait": names[*t], "block": b, "reason": why}),
+            ),
+        );
+    }
+    list
 }
 
 /// Top `k` PCs of the genome-wide genotypes at `prefix`, for the kept
@@ -426,7 +453,8 @@ fn block_results(fits: &[TraitFit], blocks: &[LdBlock]) -> Vec<(usize, BlockTrai
         .collect()
 }
 
-/// Long table: one row per trait × round × variant × {aggregate, cut 1, cut 2}. `z` is
+/// Long table: one row per trait × round × variant × {aggregate, cut 1, cut 2},
+/// in block order (`block`, as in the results). `z` is
 /// theta / se on every row (0 where the variance is degenerate). On aggregate
 /// rows it is that of the ABF-weighted effect, which is anti-conservative under
 /// the null (the weights favour the cut with the larger |z|): test with `z_wald`,
@@ -440,6 +468,7 @@ fn write_history(
     geno: &GenotypeMatrix,
 ) -> Result<()> {
     let mut trait_name: Vec<Box<str>> = Vec::new();
+    let mut block = Vec::new();
     let mut round = Vec::new();
     let mut snp_id: Vec<Box<str>> = Vec::new();
     let mut cut = Vec::new();
@@ -468,6 +497,7 @@ fn write_history(
                 });
                 for (c, t, s, zz, zw, wt) in std::iter::once(aggregate).chain(cuts) {
                     trait_name.push(names[f.trait_idx].clone());
+                    block.push(f.block as i32);
                     round.push(l as i32 + 1);
                     snp_id.push(geno.snp_ids[offset + j].clone());
                     cut.push(c);
@@ -486,6 +516,7 @@ fn write_history(
         path,
         &[
             ("trait".into(), Column::Str(&trait_name)),
+            ("block".into(), Column::I32(&block)),
             ("round".into(), Column::I32(&round)),
             ("snp_id".into(), Column::Str(&snp_id)),
             ("cut".into(), Column::I32(&cut)),
