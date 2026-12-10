@@ -1,13 +1,16 @@
-//! The tools: `commands`, `run`, `job_status`, `job_wait`, `job_cancel` and
-//! `results`. Command and flag names come from clap's definition of fqtl.
+//! The tools: `commands`, `run`, `job_status`, `job_wait`, `job_cancel`,
+//! `results`, and the `cluster_*` tools for runs fanned out as tasks. Command
+//! and flag names come from clap's definition of fqtl.
 
 use super::jobs::Job;
 use super::protocol::Server;
 use super::results;
+use crate::cluster::{self, ResourceArgs, ResubmitRequest, RunRef, SubmitRequest};
 use anyhow::{bail, Context, Result};
 use clap::{ArgAction, CommandFactory, FromArgMatches};
-use fqtl_rs::io::results::output_files;
+use fqtl_rs::io::results::ensure_no_outputs;
 use serde_json::{json, Map, Value};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +26,40 @@ pub struct Request<'a> {
 }
 
 pub fn list() -> Vec<Value> {
+    let resources = json!({
+        "threads": {"type": "integer", "minimum": 1, "description": "Cores per task (default 1)"},
+        "mem_gb": {"type": "number", "exclusiveMinimum": 0, "description": "Memory per task (default 4)"},
+        "time_mins": {"type": "number", "exclusiveMinimum": 0, "description": "A task is stopped \
+            after this long (default 60)"},
+        "partition": {"type": "string"},
+        "account": {"type": "string"},
+        "prologue": {"type": "string", "description": "Shell lines run before each Slurm task, \
+            e.g. `module load ...`"},
+        "max_running": {"type": "integer", "minimum": 1, "description": "Tasks running at once \
+            (local default: the cores over `threads`)"},
+    });
+    let run = json!({"type": "string", "description": "The run's folder, as cluster_submit \
+        returned it, or its name under `runs_dir`"});
+    let runs_dir = json!({"type": "string", "description": "Where run folders are (default \
+        fqtl-runs)"});
+    let mut submit = json!({
+        "command": {"type": "string", "description": "A command from `commands`"},
+        "flags": {"type": "object", "description": "The command's flags, as for `run`"},
+        "shards": {"type": "integer", "minimum": 2, "description": "Split a fit into this many \
+            tasks (--shard i/N), then one more that merges them into `output` once they all end"},
+        "tasks": {"type": "array", "items": {"type": "object"}, "description": "A grid: one task \
+            per object, its flags over `flags` (e.g. its own seed and output)"},
+        "executor": {"enum": ["slurm", "local"], "description": "Slurm job arrays, or background \
+            processes on this machine"},
+        "name": {"type": "string", "description": "The run's folder name (default: the output \
+            prefix's file name)"},
+        "runs_dir": runs_dir,
+    });
+    let mut resubmit = json!({"run": run, "runs_dir": runs_dir});
+    for (k, v) in resources.as_object().unwrap() {
+        submit[k] = v.clone();
+        resubmit[k] = v.clone();
+    }
     let job =
         json!({"type": "integer", "minimum": 1, "description": "Job id, as `run` returned it"});
     let read_only = json!({"readOnlyHint": true});
@@ -83,6 +120,40 @@ pub fn list() -> Vec<Value> {
             }},
             "annotations": read_only,
         }),
+        json!({
+            "name": "cluster_submit",
+            "description": "Fan a command out as tasks in a run folder, on Slurm (job arrays) or \
+                            locally: `shards` splits a fit and merges it; `tasks` runs a grid. \
+                            Every task is checked with fqtl's parser first, and no output is \
+                            overwritten. The run outlives this server; returns its status.",
+            "inputSchema": {"type": "object", "required": ["command", "executor"], "properties": submit},
+        }),
+        json!({
+            "name": "cluster_status",
+            "description": "A run's tasks by state (done, failed, running, pending, lost, \
+                            cancelled), the failed ones' exit and log tail, and the merge's state; \
+                            every run under fqtl-runs/ if none is named.",
+            "inputSchema": {"type": "object", "properties": {
+                "run": run,
+                "runs_dir": runs_dir,
+            }},
+            "annotations": read_only,
+        }),
+        json!({
+            "name": "cluster_resubmit",
+            "description": "Run again every task of a run that did not finish (earlier attempts \
+                            are kept), optionally with more time, memory or threads. Refused while \
+                            tasks are queued or running, or if their inputs changed.",
+            "inputSchema": {"type": "object", "required": ["run"], "properties": resubmit},
+        }),
+        json!({
+            "name": "cluster_cancel",
+            "description": "Cancel a run: its own Slurm job arrays (by id), or its local runner.",
+            "inputSchema": {"type": "object", "required": ["run"], "properties": {
+                "run": run, "runs_dir": runs_dir,
+            }},
+            "annotations": {"destructiveHint": true},
+        }),
     ]
 }
 
@@ -113,6 +184,28 @@ pub fn call(server: &Server, name: &str, args: &Value, ctx: &Request) -> Result<
             let job = job()?;
             job.cancel();
             Ok(job.status())
+        }
+        "cluster_submit" => {
+            let keys = [&SubmitRequest::KEYS[..], &ResourceArgs::KEYS[..]].concat();
+            cluster::check_keys(args, &keys, "cluster_submit")?;
+            cluster::submit(serde_json::from_value(args.clone())?)
+        }
+        "cluster_status" => {
+            cluster::check_keys(args, &RunRef::KEYS, "cluster_status")?;
+            let at: RunRef = serde_json::from_value(args.clone())?;
+            match at.run {
+                Some(_) => cluster::status(&at.find()?),
+                None => cluster::list(Path::new(at.runs_dir())),
+            }
+        }
+        "cluster_resubmit" => {
+            let keys = [&RunRef::KEYS[..], &ResourceArgs::KEYS[..]].concat();
+            cluster::check_keys(args, &keys, "cluster_resubmit")?;
+            cluster::resubmit(serde_json::from_value::<ResubmitRequest>(args.clone())?)
+        }
+        "cluster_cancel" => {
+            cluster::check_keys(args, &RunRef::KEYS, "cluster_cancel")?;
+            cluster::cancel(&serde_json::from_value::<RunRef>(args.clone())?.find()?)
         }
         "results" => results::summarize(
             args["output"]
@@ -216,46 +309,44 @@ fn start(server: &Server, args: &Value) -> Result<Arc<Job>> {
     let command = args["command"]
         .as_str()
         .context("`command` must be a command name")?;
-    let mut cli = crate::Cli::command();
+    let flags = match &args["flags"] {
+        Value::Object(flags) => flags.clone(),
+        Value::Null => Map::new(),
+        _ => bail!("`flags` must be an object of flag names to values"),
+    };
+    let (argv, parsed) = check_command(command, &flags)?;
+    // the command's own idea of its output prefix
+    let out = parsed.output().context("this command writes no outputs")?;
+    ensure_no_outputs(&out)?;
+    server.jobs.start(command, &argv, &out)
+}
+
+/// `fqtl <command>` with `flags`, checked by fqtl's own parser: the argv
+/// after the command, and the parsed command.
+pub fn check_command(
+    command: &str,
+    flags: &Map<String, Value>,
+) -> Result<(Vec<String>, crate::Commands)> {
+    let cli = crate::Cli::command();
     let positionals: Vec<String> = runnable(&cli, command)?
         .get_positionals()
         .map(|a| a.get_id().to_string())
         .collect();
     let positionals: Vec<&str> = positionals.iter().map(String::as_str).collect();
-    let argv = match &args["flags"] {
-        Value::Object(flags) => flags_to_argv(flags, &positionals)?,
-        Value::Null => vec![],
-        _ => bail!("`flags` must be an object of flag names to values"),
-    };
+    let argv = flags_to_argv(flags, &positionals)?;
+    let parsed = parse_argv(&[[command.to_owned()].as_slice(), &argv].concat())?;
+    Ok((argv, parsed))
+}
+
+/// A command line (after `fqtl`) parsed by fqtl's own parser.
+pub fn parse_argv(argv: &[String]) -> Result<crate::Commands> {
     let render = |e: clap::Error| anyhow::anyhow!("{}", e.render());
-    let matches = cli
-        .try_get_matches_from_mut(
-            ["fqtl", command]
-                .into_iter()
-                .map(String::from)
-                .chain(argv.iter().cloned()),
-        )
+    let matches = crate::Cli::command()
+        .try_get_matches_from(std::iter::once("fqtl".to_owned()).chain(argv.iter().cloned()))
         .map_err(render)?;
-    let parsed = crate::Cli::from_arg_matches(&matches).map_err(render)?;
-    // the command's own idea of its output prefix
-    let out = parsed
-        .commands
-        .output()
-        .context("this command writes no outputs")?;
-    let existing = output_files(&out)?;
-    if !existing.is_empty() {
-        bail!(
-            "outputs are never overwritten, and {} exist: {}",
-            existing.len(),
-            existing
-                .iter()
-                .take(5)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    server.jobs.start(command, &argv, &out)
+    Ok(crate::Cli::from_arg_matches(&matches)
+        .map_err(render)?
+        .commands)
 }
 
 /// Flags as long options: `{"a": 1}` → `--a=1`, `true` → `--a`, `false` and

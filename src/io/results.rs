@@ -19,6 +19,24 @@ pub fn output_path(out: &str, file: &str) -> String {
     format!("{out}.{file}")
 }
 
+/// Refuse to start a run on `out` if any of its files exist: outputs are
+/// never overwritten.
+pub fn ensure_no_outputs(out: &str) -> Result<()> {
+    let existing = output_files(out)?;
+    ensure!(
+        existing.is_empty(),
+        "outputs are never overwritten, and {} exist on {out}: {}",
+        existing.len(),
+        existing
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(())
+}
+
 /// The files of the run with prefix `out`: `{out}.*`, but not the files of
 /// another run whose prefix starts with it (`{out}.v2.*` beside a
 /// `{out}.v2.log`, `.cmd.sh` or `.parameters.json`).

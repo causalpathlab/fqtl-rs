@@ -106,7 +106,11 @@ fn tools_are_listed_with_input_schemas() {
             "job_status",
             "job_wait",
             "job_cancel",
-            "results"
+            "results",
+            "cluster_submit",
+            "cluster_status",
+            "cluster_resubmit",
+            "cluster_cancel"
         ]
     );
     for t in tools {

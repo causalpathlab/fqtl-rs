@@ -34,8 +34,15 @@ end of its log (`{output}.log`); `job_cancel` stops it.
 - `results {output}` summarizes a finished run: its parameters, credible sets with their top \
 variants and PIPs, and the variants with the highest PIPs.
 
+- `cluster_submit` fans work out as tasks of a run folder, on Slurm (`executor: slurm`) or \
+on this machine (`local`): `shards: N` splits a fit into N tasks and merges them into its \
+`output`; `tasks: [{flags}, ...]` runs a grid (e.g. simulations over seeds). Give threads, \
+mem_gb and time_mins per task. `cluster_status` reports the tasks by state and why failed \
+ones failed; `cluster_resubmit` reruns the unfinished ones (with more time or memory if \
+they ran out); `cluster_cancel` stops the run. `results {output}` reads the merged output.
+
 A typical sequence: sim-natto (or your own data) -> fit-natto / fit-susie / fit-susie-rss -> \
-job_wait -> results. Jobs end when this server ends.";
+job_wait -> results. Jobs of `run` end when this server ends; cluster runs do not.";
 
 /// An MCP server writing its messages to `out`.
 pub struct Server {

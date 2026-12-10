@@ -1,4 +1,5 @@
 mod cli;
+mod cluster;
 mod mcp;
 
 use cli::fit_natto::FitNattoArgs;
@@ -76,6 +77,9 @@ enum Commands {
     Merge(MergeArgs),
     /// Serve these commands to an AI assistant as MCP tools (JSON-RPC on stdin/stdout)
     Mcp(McpArgs),
+    /// Run one task of a cluster run, or all of them on this machine (used by the runs themselves)
+    #[command(hide = true)]
+    Task(cluster::task::TaskArgs),
 }
 
 /// `fqtl mcp` takes no flags: register it with an MCP client, e.g.
@@ -98,7 +102,7 @@ impl Commands {
             Commands::FitSusieRss(a) => a.shard.output(&a.run.output),
             Commands::FitRegression(a) => a.run.output.to_string(),
             Commands::Merge(a) => a.output.to_string(),
-            Commands::Mcp(_) => return None,
+            Commands::Mcp(_) | Commands::Task(_) => return None,
         })
     }
 
@@ -115,7 +119,21 @@ impl Commands {
             Commands::FitRegression(a) => cli::fit_regression::run(a),
             Commands::Merge(a) => cli::merge::run(a),
             Commands::Mcp(_) => mcp::serve().map(|()| serde_json::Value::Null),
+            Commands::Task(a) => cluster::task::run(a).map(|()| serde_json::Value::Null),
         }
+    }
+
+    /// The command's name and its arguments, as the parameters file records them.
+    fn name_and_args(&self) -> Result<(String, serde_json::Value)> {
+        let mut tagged = serde_json::to_value(self)?;
+        let name = tagged["command"].as_str().unwrap_or_default().to_owned();
+        Ok((name, tagged["args"].take()))
+    }
+
+    /// What the run computes, from its inputs as they are now.
+    fn run_key(&self) -> Result<String> {
+        let (name, args) = self.name_and_args()?;
+        Ok(results::compute_run_key(&name, &args))
     }
 }
 
@@ -137,9 +155,7 @@ fn main() -> Result<()> {
 
     let command = &cli.commands;
     // serialized first: a failure here must not come after a long run
-    let mut tagged = serde_json::to_value(command)?;
-    let name = tagged["command"].as_str().unwrap_or_default().to_owned();
-    let args = tagged["args"].take();
+    let (name, args) = command.name_and_args()?;
 
     let started = std::time::Instant::now();
     info!("fqtl {name} {}: started", env!("CARGO_PKG_VERSION"));

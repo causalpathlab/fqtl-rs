@@ -1,68 +1,17 @@
 //! `fqtl mcp` end to end: simulate, fit, wait and read the results through
 //! the MCP tools, with stdout carrying nothing but JSON-RPC.
 
+mod common;
+
+use common::Client;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-
-struct Client {
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
-impl Client {
-    /// `fqtl mcp`, with a client on its stdin and stdout.
-    fn spawn() -> (Child, Client) {
-        let mut server = Command::new(env!("CARGO_BIN_EXE_fqtl"))
-            .arg("mcp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let client = Client {
-            stdin: server.stdin.take().unwrap(),
-            stdout: BufReader::new(server.stdout.take().unwrap()),
-            next_id: 0,
-        };
-        (server, client)
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        self.next_id += 1;
-        let id = self.next_id;
-        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        writeln!(self.stdin, "{msg}").unwrap();
-        loop {
-            let mut line = String::new();
-            assert!(
-                self.stdout.read_line(&mut line).unwrap() > 0,
-                "server closed stdout"
-            );
-            let msg: Value = serde_json::from_str(&line)
-                .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line}"));
-            assert_eq!(msg["jsonrpc"], "2.0", "{msg}");
-            if msg["id"] == id {
-                return msg;
-            }
-        }
-    }
-
-    /// A tool's structured result; panics on a tool error.
-    fn tool(&mut self, name: &str, arguments: Value) -> Value {
-        let reply = self.request("tools/call", json!({"name": name, "arguments": arguments}));
-        let result = &reply["result"];
-        assert!(result.get("isError").is_none(), "{name}: {reply}");
-        result["structuredContent"].clone()
-    }
-}
+use std::io::{BufRead, Write};
 
 /// A `run` that is still going seconds later.
 fn slow(out: &str) -> Value {
-    json!({"command": "sim-geno", "flags": {
-        "output": out, "num-individuals": 2000, "num-snps": 200000, "ne": 2000,
-        "num-generations": 2000}})
+    let mut flags = common::slow_flags();
+    flags["output"] = out.into();
+    json!({"command": "sim-geno", "flags": flags})
 }
 
 /// Whether process `pid` still exists (Linux; CI runs there).
@@ -74,7 +23,7 @@ fn alive(pid: &Value) -> bool {
 fn simulate_fit_and_read_results_over_mcp() {
     let dir = tempfile::tempdir().unwrap();
     let p = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
-    let (mut server, mut client) = Client::spawn();
+    let (mut server, mut client) = Client::spawn(common::fqtl());
 
     let init = client.request(
         "initialize",
@@ -122,12 +71,11 @@ fn simulate_fit_and_read_results_over_mcp() {
         .contains("'fit-natto'"));
 
     // the same output again is refused
-    let again = client.request(
-        "tools/call",
-        json!({"name": "run", "arguments": {
-        "command": "sim-natto", "flags": {"output": p("sim")}}}),
+    let again = client.tool_error(
+        "run",
+        json!({"command": "sim-natto", "flags": {"output": p("sim")}}),
     );
-    assert_eq!(again["result"]["isError"], true);
+    assert!(again.contains("never overwritten"), "{again}");
 
     let results = client.tool("results", json!({"output": p("natto")}));
     assert_eq!(results["parameters"]["command"], "fit-natto");
@@ -155,7 +103,7 @@ fn simulate_fit_and_read_results_over_mcp() {
 fn a_cancelled_job_is_stopped_and_the_server_ends_running_jobs() {
     let dir = tempfile::tempdir().unwrap();
     let p = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
-    let (mut server, mut client) = Client::spawn();
+    let (server, mut client) = Client::spawn(common::fqtl());
     client.request("initialize", json!({"protocolVersion": "2025-06-18"}));
     let job = client.tool("run", slow(&p("a")));
     let cancelled = client.tool("job_cancel", json!({"job": job["job"]}));
@@ -167,8 +115,7 @@ fn a_cancelled_job_is_stopped_and_the_server_ends_running_jobs() {
     let job = client.tool("run", slow(&p("b")));
     let pid = &job["pid"];
     assert!(alive(pid));
-    drop(client.stdin);
-    assert!(server.wait().unwrap().success());
+    client.close(server);
     assert!(!alive(pid), "job {pid} outlived the server");
 }
 
@@ -179,7 +126,7 @@ fn a_cancelled_job_is_stopped_and_the_server_ends_running_jobs() {
 fn a_killed_server_takes_its_jobs_with_it() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("a").to_str().unwrap().to_owned();
-    let (mut server, mut client) = Client::spawn();
+    let (mut server, mut client) = Client::spawn(common::fqtl());
     client.request("initialize", json!({"protocolVersion": "2025-06-18"}));
     let job = client.tool("run", slow(&out));
     let pid = &job["pid"];

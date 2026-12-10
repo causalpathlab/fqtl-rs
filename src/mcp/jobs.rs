@@ -1,11 +1,13 @@
 //! Background jobs: fqtl's own binary in its own process group, logging to
 //! `{out}.log`.
 
+use crate::cluster::task::{end_with_parent, round1};
+use crate::cluster::{shell_quote, tail};
 use anyhow::{bail, Context, Result};
 use fqtl_rs::io::results::output_files;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -139,7 +141,9 @@ fn prepare(
         .stdout(log_file.try_clone()?)
         .stderr(log_file)
         .process_group(0);
-    end_with_server(&mut child);
+    // in its own process group nothing else would reach the job: the kernel
+    // stops it when the server dies, however it dies
+    end_with_parent(&mut child);
     Ok(child)
 }
 
@@ -176,33 +180,6 @@ impl Spawner {
             .map_err(|_| anyhow::anyhow!("the job starter has stopped"))??)
     }
 }
-
-/// Have the kernel send the job SIGTERM when the server dies, however it
-/// dies (EOF, a signal, a hang-up, a crash): the job is in its own
-/// process group, so nothing else would reach it.
-#[cfg(target_os = "linux")]
-fn end_with_server(command: &mut Command) {
-    let server = std::process::id() as libc::pid_t;
-    // SAFETY: the hook runs in the forked child before exec and calls only
-    // prctl(2) and getppid(2), which are async-signal-safe; it allocates
-    // nothing and touches no lock.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // the server may have died before the prctl took effect
-            if libc::getppid() != server {
-                return Err(std::io::Error::other("fqtl mcp ended"));
-            }
-            Ok(())
-        });
-    }
-}
-
-/// Elsewhere a job ends with the server only when the server ends normally.
-#[cfg(not(target_os = "linux"))]
-fn end_with_server(_command: &mut Command) {}
 
 /// How a job ended, and after how long.
 #[derive(Clone, Copy)]
@@ -286,7 +263,7 @@ impl Job {
             && !cancelled.load(Ordering::Relaxed)
         {
             if reported.elapsed() >= Duration::from_secs(5) {
-                let tail = log_tail(&self.log, 1);
+                let tail = tail(&self.log, 1);
                 progress(
                     tail.last().map_or("", String::as_str),
                     self.started.elapsed().as_secs_f64(),
@@ -315,9 +292,9 @@ impl Job {
             "command": self.command,
             "output": self.out,
             "state": state,
-            "elapsed_secs": (elapsed.as_secs_f64() * 10.0).round() / 10.0,
+            "elapsed_secs": round1(elapsed.as_secs_f64()),
             "log": self.log,
-            "log_tail": log_tail(&self.log, TAIL_LINES),
+            "log_tail": tail(&self.log, TAIL_LINES),
         });
         if let Some(f) = finished {
             status["exit_code"] = f.code.into();
@@ -328,24 +305,6 @@ impl Job {
     }
 }
 
-/// The last `n` lines of the file at `path` (read from its last 64 KiB).
-fn log_tail(path: &Path, n: usize) -> Vec<String> {
-    let read = || -> std::io::Result<String> {
-        let mut f = std::fs::File::open(path)?;
-        let len = f.metadata()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(1 << 16)))?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    };
-    let text = read().unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(n)..]
-        .iter()
-        .map(|l| l.to_string())
-        .collect()
-}
-
 /// A new file at `path`; an error if it exists.
 fn new_file(path: impl AsRef<Path>) -> Result<std::fs::File> {
     let path = path.as_ref();
@@ -354,9 +313,4 @@ fn new_file(path: impl AsRef<Path>) -> Result<std::fs::File> {
         .create_new(true)
         .open(path)
         .with_context(|| format!("creating {}", path.display()))
-}
-
-/// `s` quoted for sh.
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
 }
