@@ -21,7 +21,8 @@ pub fn fit_block_cavi(
 ) -> Result<BlockFitResult> {
     let x = x_block.to_tensor(&Device::Cpu)?;
     let fits = fit_susie_cavi_traits(&x, &y_block.map(f64::from), params)?;
-    Ok(cavi_block_result(fits, x_block, &vec![1.0; x_block.ncols()]).0)
+    let traits: Vec<usize> = (0..y_block.ncols()).collect();
+    Ok(cavi_block_result(fits, x_block, &vec![1.0; x_block.ncols()], &traits).0)
 }
 
 /// Per-trait CAVI fits (a failed trait gets zero results, with a warning) as
@@ -29,11 +30,13 @@ pub fn fit_block_cavi(
 /// fitted variants), and the number of traits fitted. The ELBO is the mean
 /// over the fitted traits. Posterior means and sds are susieR's
 /// (`coef`, `susie_get_posterior_sd`) per unit of each variable before it
-/// was scaled by `scale` (its sd; 1 for a design used as it is).
+/// was scaled by `scale` (its sd; 1 for a design used as it is). `traits`
+/// names each fit's trait (its column in the caller's block) in warnings.
 pub(crate) fn cavi_block_result(
     fits: Vec<Result<CaviSusieResult>>,
     x: &DMatrix<f32>,
     scale: &[f64],
+    traits: &[usize],
 ) -> (BlockFitResult, usize) {
     let (p, t) = (x.ncols(), fits.len());
     let mut out = BlockFitResult::zeros(p, t, 0.0);
@@ -42,7 +45,7 @@ pub(crate) fn cavi_block_result(
         let result = match result {
             Ok(r) => r,
             Err(e) => {
-                warn!("CAVI: trait {tt} skipped: {e}");
+                warn!("CAVI: trait {} skipped: {e}", traits[tt]);
                 continue;
             }
         };

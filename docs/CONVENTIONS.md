@@ -103,8 +103,8 @@ existing code in line with them; new code follows them from the start.
     absolute correlation is below 0.5 (susieR's purity filter); NATTO's are
     its selected effects' sets at `--coverage`. As susieR's `susie_get_cs`, an
     inactive CAVI effect (prior variance at most 1e-9) has no set and no part
-    in `pip`, and a set equal to an earlier effect's (same members in the same
-    order) is listed once, under the earlier label.
+    in `pip`, and a set with the same members as an earlier effect's is listed
+    once, under the earlier label.
 - Other tables are `{out}.<what>.parquet`. The variant column is always
   `snp_id`.
 - Simulations write `{out}.ground_truth.tsv.gz`, `{out}.pheno.tsv.gz` and

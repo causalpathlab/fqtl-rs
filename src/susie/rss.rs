@@ -36,11 +36,12 @@ impl RssBlockFitter for CaviRss {
             z_block,
             rss_params,
             self.params.num_components,
-            |x_obs, svd, y, _, prior_var| {
+            |x_obs, svd, y, group, prior_var| {
                 params.prior_variance = prior_var.into();
                 let design = svd.x_design().to_tensor(&Device::Cpu)?;
                 let fits = fit_susie_cavi_traits(&design, &y.map(f64::from), &params)?;
-                Ok(cavi_block_result(fits, x_obs, &vec![1.0; x_obs.ncols()]))
+                let scale = vec![1.0; x_obs.ncols()];
+                Ok(cavi_block_result(fits, x_obs, &scale, &group.cols))
             },
         )
     }

@@ -502,6 +502,8 @@ fn run_cavi(
         max_iter: 200,
         tol: 1e-6,
         prior_variance,
+        // on the phenotype scale already
+        scale_prior_variance: false,
         ..CaviSusieParams::default()
     };
     let fit = fit_susie_cavi(&x, &y, &params)?;

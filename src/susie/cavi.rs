@@ -482,15 +482,17 @@ struct Ser<'a> {
 
 impl Ser<'_> {
     /// Each variable's log Bayes factor at prior variance `v` plus its log
-    /// prior weight, into `out`; 0 for a variable with no variance (susieR's
-    /// infinite `shat2`).
+    /// prior weight, into `out`. A variable with no variance has Bayes
+    /// factor 1, so it keeps its prior weight (susieR sets its log odds to
+    /// 0 instead, handing it about p times the weight of the others).
     fn log_posterior_odds(&self, v: f64, out: &mut [f64]) {
         for (j, o) in out.iter_mut().enumerate() {
-            *o = if self.d[j] == 0.0 {
+            let log_bf = if self.d[j] == 0.0 {
                 0.0
             } else {
-                ser_log_bf(self.z[j], self.d[j], v) + self.log_prior[j]
+                ser_log_bf(self.z[j], self.d[j], v)
             };
+            *o = log_bf + self.log_prior[j];
         }
     }
 

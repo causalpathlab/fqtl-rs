@@ -146,6 +146,7 @@ fn test_cavi_fp_vs_num_components() -> Result<()> {
             max_iter: 200,
             tol: 1e-6,
             prior_variance: 1.0,
+            scale_prior_variance: false,
             ..CaviSusieParams::default()
         };
         let fit = fit_susie_cavi(&x_t, &y_t, &params)?;

@@ -158,7 +158,6 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
         } else {
             let (x, y_block) = block_data(block_idx, block);
             block_marginal_z(&x, &y_block, &pheno.w)
-                .unwrap_or_else(|_| DMatrix::from_element(m, k, f32::NAN))
         };
         BlockTraitFit::new(traits.clone(), BlockFitResult::zeros(m, k, avg_elbo), z)
     };

@@ -37,7 +37,7 @@ pub const SUSIE_PRIOR_TOL: f64 = 1e-9;
 /// susieR's `susie_get_cs` at its defaults: each effect's smallest set
 /// reaching [`SUSIE_COVERAGE`] by decreasing α (ties in variable order); an
 /// effect not `active` (prior variance at most [`SUSIE_PRIOR_TOL`]) or with
-/// the same set, in the same order, as an earlier effect (active or not) is
+/// the same members as an earlier effect (active or not) is
 /// left out, and so is a set whose members' smallest absolute correlation in
 /// `x` (the genotypes of the fitted variants) is below [`SUSIE_MIN_PURITY`].
 /// Purity is over at most 100 members, the largest α first (susieR samples
@@ -65,8 +65,11 @@ pub(crate) fn susie_credible_sets(
             })
             .count();
         let cs = order[..size].to_vec();
-        let duplicate = seen.contains(&cs);
-        seen.push(cs.clone());
+        // susieR compares the members in variable order
+        let mut key = cs.clone();
+        key.sort_unstable();
+        let duplicate = seen.contains(&key);
+        seen.push(key);
         if !active[l] || duplicate || !is_pure(x, &cs, SUSIE_MIN_PURITY) {
             continue;
         }
@@ -76,4 +79,22 @@ pub(crate) fn susie_credible_sets(
         });
     }
     sets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// susieR's `duplicated` compares the members in variable order: two
+    /// effects over the same variables in a different α order are one set.
+    #[test]
+    fn same_members_in_another_order_are_one_set() {
+        let x = DMatrix::from_fn(50, 3, |i, j| {
+            ((i * 7 + j) % 5) as f32 + if j < 2 { i as f32 } else { 0.0 }
+        });
+        let alpha = vec![vec![0.6, 0.4, 0.0], vec![0.45, 0.55, 0.0]];
+        let sets = susie_credible_sets(&alpha, &[true, true], &x);
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].effect, 0);
+    }
 }
