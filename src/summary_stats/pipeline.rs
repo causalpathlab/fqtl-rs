@@ -134,13 +134,13 @@ pub struct RssParams {
     pub ldsc_intercept: bool,
 }
 
-/// Prior variance of one effect: `h2 / num_components`, at least 0.01.
+/// Prior variance of one effect: `h2 / num_components`, at least 1e-4, where
+/// `h2` is the heritability of one LD block (each block has its own effects).
 ///
 /// When `n` is provided (RSS mode), it is scaled by `n` to convert from
 /// per-SD variance to z-score-scale variance.
-pub fn adaptive_prior_var(h2_estimate: f32, num_components: usize, n: Option<u64>) -> f32 {
-    let per_effect = (h2_estimate / num_components as f32).max(0.01);
-    (per_effect * n.unwrap_or(1) as f32).clamp(0.001, 1e6)
+pub fn adaptive_prior_var(h2: f32, num_components: usize, n: Option<u64>) -> f32 {
+    (h2 / num_components as f32).max(1e-4) * n.unwrap_or(1) as f32
 }
 
 // ── Settings ────────────────────────────────────────────────────────────────
@@ -401,7 +401,8 @@ impl RssRunParams {
     }
 }
 
-/// Estimate the prior variance of one effect from LDSC h² across LD blocks.
+/// Estimate the prior variance of one effect from LDSC h²: the mean h² of one
+/// block over the (trait, block) pairs with z-scores, divided by L.
 ///
 /// Uses the nalgebra-based RSS SVD (`RssSvd`) for h² estimation. The value is
 /// on the z-score scale with `z_scale`, else on the phenotype scale (for
@@ -414,49 +415,52 @@ pub fn estimate_adaptive_prior_var(
 ) -> f32 {
     let t = input.zscores.ncols();
     let block_lambda = rss_lambda(lambda, input.max_rank);
+    // per trait: summed block h², and the number of blocks with its z-scores
     let mut h2_sum = vec![0.0f32; t];
-    let mut n_blocks_used = 0usize;
+    let mut num_blocks = vec![0usize; t];
 
     for block in &input.blocks {
         let block_m = block.num_snps();
         if block_m < 10 {
             continue;
         }
+        let z_obs = input.zscores.rows(block.snp_start, block_m);
+        let observed = observed_traits(&z_obs);
+        if observed.is_empty() {
+            continue;
+        }
         let x_block = block_genotypes(&input.geno, block);
         // a missing z-score counts as no association
-        let z_block =
-            input
-                .zscores
-                .rows(block.snp_start, block_m)
-                .map(|z| if z.is_nan() { 0.0 } else { z });
+        let z_block = z_obs.map(|z| if z.is_nan() { 0.0 } else { z });
         if let Ok(slopes) =
             RssSvd::estimate_block_h2(&x_block, &z_block, input.max_rank, block_lambda)
         {
-            for (tt, &s) in slopes.iter().enumerate() {
-                h2_sum[tt] += s;
+            for tt in observed {
+                h2_sum[tt] += slopes[tt];
+                num_blocks[tt] += 1;
             }
-            n_blocks_used += 1;
         }
     }
 
-    let mean_h2 = if n_blocks_used > 0 {
-        h2_sum.iter().sum::<f32>() / t as f32
+    let cells: usize = num_blocks.iter().sum();
+    let h2_block = if cells > 0 {
+        h2_sum.iter().sum::<f32>() / cells as f32
     } else {
         0.1
     };
-    let h2_est = mean_h2.max(0.01);
     info!(
-        "LDSC h² estimate: {:.4} (per-trait: {:?}, {} blocks)",
-        h2_est,
+        "LDSC h² per block: {:.4} (per-trait: {:?}, over {} trait × block pairs)",
+        h2_block,
         h2_sum
             .iter()
-            .map(|h| format!("{:.4}", h))
+            .zip(&num_blocks)
+            .map(|(h, &b)| format!("{:.4}", h / b.max(1) as f32))
             .collect::<Vec<_>>(),
-        n_blocks_used,
+        cells,
     );
 
     let n = z_scale.then_some(input.median_n);
-    adaptive_prior_var(h2_est, num_components, n)
+    adaptive_prior_var(h2_block, num_components, n)
 }
 
 /// Fit every LD block with `fit` and return `(block index, result)` in block order.
@@ -812,10 +816,74 @@ mod tests {
 
     #[test]
     fn adaptive_prior_var_is_h2_per_effect() {
-        // h² / L, on the z-score scale times n, floored at 0.01 per effect
+        // h² / L, on the z-score scale times n, floored at 1e-4 per effect
         assert!((adaptive_prior_var(0.3, 10, None) - 0.03).abs() < 1e-7);
         assert!((adaptive_prior_var(0.3, 10, Some(1000)) - 30.0).abs() < 1e-4);
-        assert!((adaptive_prior_var(0.001, 10, None) - 0.01).abs() < 1e-7);
+        assert!((adaptive_prior_var(1e-6, 10, None) - 1e-4).abs() < 1e-9);
+    }
+
+    /// A summary-statistics input with `copies` identical blocks of `g`, each
+    /// with the z-scores `z` (variants × traits).
+    fn sumstat_input(g: &DMatrix<f32>, z: &DMatrix<f32>, copies: usize) -> SumstatInput {
+        let (n, m) = g.shape();
+        let blocks = (0..copies)
+            .map(|c| LdBlock {
+                block_idx: c,
+                snp_start: c * m,
+                snp_end: (c + 1) * m,
+                chr: "1".into(),
+                bp_start: (c * m) as u64,
+                bp_end: ((c + 1) * m) as u64,
+            })
+            .collect();
+        let stack = |a: &DMatrix<f32>, by_rows: bool| {
+            let parts = vec![a.clone(); copies];
+            if by_rows {
+                DMatrix::from_fn(a.nrows() * copies, a.ncols(), |i, j| {
+                    parts[i / a.nrows()][(i % a.nrows(), j)]
+                })
+            } else {
+                DMatrix::from_fn(a.nrows(), a.ncols() * copies, |i, j| {
+                    parts[j / a.ncols()][(i, j % a.ncols())]
+                })
+            }
+        };
+        SumstatInput {
+            geno: geno(stack(g, false)),
+            zscores: stack(z, true),
+            trait_names: (0..z.ncols()).map(|t| format!("t{t}").into()).collect(),
+            blocks,
+            median_n: n as u64,
+            max_rank: n,
+        }
+    }
+
+    #[test]
+    fn adaptive_prior_var_is_per_block_and_skips_unobserved_traits() {
+        let (n, m) = (80, 20);
+        let g = DMatrix::<f32>::from_fn(n, m, |i, j| ((i * 7 + j * j * 3 + i * j) % 3) as f32);
+        let x = g.scale_columns();
+        // two traits with strong signal at variants 3 and 11
+        let z = DMatrix::from_fn(m, 2, |j, t| {
+            let c = if t == 0 { 3 } else { 11 };
+            x.column(j).dot(&x.column(c)) / (n as f32).sqrt() * 0.8
+        });
+        let one = estimate_adaptive_prior_var(&sumstat_input(&g, &z, 1), 1, None, false);
+        assert!(one > 1e-3, "no signal: {one}");
+        // the same blocks twice: the per-block h² does not double
+        let two = estimate_adaptive_prior_var(&sumstat_input(&g, &z, 2), 1, None, false);
+        assert!(
+            (two - one).abs() < 1e-5 * one,
+            "two blocks {two}, one block {one}"
+        );
+        // a trait with no z-scores (e.g. not assigned by --genes) is left out
+        let mut z3 = z.clone().insert_column(2, f32::NAN);
+        z3.column_mut(2).fill(f32::NAN);
+        let skip = estimate_adaptive_prior_var(&sumstat_input(&g, &z3, 1), 1, None, false);
+        assert!(
+            (skip - one).abs() < 1e-5 * one,
+            "with an unobserved trait {skip}, without {one}"
+        );
     }
 
     fn geno(g: DMatrix<f32>) -> GenotypeMatrix {

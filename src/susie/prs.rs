@@ -22,13 +22,13 @@ pub fn fit_block_cavi(
     num_components: usize,
     max_iter: usize,
     tol: f64,
-    prior_var: f64,
+    prior_var: f32,
 ) -> Result<BlockFitResult> {
     let params = CaviSusieParams {
         num_components,
         max_iter,
         tol,
-        prior_variance: prior_var,
+        prior_variance: f64::from(prior_var),
         ..CaviSusieParams::default()
     };
     let x = x_block.to_tensor(&Device::Cpu)?;

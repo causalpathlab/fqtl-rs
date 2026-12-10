@@ -266,15 +266,23 @@ pub struct SusieModelArgs {
     #[arg(
         long,
         help_heading = "Model",
+        value_parser = parse_positive,
         help = "Prior variance of one effect",
         long_help = "Prior variance of one effect. CAVI starts each effect there and then\n\
                      estimates its own prior variance (an effect estimated at 0 is\n\
                      inactive), as susieR; MCMC keeps it fixed unless --estimate-prior-var.\n\
                      Default: fit-susie uses 0.2 (of the phenotype variance); fit-susie-rss\n\
-                     uses h²/L from the LDSC h² estimate, on the z-score scale (with --prs,\n\
-                     on the phenotype scale)."
+                     uses h²/L, with h² the LDSC estimate for one LD block, on the z-score\n\
+                     scale (with --prs, on the phenotype scale)."
     )]
     pub prior_var: Option<f32>,
+}
+
+/// A finite number above 0.
+fn parse_positive(s: &str) -> Result<f32> {
+    let v: f32 = s.parse()?;
+    ensure!(v.is_finite() && v > 0.0, "must be a finite number above 0");
+    Ok(v)
 }
 
 // ── Genes ────────────────────────────────────────────────────────────────────
@@ -593,6 +601,13 @@ mod tests {
         let m = Model::try_parse_from(["fqtl", "--prior-var", "0.5"]).unwrap();
         assert_eq!(m.model.prior_var, Some(0.5));
         assert!(Model::try_parse_from(["fqtl", "--prior-var", "0.1,0.2"]).is_err());
+        for bad in ["0", "-1", "nan", "inf"] {
+            let arg = format!("--prior-var={bad}");
+            assert!(
+                Model::try_parse_from(["fqtl", &arg]).is_err(),
+                "{bad} accepted"
+            );
+        }
         assert_eq!(
             Model::try_parse_from(["fqtl"]).unwrap().model.prior_var,
             None

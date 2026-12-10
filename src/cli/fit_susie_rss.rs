@@ -294,7 +294,7 @@ fn fit_cavi(
             num_components: run.num_components,
             max_iter: args.num_iterations,
             tol: args.tol,
-            prior_variance: prior_var as f64,
+            prior_variance: f64::from(prior_var),
             ..CaviSusieParams::default()
         },
     };
@@ -388,7 +388,7 @@ fn fit_prs(
             run.num_components,
             args.num_iterations,
             args.tol,
-            prior_var as f64,
+            prior_var,
         )?;
         // back to every trait's column; the others stay zero
         let mut full = BlockFitResult::zeros(block.num_snps(), t, fit.avg_elbo);

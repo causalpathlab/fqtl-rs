@@ -119,7 +119,7 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
     let prior_var = args
         .model
         .prior_var
-        .map_or(CaviSusieParams::default().prior_variance, f64::from);
+        .unwrap_or(CaviSusieParams::default().prior_variance as f32);
     let num_jobs = args.run.num_jobs();
     info!(
         "CAVI: L={}, prior_var={}, jobs: {}",
