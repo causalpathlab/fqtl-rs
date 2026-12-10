@@ -402,6 +402,8 @@ fn fit_prs(
         log::debug!("block {}: prior_var {prior_variance}", block.block_idx);
         let params = CaviSusieParams {
             prior_variance: prior_variance.into(),
+            // already on the phenotype scale
+            scale_prior_variance: false,
             ..params.clone()
         };
         let mut fit = fit_block_cavi(&x_block, &y, &params)?;

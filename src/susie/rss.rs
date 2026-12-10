@@ -40,7 +40,7 @@ impl RssBlockFitter for CaviRss {
                 params.prior_variance = prior_var.into();
                 let design = svd.x_design().to_tensor(&Device::Cpu)?;
                 let fits = fit_susie_cavi_traits(&design, &y.map(f64::from), &params)?;
-                Ok(cavi_block_result(fits, x_obs))
+                Ok(cavi_block_result(fits, x_obs, &vec![1.0; x_obs.ncols()]))
             },
         )
     }

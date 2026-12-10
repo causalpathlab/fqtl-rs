@@ -74,7 +74,7 @@ pub fn credible_sets(
 /// Whether every pair among the `members` columns of `x` (at most the first
 /// [`PURITY_MAX_MEMBERS`]) has absolute Pearson correlation at least `min`;
 /// stops at the first pair below it. A single member is pure.
-fn is_pure(x: &DMatrix<f32>, members: &[usize], min: f32) -> bool {
+pub(crate) fn is_pure(x: &DMatrix<f32>, members: &[usize], min: f32) -> bool {
     let members = &members[..members.len().min(PURITY_MAX_MEMBERS)];
     if members.len() < 2 {
         return true;

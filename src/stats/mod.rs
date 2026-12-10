@@ -1,6 +1,7 @@
 //! Small numerical helpers shared by the fine-mapping methods and simulators.
 //! Each is generic over `f32`/`f64` so one implementation serves every caller.
 
+pub mod brent;
 pub mod credible_set;
 pub mod log_weights;
 pub mod mixture;
@@ -10,8 +11,9 @@ pub mod sigmoid;
 pub mod single_effect;
 pub mod standardize;
 
+pub use brent::brent_fmin;
 pub use credible_set::{credible_set, credible_sets, set_of_each_variable, CredibleSet};
-pub use log_weights::{log_sum_exp, normalize_log_weights};
+pub use log_weights::{log_sum_exp, normalize_log_weights, sum_extended};
 pub use mixture::mixture_mean_se;
 pub use normal::chi2_2df_to_z;
 pub use pip::pip;

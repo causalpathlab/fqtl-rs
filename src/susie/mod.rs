@@ -1,12 +1,14 @@
 //! Sum of single effects (SuSiE) fine-mapping.
 //!
-//! - `cavi`: coordinate-ascent SuSiE (IBSS).
+//! - `cavi`: coordinate-ascent SuSiE (IBSS), as susieR's `susie()`.
+//! - `individual`: fit-susie's block fit: susieR's covariate recipe, then `cavi`.
 //! - `prs`: per-block CAVI fit on individual-level data (fit-susie and the
 //!   ridge-PRS route).
 //! - `rss`: CAVI fit on summary statistics, in the LD eigen-space.
 //! - `mcmc`: MCMC fit on summary statistics (`mcmc::gibbs`: SuSiE's Gibbs
 //!   sampler).
 pub mod cavi;
+pub mod individual;
 pub mod mcmc;
 pub mod prs;
 pub mod rss;
@@ -17,7 +19,8 @@ pub use mcmc::{McmcFitParams, McmcSampler};
 pub use prs::fit_block_cavi;
 pub use rss::CaviRss;
 
-use crate::stats::{credible_sets, CredibleSet};
+use crate::stats::credible_set::is_pure;
+use crate::stats::CredibleSet;
 use nalgebra::DMatrix;
 
 /// Coverage of a SuSiE credible set.
@@ -25,9 +28,52 @@ pub const SUSIE_COVERAGE: f32 = 0.95;
 /// A SuSiE credible set whose members' smallest absolute correlation is
 /// below this is not reported (susieR's `min_abs_corr`).
 pub const SUSIE_MIN_PURITY: f32 = 0.5;
+/// An effect whose prior variance is at most this is inactive: it counts in
+/// no PIP and no credible set (susieR's `prior_tol`, and the `1e-9` of
+/// `susie_get_cs`).
+pub const SUSIE_PRIOR_TOL: f64 = 1e-9;
 
-/// The SuSiE credible sets of one trait's single effects `alpha[l][j]`, pure
-/// in `x` (the genotypes of the fitted variants).
-pub(crate) fn susie_credible_sets(alpha: &[Vec<f32>], x: &DMatrix<f32>) -> Vec<CredibleSet> {
-    credible_sets(alpha, SUSIE_COVERAGE, Some((x, SUSIE_MIN_PURITY)))
+/// The SuSiE credible sets of one trait's single effects `alpha[l][j]`, as
+/// susieR's `susie_get_cs` at its defaults: each effect's smallest set
+/// reaching [`SUSIE_COVERAGE`] by decreasing α (ties in variable order); an
+/// effect not `active` (prior variance at most [`SUSIE_PRIOR_TOL`]) or with
+/// the same set, in the same order, as an earlier effect (active or not) is
+/// left out, and so is a set whose members' smallest absolute correlation in
+/// `x` (the genotypes of the fitted variants) is below [`SUSIE_MIN_PURITY`].
+/// Purity is over at most 100 members, the largest α first (susieR samples
+/// 100 at random). An effect with non-finite weights (a failed fit) gets no
+/// set.
+pub(crate) fn susie_credible_sets(
+    alpha: &[Vec<f32>],
+    active: &[bool],
+    x: &DMatrix<f32>,
+) -> Vec<CredibleSet> {
+    let mut seen: Vec<Vec<usize>> = Vec::with_capacity(alpha.len());
+    let mut sets = Vec::new();
+    for (l, a) in alpha.iter().enumerate() {
+        if a.iter().any(|v| !v.is_finite()) {
+            continue;
+        }
+        let mut order: Vec<usize> = (0..a.len()).collect();
+        order.sort_by(|&i, &j| a[j].total_cmp(&a[i]));
+        let mut cum = 0.0f64;
+        let size = order
+            .iter()
+            .take_while(|&&j| {
+                cum += f64::from(a[j]);
+                cum - f64::from(a[j]) < f64::from(SUSIE_COVERAGE)
+            })
+            .count();
+        let cs = order[..size].to_vec();
+        let duplicate = seen.contains(&cs);
+        seen.push(cs.clone());
+        if !active[l] || duplicate || !is_pure(x, &cs, SUSIE_MIN_PURITY) {
+            continue;
+        }
+        sets.push(CredibleSet {
+            effect: l,
+            members: cs.iter().map(|&j| (j, a[j])).collect(),
+        });
+    }
+    sets
 }
