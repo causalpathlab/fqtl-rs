@@ -4,7 +4,8 @@
 //! - `prs`: per-block CAVI fit on individual-level data (fit-susie and the
 //!   ridge-PRS route).
 //! - `rss`: CAVI fit on summary statistics, in the LD eigen-space.
-//! - `mcmc`: MCMC fit on summary statistics.
+//! - `mcmc`: MCMC fit on summary statistics (`mcmc::gibbs`: SuSiE's Gibbs
+//!   sampler).
 pub mod cavi;
 pub mod mcmc;
 pub mod prs;

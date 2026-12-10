@@ -1,12 +1,92 @@
+//! SuSiE fit by Gibbs sampling.
+//!
+//! [`fit_susie_gibbs`] samples `y = sum_l x_{g_l} b_l + eps`, as SuSiE's
+//! model with each effect on one variable `g_l` or off, from `X'X` and `X'y`.
+//! A sweep draws each effect's variable (or none) with its size integrated
+//! out, then the size; then the share of effects off and the effect variance.
+
 use anyhow::{ensure, Result};
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::SmallRng;
-use rand::RngExt;
+use rand::{RngExt, SeedableRng};
 use rand_distr::{Beta, Distribution, Gamma, StandardNormal};
 
-use crate::engine::mcmc::sampler::{McmcModel, McmcParams};
+use crate::stats::{ser_log_bf, ser_posterior};
 
-use super::{summarize_samples, SparseResult, SparseSample};
+/// Length of a Gibbs chain.
+pub struct GibbsParams {
+    /// Number of posterior samples to collect.
+    pub num_samples: usize,
+    /// Warmup (burn-in) sweeps.
+    pub warmup: usize,
+    /// Thinning interval.
+    pub thin: usize,
+    /// RNG seed.
+    pub seed: u64,
+}
+
+/// One posterior sample.
+pub struct GibbsSample {
+    /// The variable each effect picked, `None` for an effect that is off.
+    pub selected: Vec<Option<usize>>,
+    /// Each effect's size (0 when off).
+    pub betas: Vec<f32>,
+}
+
+/// Result of a Gibbs fit.
+pub struct GibbsResult {
+    pub samples: Vec<GibbsSample>,
+    /// Posterior inclusion probabilities: the share of samples in which some
+    /// effect picked the variable. Length p.
+    pub pip: Vec<f32>,
+    /// Posterior mean of the effect `theta_j = sum_{l: g_l = j} b_l`, length p.
+    pub posterior_mean_beta: Vec<f32>,
+    /// Posterior standard deviation of `theta_j`, length p.
+    pub posterior_std_beta: Vec<f32>,
+}
+
+/// PIP and the posterior mean and standard deviation of each variable's
+/// effect, from the samples.
+pub(crate) fn summarize_samples(samples: Vec<GibbsSample>, p: usize) -> GibbsResult {
+    let t = samples.len() as f32;
+    let (mut pip, mut sum, mut sum_sq) = (vec![0.0f32; p], vec![0.0f32; p], vec![0.0f32; p]);
+    let mut theta = vec![0.0f32; p];
+    for s in &samples {
+        for (j, &b) in s.selected.iter().zip(&s.betas) {
+            if let Some(j) = *j {
+                theta[j] += b;
+            }
+        }
+        for (i, &j) in s.selected.iter().enumerate() {
+            // a variable picked by several effects counts once
+            let Some(j) = j else { continue };
+            if s.selected[..i].contains(&Some(j)) {
+                continue;
+            }
+            pip[j] += 1.0;
+            sum[j] += theta[j];
+            sum_sq[j] += theta[j] * theta[j];
+        }
+        for &j in s.selected.iter().flatten() {
+            theta[j] = 0.0;
+        }
+    }
+    let posterior_mean_beta: Vec<f32> = sum.iter().map(|&m| m / t).collect();
+    let posterior_std_beta = posterior_mean_beta
+        .iter()
+        .zip(&sum_sq)
+        .map(|(&mu, &m2)| (m2 / t - mu * mu).max(0.0).sqrt())
+        .collect();
+    for v in &mut pip {
+        *v /= t;
+    }
+    GibbsResult {
+        samples,
+        pip,
+        posterior_mean_beta,
+        posterior_std_beta,
+    }
+}
 
 /// Shape and rate of the inverse-gamma prior on the effect variance (also in
 /// `fit-susie-rss --prior-var`'s help).
@@ -100,7 +180,9 @@ fn null_prob_conditional(selected: &[Option<usize>]) -> (f32, f32) {
 
 /// Unnormalized log conditional of an effect's variable, its size integrated
 /// out, from `xtr = X' r` with `r` the residual without that effect: one
-/// weight per variable, then the null's.
+/// weight per variable, then the null's. With `var` and `base` from
+/// `effect_constants`, `base_j + xtr_j² var_j / 2` is the log prior plus
+/// [`ser_log_bf`]`(xtr_j, d_j, tau)`.
 fn selection_log_weights(
     var: &[f32],
     base: &[f32],
@@ -116,13 +198,15 @@ fn selection_log_weights(
 }
 
 impl RegressionModel<'_> {
-    /// Each variable's size posterior variance and the size-free part of its
-    /// log weight, for effect variance `tau`.
+    /// Each variable's size posterior variance and the `X'r`-free part of its
+    /// log weight (log prior plus the Bayes factor's Occam penalty), for
+    /// effect variance `tau`. Unit residual variance: `d_j = x_j'x_j`.
     fn effect_constants(&self, tau: f32, null_prob: f32, var: &mut [f32], base: &mut [f32]) {
         let log_on = ((1.0 - null_prob) / var.len() as f32).ln();
         for (j, (v, c)) in var.iter_mut().zip(base.iter_mut()).enumerate() {
-            *v = 1.0 / (self.xtx[(j, j)] + 1.0 / tau);
-            *c = log_on + 0.5 * (*v / tau).ln();
+            let d = self.xtx[(j, j)];
+            *v = ser_posterior(0.0, d, tau).1;
+            *c = log_on + ser_log_bf(0.0, d, tau);
         }
     }
 
@@ -132,14 +216,8 @@ impl RegressionModel<'_> {
             xtr.axpy(-b, &self.xtx.column(j), 1.0);
         }
     }
-}
 
-impl McmcModel for RegressionModel<'_> {
-    type State = RegressionState;
-    type Sample = SparseSample;
-    type Result = SparseResult;
-
-    fn init(&self, _rng: &mut SmallRng) -> RegressionState {
+    fn init(&self) -> RegressionState {
         let p = self.xty.len();
         RegressionState {
             selected: vec![None; self.num_components],
@@ -202,29 +280,18 @@ impl McmcModel for RegressionModel<'_> {
         let post = effect_var_conditional(&state.selected, &state.betas);
         state.effect_var = sample_inv_gamma(post, rng);
     }
-
-    fn collect(&self, state: &RegressionState) -> SparseSample {
-        SparseSample {
-            selected: state.selected.clone(),
-            betas: state.betas.clone(),
-        }
-    }
-
-    fn summarize(&self, samples: Vec<SparseSample>) -> SparseResult {
-        summarize_samples(samples, self.xty.len())
-    }
 }
 
 /// SuSiE by Gibbs sampling, from `X'X` (p × p) and `X'y` with unit residual
 /// variance: `num_components` effects, effect variance sampled from
 /// `effect_var` on.
-pub fn fit_sparse_regression_mcmc(
+pub fn fit_susie_gibbs(
     xtx: &DMatrix<f32>,
     xty: &DVector<f32>,
-    config: &McmcParams,
+    params: &GibbsParams,
     num_components: usize,
     effect_var: f32,
-) -> Result<SparseResult> {
+) -> Result<GibbsResult> {
     let p = xty.len();
     ensure!(
         xtx.shape() == (p, p),
@@ -245,7 +312,19 @@ pub fn fit_sparse_regression_mcmc(
         num_components,
         effect_var,
     };
-    Ok(crate::engine::mcmc::sampler::run_mcmc(&model, config))
+    let mut rng = SmallRng::seed_from_u64(params.seed);
+    let mut state = model.init();
+    let mut samples = Vec::with_capacity(params.num_samples);
+    for iter in 0..params.warmup + params.num_samples * params.thin {
+        model.sweep(&mut state, &mut rng);
+        if iter >= params.warmup && (iter - params.warmup).is_multiple_of(params.thin) {
+            samples.push(GibbsSample {
+                selected: state.selected.clone(),
+                betas: state.betas.clone(),
+            });
+        }
+    }
+    Ok(summarize_samples(samples, p))
 }
 
 /// The sampler is checked through its kernel, not long chains:
@@ -263,7 +342,6 @@ pub fn fit_sparse_regression_mcmc(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::SeedableRng;
 
     struct State {
         selected: Vec<Option<usize>>,
@@ -418,7 +496,7 @@ mod tests {
         let (x, y, xtx, xty) = data();
         let m = model(&xtx, &xty);
         let mut rng = SmallRng::seed_from_u64(1);
-        let mut state = m.init(&mut rng);
+        let mut state = m.init();
         let mut num_on = 0;
         for _ in 0..20 {
             m.sweep(&mut state, &mut rng);
@@ -462,12 +540,32 @@ mod tests {
     fn non_finite_input_is_an_error() {
         let (_, _, xtx, mut xty) = data();
         xty[1] = f32::NAN;
-        let config = McmcParams {
+        let params = GibbsParams {
             num_samples: 1,
             warmup: 0,
             thin: 1,
             seed: 0,
         };
-        assert!(fit_sparse_regression_mcmc(&xtx, &xty, &config, 2, 1.0).is_err());
+        assert!(fit_susie_gibbs(&xtx, &xty, &params, 2, 1.0).is_err());
+    }
+
+    #[test]
+    fn summary_counts_a_variable_once_per_sample() {
+        let samples = vec![
+            // two effects on variable 1; one off
+            GibbsSample {
+                selected: vec![Some(1), Some(1), None],
+                betas: vec![1.0, 2.0, 0.0],
+            },
+            GibbsSample {
+                selected: vec![Some(0), Some(1), None],
+                betas: vec![4.0, 1.0, 0.0],
+            },
+        ];
+        let r = summarize_samples(samples, 3);
+        assert_eq!(r.pip, vec![0.5, 1.0, 0.0]);
+        // theta_1 is 3 then 1; theta_0 is 0 then 4
+        assert_eq!(r.posterior_mean_beta, vec![2.0, 2.0, 0.0]);
+        assert_eq!(r.posterior_std_beta, vec![2.0, 1.0, 0.0]);
     }
 }

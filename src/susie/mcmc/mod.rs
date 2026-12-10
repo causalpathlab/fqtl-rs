@@ -1,11 +1,12 @@
 //! SuSiE-style sparse regression on summary statistics fit by MCMC.
 
-use crate::engine::mcmc::sampler::McmcParams;
-use crate::engine::mcmc::sparse_regression::{fit_sparse_regression_mcmc, SparseSample};
+pub mod gibbs;
+
 use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
 use crate::susie::rss::fit_rss_groups;
 use crate::susie::susie_credible_sets;
 use anyhow::Result;
+use gibbs::{fit_susie_gibbs, GibbsParams, GibbsSample};
 use nalgebra::DMatrix;
 
 /// Configuration for MCMC block fitting: SuSiE's model, each component picking
@@ -20,7 +21,8 @@ pub struct McmcFitParams {
     pub thin: usize,
 }
 
-/// MCMC per-block fitter using SuSiE's Gibbs sampler in `engine::mcmc`.
+/// MCMC per-block fitter: SuSiE's Gibbs sampler ([`gibbs`]) in the LD
+/// eigen-space.
 pub struct McmcSampler {
     pub config: McmcFitParams,
 }
@@ -44,7 +46,7 @@ const MIN_ON_SHARE: f32 = 0.5;
 /// the draw's variant; on a tie, a component keeps its own label), so a draw
 /// whose components switched labels, through being off, adds to the right
 /// ones.
-fn mean_alphas(samples: &[SparseSample], p: usize) -> Vec<Vec<f32>> {
+fn mean_alphas(samples: &[GibbsSample], p: usize) -> Vec<Vec<f32>> {
     let num_components = samples.first().map_or(0, |s| s.selected.len());
     let mut counts = vec![vec![0.0f32; p]; num_components];
     for s in samples {
@@ -102,16 +104,16 @@ impl RssBlockFitter for McmcSampler {
             let mut fit = BlockFitResult::zeros(p_obs, t_obs, f32::NAN);
             // each trait on its own, seeded by its index in the block
             for (c, &tt) in group.cols.iter().enumerate() {
-                let mcmc_config = McmcParams {
+                let gibbs = GibbsParams {
                     num_samples: cfg.num_samples,
                     warmup: cfg.warmup,
                     thin: cfg.thin,
                     seed: seed.wrapping_add(tt as u64),
                 };
-                let result = fit_sparse_regression_mcmc(
+                let result = fit_susie_gibbs(
                     &xtx,
                     &xty.column(c).into_owned(),
-                    &mcmc_config,
+                    &gibbs,
                     cfg.num_components,
                     cfg.prior_var,
                 )?;
@@ -142,8 +144,8 @@ mod tests {
     use rand::prelude::*;
     use rand_distr::StandardNormal;
 
-    fn draw(selected: Vec<Option<usize>>) -> SparseSample {
-        SparseSample {
+    fn draw(selected: Vec<Option<usize>>) -> GibbsSample {
+        GibbsSample {
             selected,
             betas: vec![0.0; 2],
         }
