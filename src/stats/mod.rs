@@ -7,6 +7,7 @@ pub mod mixture;
 pub mod normal;
 pub mod pip;
 pub mod sigmoid;
+pub mod single_effect;
 pub mod standardize;
 
 pub use credible_set::{credible_set, credible_sets, set_of_each_variable, CredibleSet};
@@ -15,4 +16,5 @@ pub use mixture::mixture_mean_se;
 pub use normal::chi2_2df_to_z;
 pub use pip::pip;
 pub use sigmoid::sigmoid;
+pub use single_effect::{ser_log_bf, ser_posterior};
 pub use standardize::{is_degenerate, mean_sd, standardize};

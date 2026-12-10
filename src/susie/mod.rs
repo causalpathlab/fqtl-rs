@@ -4,7 +4,8 @@
 //! - `prs`: per-block CAVI fit on individual-level data (fit-susie and the
 //!   ridge-PRS route).
 //! - `rss`: CAVI fit on summary statistics, in the LD eigen-space.
-//! - `mcmc`: MCMC fit on summary statistics.
+//! - `mcmc`: MCMC fit on summary statistics (`mcmc::gibbs`: SuSiE's Gibbs
+//!   sampler).
 pub mod cavi;
 pub mod mcmc;
 pub mod prs;
@@ -13,7 +14,7 @@ pub mod rss;
 // The per-block result and RSS settings these fitters take and return.
 pub use crate::summary_stats::pipeline::{BlockFitResult, RssParams};
 pub use mcmc::{McmcFitParams, McmcSampler};
-pub use prs::{fit_block_cavi, median_prior_var};
+pub use prs::fit_block_cavi;
 pub use rss::CaviRss;
 
 use crate::stats::{credible_sets, CredibleSet};

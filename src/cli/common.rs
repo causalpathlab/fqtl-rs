@@ -7,7 +7,7 @@ use fqtl_rs::genomics::annotations::read_gene_annotations;
 use fqtl_rs::io::genotype::GenotypeMatrix;
 use fqtl_rs::io::text::{read_lines_of_words, read_lines_of_words_delim};
 use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
-use fqtl_rs::summary_stats::pipeline::{parse_prior_vars, GenotypeInputParams, LdBlockInputParams};
+use fqtl_rs::summary_stats::pipeline::{GenotypeInputParams, LdBlockInputParams};
 use fqtl_rs::summary_stats::{assign_traits, LdBlock, LdBlockParams, TraitAssignment};
 use log::{info, warn};
 use nalgebra::{DMatrix, DVector};
@@ -266,23 +266,24 @@ pub struct SusieModelArgs {
     #[arg(
         long,
         help_heading = "Model",
-        help = "Prior variance(s) for effect sizes, comma-separated",
-        long_help = "Prior variance(s) for effect sizes, comma-separated; the median of\n\
-                     the grid is used. CAVI starts each effect there and then estimates its\n\
-                     own prior variance (an effect estimated at 0 is inactive), as susieR;\n\
-                     MCMC keeps it fixed unless --estimate-prior-var. Default: fit-susie\n\
-                     uses 0.2 (of the phenotype variance); fit-susie-rss builds an adaptive\n\
-                     grid from the LDSC h² estimate, on the z-score scale (with --prs, on\n\
-                     the phenotype scale)."
+        value_parser = parse_positive,
+        help = "Prior variance of one effect",
+        long_help = "Prior variance of one effect. CAVI starts each effect there and then\n\
+                     estimates its own prior variance (an effect estimated at 0 is\n\
+                     inactive), as susieR; MCMC starts there and samples it (a conjugate\n\
+                     inverse-gamma Gibbs step, prior InvGamma(1, 0.01) on the z-score scale).\n\
+                     Default: fit-susie uses 0.2 (of the phenotype variance); fit-susie-rss\n\
+                     uses h²/L, with h² the LDSC estimate for one LD block, on the z-score\n\
+                     scale (with --prs, on the phenotype scale)."
     )]
-    pub prior_var: Option<Box<str>>,
+    pub prior_var: Option<f32>,
 }
 
-impl SusieModelArgs {
-    /// `--prior-var` as a list (empty when not given).
-    pub fn prior_vars(&self) -> Result<Vec<f32>> {
-        parse_prior_vars(self.prior_var.as_deref().unwrap_or_default())
-    }
+/// A finite number above 0.
+fn parse_positive(s: &str) -> Result<f32> {
+    let v: f32 = s.parse()?;
+    ensure!(v.is_finite() && v > 0.0, "must be a finite number above 0");
+    Ok(v)
 }
 
 // ── Genes ────────────────────────────────────────────────────────────────────
@@ -587,7 +588,32 @@ fn read_id_table(path: &str) -> Result<IdTable> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use std::io::Write;
+
+    #[derive(Parser)]
+    struct Model {
+        #[command(flatten)]
+        model: SusieModelArgs,
+    }
+
+    #[test]
+    fn prior_var_is_one_number() {
+        let m = Model::try_parse_from(["fqtl", "--prior-var", "0.5"]).unwrap();
+        assert_eq!(m.model.prior_var, Some(0.5));
+        assert!(Model::try_parse_from(["fqtl", "--prior-var", "0.1,0.2"]).is_err());
+        for bad in ["0", "-1", "nan", "inf"] {
+            let arg = format!("--prior-var={bad}");
+            assert!(
+                Model::try_parse_from(["fqtl", &arg]).is_err(),
+                "{bad} accepted"
+            );
+        }
+        assert_eq!(
+            Model::try_parse_from(["fqtl"]).unwrap().model.prior_var,
+            None
+        );
+    }
 
     fn table(dir: &tempfile::TempDir, name: &str, text: &str) -> Box<str> {
         let path = dir.path().join(name);

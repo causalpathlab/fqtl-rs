@@ -308,8 +308,8 @@ pub fn fit_susie_cavi_traits(
                 if v > 0.0 {
                     ser.log_bf(v, &mut log_bf);
                     for j in 0..p {
-                        f.s2[ll][j] = 1.0 / (ser.d[j] + 1.0 / v);
-                        f.mu[ll][j] = f.s2[ll][j] * ser.z[j];
+                        (f.mu[ll][j], f.s2[ll][j]) =
+                            crate::stats::ser_posterior(ser.z[j], ser.d[j], v);
                     }
                     f.alpha[ll] = crate::stats::normalize_log_weights(&log_bf)
                         .unwrap_or_else(|| vec![f64::NAN; p]);
@@ -399,7 +399,7 @@ impl Ser<'_> {
     fn log_bf(&self, v: f64, out: &mut [f64]) {
         for (j, o) in out.iter_mut().enumerate() {
             let (z, d) = (self.z[j], self.d[j]);
-            *o = 0.5 * (z * z / (d + 1.0 / v) - (1.0 + d * v).ln()) + self.log_prior[j];
+            *o = crate::stats::ser_log_bf(z, d, v) + self.log_prior[j];
         }
     }
 

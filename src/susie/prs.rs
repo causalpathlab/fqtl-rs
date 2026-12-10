@@ -11,36 +11,17 @@ use anyhow::Result;
 use log::warn;
 use nalgebra::DMatrix;
 
-/// Median of a prior-variance grid (the upper middle value for an even count), or
-/// `None` for an empty grid. Single-prior fitters (CAVI, MCMC) take this value.
-pub fn median_prior_var(prior_vars: &[f32]) -> Option<f32> {
-    let mut sorted = prior_vars.to_vec();
-    sorted.sort_by(f32::total_cmp);
-    sorted.get(sorted.len() / 2).copied()
-}
-
 /// Fit a single block using CAVI SuSiE on individual-level data: every column of
 /// `y_block` (NaN = missing) at once, sharing the work on `x_block`. A column that
 /// cannot be fitted gets zero PIPs and effects, with a warning.
 ///
-/// Uses median of `prior_vars` grid (CAVI is deterministic, no grid search needed).
 pub fn fit_block_cavi(
     x_block: &DMatrix<f32>,
     y_block: &DMatrix<f32>,
-    num_components: usize,
-    max_iter: usize,
-    tol: f64,
-    prior_vars: &[f32],
+    params: &CaviSusieParams,
 ) -> Result<BlockFitResult> {
-    let params = CaviSusieParams {
-        num_components,
-        max_iter,
-        tol,
-        prior_variance: median_prior_var(prior_vars).unwrap_or(0.2) as f64,
-        ..CaviSusieParams::default()
-    };
     let x = x_block.to_tensor(&Device::Cpu)?;
-    let fits = fit_susie_cavi_traits(&x, &y_block.map(f64::from), &params)?;
+    let fits = fit_susie_cavi_traits(&x, &y_block.map(f64::from), params)?;
     Ok(cavi_block_result(fits, x_block).0)
 }
 

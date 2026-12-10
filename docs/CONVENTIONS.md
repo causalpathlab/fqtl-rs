@@ -6,9 +6,9 @@ existing code in line with them; new code follows them from the start.
 ## Library layout
 
 - Fine-mapping methods are peers at the top level: `natto`, `susie`,
-  `regression`. The inference engines they run on live under `engine`
-  (`engine::sgvb`, `engine::mcmc`), so an algorithm is a flag of a method, not a
-  module beside it.
+  `regression`. An inference engine shared by methods lives under `engine`
+  (`engine::sgvb`), so an algorithm is a flag of a method, not a module beside
+  it; a sampler for one model lives with that method (`susie::mcmc::gibbs`).
 - Shared numerical helpers (PIP, credible sets, log-weight normalization,
   sigmoid, standardization) live in `stats` and exist once. Before writing a
   helper, look there.
@@ -21,11 +21,11 @@ existing code in line with them; new code follows them from the start.
 
 | Kind | Rule |
 |---|---|
-| Modules | snake_case nouns named for their subject (`plink`, `annotations`, `pip`). Never `util`/`utils`. A name is reused only when a method's module runs an engine of the same name (`susie::mcmc` on `engine::mcmc`) or fits the model a data module prepares (`susie::rss` on `summary_stats::rss`). |
+| Modules | snake_case nouns named for their subject (`plink`, `annotations`, `pip`). Never `util`/`utils`. A name is reused only when a method's module fits the model a data module prepares (`susie::rss` on `summary_stats::rss`). |
 | Settings types | `*Params` in the library; `*Args` only for clap structs in the binary. Results are `*Result`. |
-| Acronyms | Written as words: `SgvbParams`, `RssSvd`, `LdBlock`, `CaviSusieParams`, `McmcParams`. |
+| Acronyms | Written as words: `SgvbParams`, `RssSvd`, `LdBlock`, `CaviSusieParams`, `McmcFitParams`. |
 | Fields | Counts `num_*`; variances `*_var`; `max_iter`, `tol`, `learning_rate`, `num_mc_samples`, `seed`. |
-| Functions | `read_*` / `write_*` for files, `parse_*` for strings, `simulate_*` for a public simulator, `sample_*` for one random draw, `fit_*` for estimators, `estimate_*` for a statistical estimate that is not a model fit (LD blocks, LDSC intercept, prior variances), `compute_*` for deterministic values. |
+| Functions | `read_*` / `write_*` for files, `parse_*` for strings, `simulate_*` for a public simulator, `sample_*` for one random draw, `fit_*` for estimators, `estimate_*` for a statistical estimate that is not a model fit (LD blocks, LDSC intercept, a prior variance), `compute_*` for deterministic values. |
 
 ## Command line
 
