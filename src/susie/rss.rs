@@ -14,7 +14,8 @@ use nalgebra::DMatrix;
 
 /// CAVI SuSiE on summary statistics (deterministic: the seed is unused).
 pub struct CaviRss {
-    /// CAVI settings; the response is set to [`CaviResponse::Rss`] here.
+    /// CAVI settings; the response is set to [`CaviResponse::Rss`] and the
+    /// starting prior variance to [`RssParams::start_prior_var`] here.
     pub params: CaviSusieParams,
 }
 
@@ -26,15 +27,22 @@ impl RssBlockFitter for CaviRss {
         rss_params: &RssParams,
         _seed: u64,
     ) -> Result<BlockFitResult> {
-        let params = CaviSusieParams {
+        let mut params = CaviSusieParams {
             response: CaviResponse::Rss,
             ..self.params.clone()
         };
-        fit_rss_groups(x_block, z_block, rss_params, |x_obs, svd, y, _| {
-            let design = svd.x_design().to_tensor(&Device::Cpu)?;
-            let fits = fit_susie_cavi_traits(&design, &y.map(f64::from), &params)?;
-            Ok(cavi_block_result(fits, x_obs))
-        })
+        fit_rss_groups(
+            x_block,
+            z_block,
+            rss_params,
+            self.params.num_components,
+            |x_obs, svd, y, _, prior_var| {
+                params.prior_variance = prior_var.into();
+                let design = svd.x_design().to_tensor(&Device::Cpu)?;
+                let fits = fit_susie_cavi_traits(&design, &y.map(f64::from), &params)?;
+                Ok(cavi_block_result(fits, x_obs))
+            },
+        )
     }
 
     fn method_name(&self) -> &str {
@@ -44,8 +52,10 @@ impl RssBlockFitter for CaviRss {
 
 /// Fit a block's traits group by group. The traits observing the same
 /// variants share one LD eigen-decomposition ([`RssSvd`]) of those variants'
-/// genotypes `x_obs`; `fit(x_obs, svd, y, group)` fits the group's z-scores
-/// projected into the eigen-space, `y` (eigen-dimensions × the group's traits) and returns its result with
+/// genotypes `x_obs`; `fit(x_obs, svd, y, group, prior_var)` fits the
+/// group's z-scores projected into the eigen-space, `y` (eigen-dimensions ×
+/// the group's traits), starting each of its `num_components` effects at
+/// `prior_var` ([`RssParams::start_prior_var`]), and returns its result with
 /// the number of traits its ELBO averages over. Results go back to the
 /// block's variants and traits (a trait's missing variants stay zero), and
 /// the block ELBO is the mean over those traits (NaN if none).
@@ -53,6 +63,7 @@ pub(crate) fn fit_rss_groups<F>(
     x_block: &DMatrix<f32>,
     z_block: &DMatrix<f32>,
     rss: &RssParams,
+    num_components: usize,
     mut fit: F,
 ) -> Result<BlockFitResult>
 where
@@ -61,6 +72,7 @@ where
         &RssSvd,
         &DMatrix<f32>,
         &ObservedGroup,
+        f32,
     ) -> Result<(BlockFitResult, usize)>,
 {
     let (p, t) = z_block.shape();
@@ -69,8 +81,14 @@ where
     for group in fittable_groups(z_block) {
         let (x_obs, z_obs) = group.subset(x_block, z_block)?;
         let svd = RssSvd::from_genotypes(&x_obs, rss.max_rank, rss.lambda)?;
+        let prior_var = rss.start_prior_var(&svd, &z_obs, x_obs.nrows(), num_components);
+        log::debug!(
+            "{} traits on {} variants: prior_var {prior_var}",
+            group.cols.len(),
+            x_obs.ncols()
+        );
         let y = svd.project_zscores_ldsc(&z_obs, rss.ldsc_intercept);
-        let (fit, counted) = fit(&x_obs, &svd, &y, &group)?;
+        let (fit, counted) = fit(&x_obs, &svd, &y, &group, prior_var)?;
         group.scatter(&fit.pip, &mut out.pip);
         group.scatter(&fit.posterior_mean, &mut out.posterior_mean);
         group.scatter(&fit.posterior_se, &mut out.posterior_se);
@@ -116,8 +134,6 @@ mod tests {
         CaviRss {
             params: CaviSusieParams {
                 num_components: 3,
-                // z-scale: the causal z is about 0.3 sqrt(n)
-                prior_variance: 25.0,
                 tol: 1e-6,
                 ..CaviSusieParams::default()
             },
@@ -129,6 +145,9 @@ mod tests {
             max_rank: n,
             lambda: 0.1 / n as f64,
             ldsc_intercept: false,
+            // z-scale: the causal z is about 0.3 sqrt(n)
+            prior_var: Some(25.0),
+            prior_scale: n as f32,
         }
     }
 

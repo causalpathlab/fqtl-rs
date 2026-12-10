@@ -524,7 +524,6 @@ fn run_rss_cavi(
             num_components,
             max_iter: 200,
             tol: 1e-6,
-            prior_variance,
             ..CaviSusieParams::default()
         },
     };
@@ -532,6 +531,8 @@ fn run_rss_cavi(
         max_rank: n,
         lambda: 0.1 / n as f64,
         ldsc_intercept: false,
+        prior_var: Some(prior_variance as f32),
+        prior_scale: n as f32,
     };
     let fit = fitter.fit_block(&x, z_block, &rss, 0)?;
     Ok(fit.pip.column(0).iter().copied().collect())

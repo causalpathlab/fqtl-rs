@@ -286,8 +286,10 @@ pub struct SusieModelArgs {
                      inactive), as susieR; MCMC starts there and samples it (a conjugate\n\
                      inverse-gamma Gibbs step, prior InvGamma(1, 0.01) on the z-score scale).\n\
                      Default: fit-susie uses 0.2 (of the phenotype variance); fit-susie-rss\n\
-                     uses h²/L, with h² the LDSC estimate for one LD block, on the z-score\n\
-                     scale (with --prs, on the phenotype scale)."
+                     uses h²/L in each LD block, with h² that block's own LDSC estimate\n\
+                     (the mean over the traits observing the same variants, fitted\n\
+                     together), on the z-score scale\n\
+                     (with --prs, on the phenotype scale)."
     )]
     pub prior_var: Option<f32>,
 }

@@ -162,6 +162,9 @@ fn test_rss_cavi_fp_vs_num_components() -> Result<()> {
         max_rank: N,
         lambda: 0.1 / N as f64,
         ldsc_intercept: false,
+        // z-scale: 0.2 of the phenotype variance per effect
+        prior_var: Some(0.2 * N as f32),
+        prior_scale: N as f32,
     };
     sweep("CAVI SuSiE-RSS", |l| {
         let fitter = CaviRss {
@@ -169,8 +172,6 @@ fn test_rss_cavi_fp_vs_num_components() -> Result<()> {
                 num_components: l,
                 max_iter: 200,
                 tol: 1e-6,
-                // z-scale: 0.2 of the phenotype variance per effect
-                prior_variance: 0.2 * N as f64,
                 ..CaviSusieParams::default()
             },
         };

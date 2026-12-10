@@ -188,35 +188,22 @@ impl RssSvd {
         (intercepts, slopes)
     }
 
-    /// Estimate per-trait LDSC h² (slope) for a single LD block.
-    ///
-    /// Performs rSVD on the block genotypes and regresses (V'z)²_k on d²_k.
-    /// Returns h²_block per trait, or zeros if K <= 2.
-    pub fn estimate_block_h2(
-        x_block: &DMatrix<f32>,
-        z_block: &DMatrix<f32>,
-        max_rank: usize,
-        lambda: f64,
-    ) -> Result<Vec<f32>> {
-        let n = x_block.nrows() as f32;
-        let t = z_block.ncols();
-
-        let svd = Self::from_genotypes(x_block, max_rank, lambda)?;
-        let kk = svd.effective_rank();
-
+    /// Per-trait LDSC h² (slope / n, at least 0) of z-scores `z` (variants ×
+    /// traits) in this block, whose reference genotypes have `n` rows: (V'z)²_k
+    /// regressed on d²_k. Zeros if the rank is 2 or less.
+    pub fn block_h2(&self, z: &DMatrix<f32>, n: usize) -> Vec<f32> {
+        let t = z.ncols();
+        let kk = self.effective_rank();
         if kk <= 2 {
-            return Ok(vec![0.0; t]);
+            return vec![0.0; t];
         }
-
-        let vt_z = svd.v_mat().tr_mul(z_block); // (K, T)
-        let d_sq = svd.singular_values_sq();
-
+        let vt_z = self.v_mat().tr_mul(z); // (K, T)
+        let d_sq = self.singular_values_sq();
         let y_raw: Vec<Vec<f32>> = (0..kk)
             .map(|ki| (0..t).map(|tt| vt_z[(ki, tt)]).collect())
             .collect();
-
         let (_intercepts, slopes) = Self::estimate_ldsc_intercept(&d_sq, &y_raw, t);
-        Ok(slopes.iter().map(|&s| (s / n).max(0.0)).collect())
+        slopes.iter().map(|&s| (s / n as f32).max(0.0)).collect()
     }
 
     /// Project z-scores into the eigenspace (see [`Self::project_zscores`]),
