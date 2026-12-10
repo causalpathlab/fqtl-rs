@@ -501,6 +501,42 @@ pub fn merge_tables_by_block(inputs: &[String], output: &str) -> anyhow::Result<
 mod tests {
     use super::*;
 
+    /// Files from pandas, polars or arrow come in every codec, Snappy by
+    /// default: each must read.
+    #[test]
+    fn files_in_every_common_codec_are_read() {
+        use parquet::basic::{BrotliLevel, GzipLevel};
+        let dir = tempfile::tempdir().unwrap();
+        for codec in [
+            Compression::SNAPPY,
+            Compression::GZIP(GzipLevel::default()),
+            Compression::LZ4_RAW,
+            Compression::BROTLI(BrotliLevel::default()),
+            Compression::ZSTD(ZstdLevel::default()),
+        ] {
+            let path = dir.path().join(format!("{codec}.parquet"));
+            let path = path.to_str().unwrap();
+            let schema = Arc::new(
+                SchemaType::group_type_builder("t")
+                    .with_fields(column_fields(&["v".into()], &[ParquetType::FLOAT]).unwrap())
+                    .build()
+                    .unwrap(),
+            );
+            let props = Arc::new(WriterProperties::builder().set_compression(codec).build());
+            let file = std::fs::File::create(path).unwrap();
+            let mut fw = SerializedFileWriter::new(file, schema, props).unwrap();
+            let mut rg = fw.next_row_group().unwrap();
+            parquet_add_numeric_column(&mut rg, &[1.5f32, 2.5]).unwrap();
+            rg.close().unwrap();
+            fw.close().unwrap();
+            let table = read_table(path).unwrap_or_else(|e| panic!("{codec}: {e:#}"));
+            assert!(
+                matches!(&table[0].1, ColumnData::F32(v) if v == &[1.5, 2.5]),
+                "{codec}"
+            );
+        }
+    }
+
     fn write(path: &str, names: &[&str], blocks: &[i32]) {
         let x: Vec<Box<str>> = names.iter().map(|&n| n.into()).collect();
         let v: Vec<f32> = blocks.iter().map(|&b| b as f32 / 2.0).collect();

@@ -6,7 +6,6 @@ use nalgebra::{DMatrix, DVector};
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rayon::prelude::*;
-use rust_htslib::tpool::ThreadPool;
 use serde::Serialize;
 
 use fqtl_rs::io::plink::BedReader;
@@ -275,8 +274,7 @@ fn remap_sumstat_indices(records: Vec<SumstatRecord>, cis_snps: &[usize]) -> Vec
 pub fn sim_mediation(args: &SimMediationArgs) -> Result<serde_json::Value> {
     mkdir_parent(&args.output)?;
 
-    let num_threads = rayon::current_num_threads().max(1) as u32;
-    let tpool = ThreadPool::new(num_threads)?;
+    let num_threads = rayon::current_num_threads();
     info!("Using {} threads", num_threads);
 
     // ── Step 1: Read genotypes ───────────────────────────────────────────
@@ -320,7 +318,7 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<serde_json::Value> {
     info!("Using {} LD blocks", num_blocks);
 
     let blocks_file = format!("{}.ld_blocks.bed.gz", args.output);
-    write_ld_blocks(&blocks_file, &blocks, Some(&tpool))?;
+    write_ld_blocks(&blocks_file, &blocks)?;
 
     // ── Step 3: Gene annotations ─────────────────────────────────────────
     let genes = if let Some(ref gff_file) = args.gff_file {
@@ -432,7 +430,6 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<serde_json::Value> {
         &geno.snp_ids,
         &geno.chromosomes,
         &geno.positions,
-        Some(&tpool),
     )?;
 
     let num_cis_snps: Vec<usize> = effects.iter().map(|eff| eff.num_cis_snps).collect();
@@ -448,7 +445,6 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<serde_json::Value> {
             gene_tss: &gene_tss,
             num_cis_snps: &num_cis_snps,
         },
-        Some(&tpool),
     )?;
 
     if args.num_confounders > 0 {
@@ -468,7 +464,6 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<serde_json::Value> {
         allele1: &geno.allele1,
         allele2: &geno.allele2,
         num_individuals: n,
-        tpool: Some(&tpool),
     };
     let mut gwas_writer = SumstatWriter::new(&snp_params)?;
 
@@ -478,12 +473,11 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<serde_json::Value> {
         &geno.snp_ids,
         &geno.chromosomes,
         &geno.positions,
-        Some(&tpool),
     )?;
 
     let yty_diag = compute_yty_diagonal(&y_matrix);
 
-    let batch_size = num_threads as usize * 2;
+    let batch_size = num_threads * 2;
     for batch_start in (0..num_blocks).step_by(batch_size) {
         let batch_end = (batch_start + batch_size).min(num_blocks);
 
@@ -590,7 +584,6 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<serde_json::Value> {
             allele1: &geno.allele1,
             allele2: &geno.allele2,
             num_individuals: n_selected,
-            tpool: Some(&tpool),
         })?;
 
         write_gwas_blocks(
@@ -639,7 +632,6 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<serde_json::Value> {
             allele1: &geno.allele1,
             allele2: &geno.allele2,
             num_individuals: disc_idx.len(),
-            tpool: Some(&tpool),
         })?;
         let mut rep_writer = EqtlSumstatWriter::new(&SnpWriterParams {
             path: &rep_file,
@@ -649,7 +641,6 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<serde_json::Value> {
             allele1: &geno.allele1,
             allele2: &geno.allele2,
             num_individuals: rep_idx.len(),
-            tpool: Some(&tpool),
         })?;
 
         let mut n_selected = 0usize;
@@ -714,7 +705,6 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<serde_json::Value> {
             allele1: &geno.allele1,
             allele2: &geno.allele2,
             num_individuals: n,
-            tpool: Some(&tpool),
         })?;
 
         for &g in &observed_genes {

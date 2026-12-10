@@ -59,7 +59,6 @@ pub fn run(args: &MergeArgs) -> Result<Value> {
     merged["shards"] = count.into();
 
     let files = shard_files(&shards)?;
-    let tpool = rust_htslib::tpool::ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
     for (k, file) in files.iter().enumerate() {
         let inputs: Vec<String> = shards
             .iter()
@@ -69,7 +68,7 @@ pub fn run(args: &MergeArgs) -> Result<Value> {
         let done = if file.ends_with(".parquet") {
             merge_parquet_by_block(&inputs, &merged_file)
         } else {
-            merge_tables_by_block(&inputs, &merged_file, Some(&tpool))
+            merge_tables_by_block(&inputs, &merged_file)
         };
         if let Err(e) = done {
             // no partial run left behind

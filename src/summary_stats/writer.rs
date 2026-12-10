@@ -1,8 +1,6 @@
-use crate::io::text::open_bgzf_writer;
+use crate::io::text::{open_bgzf_writer, BgzfWriter};
 use anyhow::Result;
 use log::info;
-use rust_htslib::bgzf;
-use rust_htslib::tpool::ThreadPool;
 use std::io::Write;
 
 use super::ld_block::LdBlock;
@@ -18,12 +16,11 @@ pub struct SnpWriterParams<'a> {
     pub allele1: &'a [Box<str>],
     pub allele2: &'a [Box<str>],
     pub num_individuals: usize,
-    pub tpool: Option<&'a ThreadPool>,
 }
 
 /// Streaming writer for summary statistics (BGZF-compressed, tabix-compatible)
 pub struct SumstatWriter {
-    writer: bgzf::Writer,
+    writer: BgzfWriter,
     snp_ids: Vec<Box<str>>,
     chromosomes: Vec<Box<str>>,
     positions: Vec<u64>,
@@ -34,7 +31,7 @@ pub struct SumstatWriter {
 
 impl SumstatWriter {
     pub fn new(params: &SnpWriterParams) -> Result<Self> {
-        let mut writer = open_bgzf_writer(params.path, params.tpool)?;
+        let mut writer = open_bgzf_writer(params.path)?;
         writeln!(
             writer,
             "#chr\tstart\tend\tsnp_id\ta1\ta2\ttrait_idx\tn\tbeta\tse\tz\tpvalue"
@@ -75,14 +72,14 @@ impl SumstatWriter {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        self.writer.flush()?;
+        self.writer.finish()?;
         Ok(())
     }
 }
 
 /// Streaming writer for LD scores (BGZF-compressed, tabix-compatible)
 pub struct LdScoreWriter {
-    writer: bgzf::Writer,
+    writer: BgzfWriter,
     snp_ids: Vec<Box<str>>,
     chromosomes: Vec<Box<str>>,
     positions: Vec<u64>,
@@ -94,9 +91,8 @@ impl LdScoreWriter {
         snp_ids: &[Box<str>],
         chromosomes: &[Box<str>],
         positions: &[u64],
-        tpool: Option<&ThreadPool>,
     ) -> Result<Self> {
-        let mut writer = open_bgzf_writer(path, tpool)?;
+        let mut writer = open_bgzf_writer(path)?;
         writeln!(writer, "#chr\tstart\tend\tsnp_id\tl2\tnum_snps")?;
 
         Ok(Self {
@@ -125,14 +121,14 @@ impl LdScoreWriter {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        self.writer.flush()?;
+        self.writer.finish()?;
         Ok(())
     }
 }
 
 /// Write LD block definitions (BGZF-compressed, tabix-compatible)
-pub fn write_ld_blocks(path: &str, blocks: &[LdBlock], tpool: Option<&ThreadPool>) -> Result<()> {
-    let mut writer = open_bgzf_writer(path, tpool)?;
+pub fn write_ld_blocks(path: &str, blocks: &[LdBlock]) -> Result<()> {
+    let mut writer = open_bgzf_writer(path)?;
     writeln!(writer, "#chr\tstart\tend\tblock_idx\tnum_snps")?;
 
     for block in blocks {
@@ -147,7 +143,7 @@ pub fn write_ld_blocks(path: &str, blocks: &[LdBlock], tpool: Option<&ThreadPool
         )?;
     }
 
-    writer.flush()?;
+    writer.finish()?;
     info!("Wrote {} LD blocks to {}", blocks.len(), path);
     Ok(())
 }
@@ -156,7 +152,7 @@ pub fn write_ld_blocks(path: &str, blocks: &[LdBlock], tpool: Option<&ThreadPool
 
 /// Streaming writer for eQTL summary statistics (per gene, cis-SNPs only)
 pub struct EqtlSumstatWriter {
-    writer: bgzf::Writer,
+    writer: BgzfWriter,
     snp_ids: Vec<Box<str>>,
     chromosomes: Vec<Box<str>>,
     positions: Vec<u64>,
@@ -167,7 +163,7 @@ pub struct EqtlSumstatWriter {
 
 impl EqtlSumstatWriter {
     pub fn new(params: &SnpWriterParams) -> Result<Self> {
-        let mut writer = open_bgzf_writer(params.path, params.tpool)?;
+        let mut writer = open_bgzf_writer(params.path)?;
         writeln!(
             writer,
             "#chr\tstart\tend\tsnp_id\ta1\ta2\tgene_idx\tgene_id\tn\tbeta\tse\tz\tpvalue"
@@ -216,7 +212,7 @@ impl EqtlSumstatWriter {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        self.writer.flush()?;
+        self.writer.finish()?;
         Ok(())
     }
 }

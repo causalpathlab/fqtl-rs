@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
 use log::{info, warn};
 use nalgebra::DMatrix;
-use rust_htslib::bgzf;
 use rustc_hash::FxHashMap as HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
+
+use crate::io::text::open_buf_reader;
 
 use crate::genomics::alleles::{alleles_match, AlleleMatch};
 use crate::genomics::coordinates::chr_stripped;
@@ -120,8 +121,7 @@ pub fn read_sumstat_zscores_with_n(
     ref_allele1: &[Box<str>],
     ref_allele2: &[Box<str>],
 ) -> Result<SumstatZscores> {
-    let reader = bgzf::Reader::from_path(path)?;
-    let buf_reader = BufReader::new(reader);
+    let buf_reader = open_buf_reader(path)?;
 
     let m = ref_snp_ids.len();
     let has_pos = ref_chromosomes.len() == m && ref_positions.len() == m;
@@ -347,7 +347,7 @@ pub fn read_sumstat_zscores_with_n(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_htslib::bgzf;
+    use crate::io::text::open_bgzf_writer;
     use std::io::Write;
     use tempfile::NamedTempFile;
 
@@ -355,11 +355,11 @@ mod tests {
     fn write_bgzf(lines: &[&str]) -> String {
         let tmp = NamedTempFile::new().unwrap();
         let path = format!("{}.gz", tmp.path().to_str().unwrap());
-        let mut writer = bgzf::Writer::from_path(&path).unwrap();
+        let mut writer = open_bgzf_writer(&path).unwrap();
         for line in lines {
             writeln!(writer, "{}", line).unwrap();
         }
-        writer.flush().unwrap();
+        writer.finish().unwrap();
         // Keep the tempfile alive by leaking it (tests are short-lived)
         std::mem::forget(tmp);
         path
