@@ -194,6 +194,15 @@ pub fn parquet_add_string_column<'a>(
     Ok(())
 }
 
+/// Each value of `data` through `f`, or an error naming `ty` if one does not fit.
+fn convert<T, U>(data: &[T], f: impl Fn(&T) -> Option<U>, ty: &str) -> anyhow::Result<Vec<U>> {
+    let mut out = Vec::with_capacity(data.len());
+    for x in data {
+        out.push(f(x).ok_or_else(|| anyhow::anyhow!("a value does not fit in {ty}"))?);
+    }
+    Ok(out)
+}
+
 /// write down a numeric vector to `row_group_writer` by creating a
 /// new `column_writer`
 pub fn parquet_add_numeric_column<'a, T: 'static + num_traits::ToPrimitive>(
@@ -203,20 +212,14 @@ pub fn parquet_add_numeric_column<'a, T: 'static + num_traits::ToPrimitive>(
     if TypeId::of::<T>() == TypeId::of::<f64>() {
         if let Some(mut column_writer) = row_group_writer.next_column()? {
             let typed_writer = column_writer.typed::<DoubleType>();
-            let data: Vec<f64> = data
-                .iter()
-                .map(|x| x.to_f64().expect("Failed to convert to f64"))
-                .collect();
+            let data = convert(data, T::to_f64, "f64")?;
             typed_writer.write_batch(&data, None, None)?;
             column_writer.close()?;
         }
     } else if TypeId::of::<T>() == TypeId::of::<f32>() {
         if let Some(mut column_writer) = row_group_writer.next_column()? {
             let typed_writer = column_writer.typed::<FloatType>();
-            let data: Vec<f32> = data
-                .iter()
-                .map(|x| x.to_f32().expect("Failed to convert to f32"))
-                .collect();
+            let data = convert(data, T::to_f32, "f32")?;
             typed_writer.write_batch(&data, None, None)?;
             column_writer.close()?;
         }
@@ -226,20 +229,14 @@ pub fn parquet_add_numeric_column<'a, T: 'static + num_traits::ToPrimitive>(
     {
         if let Some(mut column_writer) = row_group_writer.next_column()? {
             let typed_writer = column_writer.typed::<Int32Type>();
-            let data: Vec<i32> = data
-                .iter()
-                .map(|x| x.to_i32().expect("Failed to convert to i32"))
-                .collect();
+            let data = convert(data, T::to_i32, "i32")?;
             typed_writer.write_batch(&data, None, None)?;
             column_writer.close()?;
         }
     } else if TypeId::of::<T>() == TypeId::of::<i64>() || TypeId::of::<T>() == TypeId::of::<u64>() {
         if let Some(mut column_writer) = row_group_writer.next_column()? {
             let typed_writer = column_writer.typed::<Int64Type>();
-            let data: Vec<i64> = data
-                .iter()
-                .map(|x| x.to_i64().expect("Failed to convert to i64"))
-                .collect();
+            let data = convert(data, T::to_i64, "i64")?;
             typed_writer.write_batch(&data, None, None)?;
             column_writer.close()?;
         }
@@ -271,7 +268,7 @@ pub fn write_table(file_path: &str, columns: &[(Box<str>, Column)]) -> anyhow::R
     let types: Vec<ParquetType> = columns.iter().map(|(_, c)| c.parquet_type()).collect();
     let schema = Arc::new(
         SchemaType::group_type_builder("2dMatrix")
-            .with_fields(column_fields(&names, &types))
+            .with_fields(column_fields(&names, &types)?)
             .build()?,
     );
     let file = std::fs::File::create(file_path)?;
@@ -322,7 +319,10 @@ impl Column<'_> {
 
 /// One REQUIRED primitive field per (name, type); strings carry the UTF8
 /// converted type.
-fn column_fields(names: &[Box<str>], types: &[ParquetType]) -> Vec<Arc<SchemaType>> {
+fn column_fields(
+    names: &[Box<str>],
+    types: &[ParquetType],
+) -> anyhow::Result<Vec<Arc<SchemaType>>> {
     names
         .iter()
         .zip(types)
@@ -334,7 +334,7 @@ fn column_fields(names: &[Box<str>], types: &[ParquetType]) -> Vec<Arc<SchemaTyp
             } else {
                 b
             };
-            Arc::new(b.build().unwrap())
+            Ok(Arc::new(b.build()?))
         })
         .collect()
 }

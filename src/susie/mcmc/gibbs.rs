@@ -14,6 +14,7 @@ use rand_distr::{Beta, Distribution, Gamma, StandardNormal};
 use crate::stats::{ser_log_bf, ser_posterior};
 
 /// Length of a Gibbs chain.
+#[derive(Debug, Clone, Copy)]
 pub struct GibbsParams {
     /// Number of posterior samples to collect.
     pub num_samples: usize,
@@ -306,6 +307,10 @@ pub fn fit_susie_gibbs(
         effect_var > 0.0,
         "effect variance {effect_var} is not positive"
     );
+    ensure!(
+        num_components > 0 && params.num_samples > 0 && params.thin > 0,
+        "need an effect, a sample and a thinning of at least 1"
+    );
     let model = RegressionModel {
         xtx,
         xty,
@@ -533,6 +538,29 @@ mod tests {
             assert!(a > 0.0 && b > 0.0);
             let (shape, rate) = effect_var_conditional(&selected, &[0.0, 1e3, 0.0]);
             assert!(shape > 0.0 && rate > 0.0 && rate.is_finite());
+        }
+    }
+
+    #[test]
+    fn a_fit_needs_an_effect_and_a_draw() {
+        let xtx = DMatrix::<f32>::identity(3, 3);
+        let xty = DVector::<f32>::from_vec(vec![1.0, 0.0, 0.0]);
+        let params = GibbsParams {
+            num_samples: 2,
+            warmup: 0,
+            thin: 1,
+            seed: 1,
+        };
+        assert!(fit_susie_gibbs(&xtx, &xty, &params, 1, 1.0).is_ok());
+        assert!(fit_susie_gibbs(&xtx, &xty, &params, 0, 1.0).is_err());
+        for bad in [
+            GibbsParams {
+                num_samples: 0,
+                ..params
+            },
+            GibbsParams { thin: 0, ..params },
+        ] {
+            assert!(fit_susie_gibbs(&xtx, &xty, &bad, 1, 1.0).is_err());
         }
     }
 

@@ -86,15 +86,14 @@ fn write_melted_parquet(
                 fields
                     .iter()
                     .map(|(name, ptype, ctype)| {
-                        Arc::new(
+                        Ok(Arc::new(
                             Type::primitive_type_builder(name, *ptype)
                                 .with_repetition(parquet::basic::Repetition::REQUIRED)
                                 .with_converted_type(*ctype)
-                                .build()
-                                .unwrap(),
-                        )
+                                .build()?,
+                        ))
                     })
-                    .collect(),
+                    .collect::<Result<_>>()?,
             )
             .build()?,
     );

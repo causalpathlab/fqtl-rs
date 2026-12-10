@@ -15,8 +15,9 @@ use nalgebra::DMatrix;
 pub fn compute_genotype_pcs(g: &DMatrix<f64>, k: usize) -> Result<DMatrix<f64>> {
     ensure!(
         k >= 1 && k < g.nrows().min(g.ncols()),
-        "need 1 <= num_pcs < min(n, m) = {}",
-        g.nrows().min(g.ncols())
+        "need 1 <= num_pcs ({k}) < min(individuals {}, variants {})",
+        g.nrows(),
+        g.ncols()
     );
     let (u, d, _) = g.scale_columns().rsvd(k)?;
     let mut pcs = u.columns(0, k).into_owned();

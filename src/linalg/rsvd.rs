@@ -124,7 +124,7 @@ where
         oversample = 5;
     }
 
-    debug_assert!(rank > 0, "Must be at least rank = 1");
+    anyhow::ensure!(rank > 0, "no SVD of an empty {nr} × {nc} matrix");
 
     // Keep the oversampled basis through the projection: its columns are
     // not ordered by singular value, so truncating here would discard part
@@ -186,5 +186,16 @@ where
 
     fn rsvd(&self, max_rank: usize) -> anyhow::Result<(Self::OutMat, Self::DVec, Self::OutMat)> {
         _randomized_svd(self, max_rank)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_matrix_has_no_svd() {
+        assert!(DMatrix::<f32>::zeros(5, 0).rsvd(3).is_err());
+        assert!(DMatrix::<f32>::zeros(0, 5).rsvd(3).is_err());
     }
 }

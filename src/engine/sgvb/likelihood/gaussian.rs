@@ -26,10 +26,12 @@ impl GaussianLikelihood {
 
 impl BlackBoxLikelihood for GaussianLikelihood {
     fn log_likelihood(&self, etas: &[&Tensor]) -> Result<Tensor> {
-        assert!(
-            etas.len() >= 2,
-            "GaussianLikelihood requires 2 etas (mean, log_var)"
-        );
+        if etas.len() < 2 {
+            candle_core::bail!(
+                "GaussianLikelihood needs 2 etas (mean, log_var), got {}",
+                etas.len()
+            );
+        }
         let mu = etas[0]; // mean: (S, n, k)
         let log_var_raw = etas[1]; // log-variance: (S, n, k)
 

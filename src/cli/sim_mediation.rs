@@ -1,3 +1,4 @@
+use super::common::at_least;
 use anyhow::Result;
 use clap::Args;
 use log::info;
@@ -6,6 +7,7 @@ use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rayon::prelude::*;
 use rust_htslib::tpool::ThreadPool;
+use serde::Serialize;
 
 use fqtl_rs::io::plink::BedReader;
 
@@ -28,7 +30,8 @@ use fqtl_rs::summary_stats::{
     LdBlock, LdBlockParams, LdScoreWriter, SnpWriterParams, SumstatRecord, SumstatWriter,
 };
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct SimMediationArgs {
     // ── Input ────────────────────────────────────────────────────────────
     #[arg(long, help = "PLINK BED file prefix (without .bed/.bim/.fam)")]
@@ -43,7 +46,7 @@ pub struct SimMediationArgs {
     #[arg(long, help = "Right genomic position bound (bp)")]
     pub right_bound: Option<u64>,
 
-    #[arg(long, help = "Max individuals to use from genotype file")]
+    #[arg(long, value_parser = at_least(1), help = "Max individuals to use from genotype file")]
     pub max_individuals: Option<usize>,
 
     #[arg(long, default_value = "42", help = "Random seed")]
@@ -190,6 +193,7 @@ pub struct SimMediationArgs {
     pub ld_block_file: Option<Box<str>>,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value = "500",
         help = "Landmark SNPs for Nystrom LD block estimation"
@@ -197,6 +201,7 @@ pub struct SimMediationArgs {
     pub num_landmarks: usize,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value = "20",
         help = "rSVD components for LD block estimation"
@@ -206,7 +211,7 @@ pub struct SimMediationArgs {
     #[arg(long, default_value = "50", help = "Minimum LD block size in SNPs")]
     pub min_block_snps: usize,
 
-    #[arg(long, default_value = "5000", help = "Maximum LD block size in SNPs")]
+    #[arg(long, value_parser = at_least(1), default_value = "5000", help = "Maximum LD block size in SNPs")]
     pub max_block_snps: usize,
 
     // ── Output ───────────────────────────────────────────────────────────
@@ -266,9 +271,9 @@ fn remap_sumstat_indices(records: Vec<SumstatRecord>, cis_snps: &[usize]) -> Vec
         .collect()
 }
 
-pub fn sim_mediation(args: &SimMediationArgs) -> Result<()> {
+/// Simulate and write the outputs; returns the run summary for the parameters file.
+pub fn sim_mediation(args: &SimMediationArgs) -> Result<serde_json::Value> {
     mkdir_parent(&args.output)?;
-    info!("Starting sim-mediation");
 
     let num_threads = rayon::current_num_threads().max(1) as u32;
     let tpool = ThreadPool::new(num_threads)?;
@@ -732,40 +737,11 @@ pub fn sim_mediation(args: &SimMediationArgs) -> Result<()> {
         eqtl_writer.finish()?;
     }
 
-    // ── Step 12: Write parameters ────────────────────────────────────────
-    let param_file = format!("{}.parameters.json", args.output);
-    let params = serde_json::json!({
-        "command": "sim-mediation",
+    Ok(serde_json::json!({
         "num_individuals": n,
         "num_snps": m,
         "num_genes": num_genes,
         "num_blocks": num_blocks,
-        "num_mediator_genes": args.num_mediator_genes,
         "num_observed_mediators": num_observed_mediators,
-        "num_collider_genes": args.num_collider_genes,
-        "collider_confounder_correlation": args.collider_confounder_correlation,
-        "n_eqtl_per_gene": args.n_eqtl_per_gene,
-        "cis_window": args.cis_window,
-        "h2_eqtl": args.h2_eqtl,
-        "h2_mediated": args.h2_mediated,
-        "h2_direct": args.h2_direct,
-        "h2_conf_m": args.h2_conf_m,
-        "h2_conf_y": args.h2_conf_y,
-        "num_confounders": args.num_confounders,
-        "num_hidden_factors": args.num_hidden_factors,
-        "induce_collider_bias": args.induce_collider_bias,
-        "num_conditioned_colliders": args.num_conditioned_colliders,
-        "collider_selection_quantile": args.collider_selection_quantile,
-        "n_eqtl_discovery": args.n_eqtl_discovery,
-        "eqtl_pvalue_threshold": args.eqtl_pvalue_threshold,
-        "ld_block_file": args.ld_block_file,
-        "seed": args.seed,
-        "bed_prefix": args.bed_prefix,
-        "chromosome": args.chromosome,
-    });
-    std::fs::write(&param_file, serde_json::to_string_pretty(&params)?)?;
-    info!("Wrote parameters: {}", param_file);
-
-    info!("sim-mediation completed successfully");
-    Ok(())
+    }))
 }

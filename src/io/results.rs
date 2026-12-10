@@ -1,6 +1,6 @@
 use crate::io::text::open_bgzf_writer;
-use anyhow::Result;
-use log::info;
+use anyhow::{Context, Result};
+use log::{info, warn};
 use rust_htslib::tpool::ThreadPool;
 use std::io::Write;
 
@@ -144,9 +144,79 @@ pub fn write_credible_sets(
     Ok(())
 }
 
-/// Write parameters JSON.
-pub fn write_parameters(param_file: &str, params: &serde_json::Value) -> Result<()> {
-    std::fs::write(param_file, serde_json::to_string_pretty(params)?)?;
-    info!("Wrote parameters: {}", param_file);
+/// Write `{out}.parameters.json`: `command`, `version` (this crate's),
+/// `args` (the command's arguments, as given or defaulted), then the keys of
+/// the run's own `summary` (a JSON object). Written after a run, so nothing in
+/// the summary fails it: a summary key that would shadow a shared key, or a
+/// summary that is not an object, is left out with a warning.
+pub fn write_parameters(
+    out: &str,
+    command: &str,
+    args: serde_json::Value,
+    summary: serde_json::Value,
+) -> Result<()> {
+    let mut params = serde_json::Map::new();
+    params.insert("command".into(), command.into());
+    params.insert("version".into(), env!("CARGO_PKG_VERSION").into());
+    params.insert("args".into(), args);
+    match summary {
+        serde_json::Value::Object(summary) => {
+            for (key, value) in summary {
+                if params.contains_key(&key) {
+                    warn!("{command}: summary key '{key}' is reserved; left out");
+                } else {
+                    params.insert(key, value);
+                }
+            }
+        }
+        other => warn!("{command}: summary is not a JSON object; left out: {other}"),
+    }
+    let param_file = format!("{out}.parameters.json");
+    std::fs::write(&param_file, serde_json::to_string_pretty(&params)?)
+        .with_context(|| format!("writing {param_file}"))?;
+    info!("Wrote parameters: {param_file}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parameters_hold_command_version_args_then_the_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("run").to_str().unwrap().to_owned();
+        write_parameters(&out, "fit-x", json!({"seed": 1}), json!({"num_blocks": 2})).unwrap();
+        let text = std::fs::read_to_string(format!("{out}.parameters.json")).unwrap();
+        let got: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            got,
+            json!({"command": "fit-x", "version": env!("CARGO_PKG_VERSION"),
+                   "args": {"seed": 1}, "num_blocks": 2})
+        );
+    }
+
+    #[test]
+    fn a_summary_cannot_shadow_the_shared_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("run").to_str().unwrap().to_owned();
+        let read = || -> serde_json::Value {
+            serde_json::from_str(
+                &std::fs::read_to_string(format!("{out}.parameters.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        write_parameters(
+            &out,
+            "fit-x",
+            json!({"seed": 1}),
+            json!({"args": 2, "n": 3}),
+        )
+        .unwrap();
+        assert_eq!(read()["args"], json!({"seed": 1}));
+        assert_eq!(read()["n"], 3);
+        write_parameters(&out, "fit-x", json!({}), json!([1])).unwrap();
+        assert_eq!(read().as_object().unwrap().len(), 3);
+    }
 }

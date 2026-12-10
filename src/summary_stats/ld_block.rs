@@ -45,6 +45,9 @@ pub struct LdBlockParams {
 /// 1. Sample S landmark SNPs -> N x S matrix -> rSVD -> U (N x k)
 /// 2. Project all SNPs: v_j = U' x x_j -> M x k SNP embedding
 /// 3. Segment: rolling distance d_j = ||v_j - v_{j+1}||^2, cut at peaks
+///
+/// `num_landmarks`, `num_components` and `max_block_snps` (when set) must be
+/// at least 1; there is no "0 = full rank" here.
 pub fn estimate_ld_blocks(
     genotypes: &DMatrix<f32>,
     positions: &[u64],
@@ -64,6 +67,10 @@ pub fn estimate_ld_blocks(
     if m == 0 {
         anyhow::bail!("No SNPs to estimate LD blocks from");
     }
+    anyhow::ensure!(
+        num_landmarks > 0 && num_components > 0 && max_block_snps != Some(0),
+        "LD blocks need at least one landmark, component and SNP per block"
+    );
 
     let num_landmarks = num_landmarks.min(m);
     let num_components = num_components.min(num_landmarks);
@@ -553,6 +560,37 @@ mod tests {
         let all = assign_traits(&blocks, &chromosomes, &positions, &names, None);
         assert_eq!(all.per_block, vec![vec![0, 1, 2, 3, 4, 5]; 2]);
         assert!(all.skipped.is_empty());
+    }
+
+    #[test]
+    fn estimation_rejects_empty_settings() {
+        let g = DMatrix::<f32>::from_fn(20, 30, |i, j| ((i * 7 + j * 3) % 3) as f32);
+        let positions: Vec<u64> = (0..30).map(|j| 100 * (j as u64 + 1)).collect();
+        let chromosomes: Vec<Box<str>> = vec!["1".into(); 30];
+        let params = LdBlockParams {
+            num_landmarks: 10,
+            num_components: 3,
+            min_block_snps: None,
+            max_block_snps: None,
+            seed: 1,
+        };
+        assert!(estimate_ld_blocks(&g, &positions, &chromosomes, &params).is_ok());
+        for bad in [
+            LdBlockParams {
+                num_landmarks: 0,
+                ..params.clone()
+            },
+            LdBlockParams {
+                num_components: 0,
+                ..params.clone()
+            },
+            LdBlockParams {
+                max_block_snps: Some(0),
+                ..params.clone()
+            },
+        ] {
+            assert!(estimate_ld_blocks(&g, &positions, &chromosomes, &bad).is_err());
+        }
     }
 
     #[test]

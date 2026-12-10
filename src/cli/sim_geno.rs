@@ -1,20 +1,24 @@
+use super::common::at_least;
 use anyhow::Result;
 use clap::Args;
 use fqtl_rs::io::text::mkdir_parent;
 use log::info;
+use serde::Serialize;
 
 use fqtl_rs::io::plink::write_plink;
 use fqtl_rs::simulation::genotype_sim::{simulate_wright_fisher, WrightFisherParams};
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct SimGenoArgs {
     #[arg(short, long, help = "Output prefix for PLINK files (.bed/.bim/.fam)")]
     pub output: Box<str>,
 
-    #[arg(long, default_value = "200", help = "Number of diploid individuals")]
+    #[arg(long, value_parser = at_least(1), default_value = "200", help = "Number of diploid individuals")]
     pub num_individuals: usize,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value = "2000",
         help = "Number of initial segregating sites"
@@ -58,9 +62,9 @@ pub struct SimGenoArgs {
     pub seed: u64,
 }
 
-pub fn sim_geno(args: &SimGenoArgs) -> Result<()> {
+/// Simulate and write the outputs; returns the run summary for the parameters file.
+pub fn sim_geno(args: &SimGenoArgs) -> Result<serde_json::Value> {
     mkdir_parent(&args.output)?;
-    info!("Starting sim-geno");
 
     let params = WrightFisherParams {
         num_individuals: args.num_individuals,
@@ -98,6 +102,8 @@ pub fn sim_geno(args: &SimGenoArgs) -> Result<()> {
         args.output, args.output, args.output
     );
 
-    info!("sim-geno completed successfully");
-    Ok(())
+    Ok(serde_json::json!({
+        "num_individuals": geno.num_individuals(),
+        "num_snps": geno.num_snps(),
+    }))
 }
