@@ -19,6 +19,7 @@ mod tools;
 mod tests;
 
 pub use protocol::Server;
+pub use tools::{check_command, parse_argv};
 
 use anyhow::Result;
 use std::io::BufRead;
