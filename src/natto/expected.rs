@@ -59,6 +59,12 @@ impl Features {
         Self { z, omega, phase }
     }
 
+    /// Number of input columns.
+    #[cfg(test)]
+    pub(crate) fn num_inputs(&self) -> usize {
+        self.z.ncols()
+    }
+
     fn dim(&self) -> usize {
         self.omega.ncols()
     }
@@ -84,7 +90,10 @@ fn median_distance(z: &DMatrix<f64>) -> f64 {
     let mut dist = Vec::with_capacity(rows.len() * rows.len().saturating_sub(1) / 2);
     for (a, &i) in rows.iter().enumerate() {
         for &j in &rows[a + 1..] {
-            dist.push((z.row(i) - z.row(j)).norm());
+            let ss: f64 = (0..z.ncols())
+                .map(|k| (z[(i, k)] - z[(j, k)]).powi(2))
+                .sum();
+            dist.push(ss.sqrt());
         }
     }
     if dist.is_empty() {
@@ -177,6 +186,11 @@ impl<'a> KernelRidge<'a> {
             })
             .collect();
         Self { features, folds }
+    }
+
+    /// The fewest training samples of any fold.
+    pub fn min_train(&self) -> usize {
+        self.folds.iter().map(|f| f.m).min().unwrap_or(0)
     }
 
     /// Out-of-fold predictions of `y` (n values, read at the fitted rows only)

@@ -91,7 +91,8 @@ existing code in line with them; new code follows them from the start.
       mean and sd (SuSiE) or θⱼ and its IJ se from the round that selected
       effect l (NATTO; with `--estimator aipw`, the default, the credible
       set's variants are refitted with per-arm expected outcomes for this,
-      while the selection z uses one expected outcome shared by both arms).
+      while the selection z, and every per-round statistic in NATTO's
+      history table, use one expected outcome shared by both arms).
       `posterior_se` is, for SuSiE, susieR's
       `susie_get_posterior_sd`, √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − (αₗⱼbₗⱼ)²) (the
       effects independent a posteriori); for NATTO,
