@@ -132,6 +132,19 @@ fn commands_come_from_the_command_line_definition() {
     assert_eq!(flag("sumstat")["required"], true);
     assert_eq!(flag("no-ldsc-intercept")["switch"], true);
     assert_eq!(flag("algorithm")["choices"], json!(["cavi", "mcmc"]));
+    assert!(flag("shard").get("positional").is_none());
+
+    let merge = call("commands", json!({"command": "merge"}));
+    let shards = merge["structuredContent"]["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["flag"] == "shards")
+        .unwrap()
+        .clone();
+    assert_eq!(shards["positional"], true);
+    assert_eq!(shards["multiple"], true);
+    assert_eq!(shards["required"], true);
 
     let bad = call("commands", json!({"command": "no-such"}));
     assert_eq!(bad["isError"], true);
@@ -142,10 +155,19 @@ fn flags_become_long_options() {
     let flags =
         json!({"a": 1, "b": true, "c": false, "d": ["x", "y"], "e": "s", "--f": 0.5, "g": null});
     assert_eq!(
-        tools::flags_to_argv(flags.as_object().unwrap()).unwrap(),
+        tools::flags_to_argv(flags.as_object().unwrap(), &[]).unwrap(),
         ["--a=1", "--b", "--d=x", "--d=y", "--e=s", "--f=0.5"]
     );
-    assert!(tools::flags_to_argv(json!({"a": {"b": 1}}).as_object().unwrap()).is_err());
+    assert!(tools::flags_to_argv(json!({"a": {"b": 1}}).as_object().unwrap(), &[]).is_err());
+}
+
+#[test]
+fn positional_values_come_last_after_a_separator() {
+    let flags = json!({"shards": ["a", "-b"], "output": "o"});
+    assert_eq!(
+        tools::flags_to_argv(flags.as_object().unwrap(), &["shards"]).unwrap(),
+        ["--output=o", "--", "a", "-b"]
+    );
 }
 
 #[test]
@@ -263,14 +285,16 @@ fn a_run_owns_its_files_but_not_a_longer_runs() {
         std::fs::write(p(f), "").unwrap();
     }
     assert_eq!(
-        jobs::output_files(&p("fit")).unwrap(),
+        fqtl_rs::io::results::output_files(&p("fit")).unwrap(),
         [p("fit.results.bed.gz")]
     );
     assert_eq!(
-        jobs::output_files(&p("fit.v2")).unwrap(),
+        fqtl_rs::io::results::output_files(&p("fit.v2")).unwrap(),
         [p("fit.v2.log"), p("fit.v2.results.bed.gz")]
     );
-    assert!(jobs::output_files(&p("new")).unwrap().is_empty());
+    assert!(fqtl_rs::io::results::output_files(&p("new"))
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

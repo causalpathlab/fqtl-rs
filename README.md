@@ -51,8 +51,27 @@ Single-cell count / pseudobulk paths are out of scope.
 fqtl --help
 ```
 
-Every command writes `{out}.parameters.json`: the command, fqtl's version, every argument
-(defaults included) and a summary of the run.
+Every command writes `{out}.parameters.json`: the command, fqtl's version, a `run_key`
+naming what the run computes, every argument (defaults included) and a summary of the run.
+A run claims its prefix by creating that file (empty until the run finishes), so it never
+overwrites another run's outputs: a second run on the same `-o` stops at once.
+
+### Splitting a run into shards
+
+`fit-natto`, `fit-susie` and `fit-susie-rss` take `--shard I/N` (I from 1 to N), to split
+one run into N jobs, e.g. on a cluster. Each shard fits a stretch of consecutive LD blocks
+(the N stretches of about equal expected cost) and writes to `{output}.shard-I-of-N.*`.
+`fqtl merge` joins them into the outputs the whole run would have written:
+
+```bash
+for i in 1 2 3 4; do fqtl fit-susie ... -o run --shard $i/4; done
+fqtl merge -o run run.shard-{1,2,3,4}-of-4
+```
+
+Whatever the blocks share is still computed in every shard: estimated LD blocks (give
+`--ld-blocks` to skip that), `fit-natto --pc-bed` PCs, and `fit-susie-rss --prs`'s ridge PRS.
+`merge` refuses shards of different runs (another `run_key`: other arguments, inputs or
+version), a shard given twice, or a missing one.
 
 ## Driving fqtl from an AI assistant (MCP)
 
@@ -66,7 +85,7 @@ claude mcp add fqtl -- fqtl mcp
 | Tool | What it does |
 |---|---|
 | `commands` | the subcommands, or one command's flags (help, default, choices) |
-| `run` | checks a command's flags with fqtl's own parser, then starts it as a background job; refuses if any `{output}.*` file exists |
+| `run` | checks a command's flags with fqtl's own parser, then starts it as a background job; refuses if any `{output}.*` file exists. Positional arguments (`merge`'s shard prefixes) go by name, like flags |
 | `job_status`, `job_wait`, `job_cancel` | a job's state and the end of its log; wait (up to 120 s per call); stop it |
 | `results` | a finished run's parameters, credible sets with their top variants and PIPs, and the highest-PIP variants |
 

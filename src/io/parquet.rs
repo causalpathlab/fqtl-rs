@@ -338,3 +338,217 @@ fn column_fields(
         })
         .collect()
 }
+
+/// An owned column of a table, as [`read_table`] returns it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnData {
+    Str(Vec<Box<str>>),
+    F32(Vec<f32>),
+    I32(Vec<i32>),
+    I64(Vec<i64>),
+}
+
+impl ColumnData {
+    /// The column, borrowed for [`write_table`].
+    pub fn as_column(&self) -> Column<'_> {
+        match self {
+            ColumnData::Str(d) => Column::Str(d),
+            ColumnData::F32(d) => Column::F32(d),
+            ColumnData::I32(d) => Column::I32(d),
+            ColumnData::I64(d) => Column::I64(d),
+        }
+    }
+
+    /// An empty column of the same type.
+    fn empty_like(&self) -> Self {
+        match self {
+            ColumnData::Str(_) => ColumnData::Str(Vec::new()),
+            ColumnData::F32(_) => ColumnData::F32(Vec::new()),
+            ColumnData::I32(_) => ColumnData::I32(Vec::new()),
+            ColumnData::I64(_) => ColumnData::I64(Vec::new()),
+        }
+    }
+
+    /// Append `other`'s `rows` (a column of the same type).
+    fn extend_from(&mut self, other: &Self, rows: std::ops::Range<usize>) -> anyhow::Result<()> {
+        match (self, other) {
+            (ColumnData::Str(a), ColumnData::Str(b)) => a.extend_from_slice(&b[rows]),
+            (ColumnData::F32(a), ColumnData::F32(b)) => a.extend_from_slice(&b[rows]),
+            (ColumnData::I32(a), ColumnData::I32(b)) => a.extend_from_slice(&b[rows]),
+            (ColumnData::I64(a), ColumnData::I64(b)) => a.extend_from_slice(&b[rows]),
+            _ => anyhow::bail!("columns of different types"),
+        }
+        Ok(())
+    }
+}
+
+/// Read a table [`write_table`] wrote: each column's name and values, in order.
+pub fn read_table(file_path: &str) -> anyhow::Result<Vec<(Box<str>, ColumnData)>> {
+    use anyhow::Context;
+    let file = File::open(file_path).with_context(|| format!("opening {file_path}"))?;
+    let reader = SerializedFileReader::new(file).with_context(|| format!("reading {file_path}"))?;
+    let schema = reader.metadata().file_metadata().schema();
+    let mut columns = schema
+        .get_fields()
+        .iter()
+        .map(|f| {
+            let data = match f.get_physical_type() {
+                ParquetType::BYTE_ARRAY => ColumnData::Str(Vec::new()),
+                ParquetType::FLOAT => ColumnData::F32(Vec::new()),
+                ParquetType::INT32 => ColumnData::I32(Vec::new()),
+                ParquetType::INT64 => ColumnData::I64(Vec::new()),
+                other => anyhow::bail!("{file_path}: column {} is {other}", f.name()),
+            };
+            Ok((Box::<str>::from(f.name()), data))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for row in reader.get_row_iter(None)? {
+        let row = row.with_context(|| format!("reading {file_path}"))?;
+        for (i, (_, data)) in columns.iter_mut().enumerate() {
+            match data {
+                ColumnData::Str(d) => d.push(row.get_string(i)?.as_str().into()),
+                ColumnData::F32(d) => d.push(row.get_float(i)?),
+                ColumnData::I32(d) => d.push(row.get_int(i)?),
+                ColumnData::I64(d) => d.push(row.get_long(i)?),
+            }
+        }
+    }
+    Ok(columns)
+}
+
+/// Merge the tables `inputs` (rows in order of an INT32 `block` column) into
+/// `output`, rows in block order: each block's rows as one input holds them.
+/// The columns must agree, and a block may be in one input only. Returns the
+/// number of rows written.
+pub fn merge_tables_by_block(inputs: &[String], output: &str) -> anyhow::Result<usize> {
+    use anyhow::{bail, ensure, Context};
+    let tables = inputs
+        .iter()
+        .map(|path| read_table(path))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let Some(first) = tables.first() else {
+        bail!("no tables to merge into {output}");
+    };
+    for (path, table) in inputs.iter().zip(&tables) {
+        ensure!(
+            table.len() == first.len()
+                && table.iter().zip(first).all(|((a, x), (b, y))| {
+                    a == b && std::mem::discriminant(x) == std::mem::discriminant(y)
+                }),
+            "{path}: columns differ from {}'s",
+            inputs[0]
+        );
+    }
+    let block_col = first
+        .iter()
+        .position(|(name, _)| name.as_ref() == "block")
+        .with_context(|| format!("{}: no block column", inputs[0]))?;
+
+    // (block, input, rows) of each run of rows in one block
+    let mut runs: Vec<(i32, usize, std::ops::Range<usize>)> = Vec::new();
+    for (i, table) in tables.iter().enumerate() {
+        let ColumnData::I32(blocks) = &table[block_col].1 else {
+            bail!("{}: the block column is not INT32", inputs[i]);
+        };
+        let mut start = 0;
+        for end in 1..=blocks.len() {
+            if end == blocks.len() || blocks[end] != blocks[start] {
+                if end < blocks.len() {
+                    ensure!(
+                        blocks[end] > blocks[start],
+                        "{}: rows are not in block order ({} after {})",
+                        inputs[i],
+                        blocks[end],
+                        blocks[start]
+                    );
+                }
+                runs.push((blocks[start], i, start..end));
+                start = end;
+            }
+        }
+    }
+    runs.sort_by_key(|(block, input, _)| (*block, *input));
+    for pair in runs.windows(2) {
+        ensure!(
+            pair[0].0 != pair[1].0,
+            "block {} is in both {} and {}",
+            pair[0].0,
+            inputs[pair[0].1],
+            inputs[pair[1].1]
+        );
+    }
+
+    let mut merged: Vec<(Box<str>, ColumnData)> = first
+        .iter()
+        .map(|(name, data)| (name.clone(), data.empty_like()))
+        .collect();
+    for (_, i, rows) in &runs {
+        for ((_, out), (_, data)) in merged.iter_mut().zip(&tables[*i]) {
+            out.extend_from(data, rows.clone())?;
+        }
+    }
+    let columns: Vec<(Box<str>, Column)> = merged
+        .iter()
+        .map(|(name, data)| (name.clone(), data.as_column()))
+        .collect();
+    write_table(output, &columns)?;
+    let rows = merged.first().map_or(0, |(_, d)| d.as_column().len());
+    log::info!("Merged {} tables into {output}: {rows} rows", inputs.len());
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &str, names: &[&str], blocks: &[i32]) {
+        let x: Vec<Box<str>> = names.iter().map(|&n| n.into()).collect();
+        let v: Vec<f32> = blocks.iter().map(|&b| b as f32 / 2.0).collect();
+        write_table(
+            path,
+            &[
+                ("x".into(), Column::Str(&x)),
+                ("block".into(), Column::I32(blocks)),
+                ("v".into(), Column::F32(&v)),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_table_reads_back_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet").to_str().unwrap().to_owned();
+        write(&path, &["a", "b"], &[0, 3]);
+        let table = read_table(&path).unwrap();
+        assert_eq!(
+            table,
+            vec![
+                ("x".into(), ColumnData::Str(vec!["a".into(), "b".into()])),
+                ("block".into(), ColumnData::I32(vec![0, 3])),
+                ("v".into(), ColumnData::F32(vec![0.0, 1.5])),
+            ]
+        );
+    }
+
+    #[test]
+    fn tables_merge_in_block_order_and_a_block_comes_from_one_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
+        write(&p("a"), &["a0", "a0b", "a3"], &[0, 0, 3]);
+        write(&p("b"), &["b1", "b2"], &[1, 2]);
+        write(&p("c"), &[], &[]);
+        assert_eq!(
+            merge_tables_by_block(&[p("a"), p("b"), p("c")], &p("m")).unwrap(),
+            5
+        );
+        let ColumnData::Str(x) = &read_table(&p("m")).unwrap()[0].1 else {
+            panic!("x is a string column");
+        };
+        assert_eq!(x.join(","), "a0,a0b,b1,b2,a3");
+
+        write(&p("d"), &["d3"], &[3]);
+        let err = merge_tables_by_block(&[p("a"), p("d")], &p("m2")).unwrap_err();
+        assert!(err.to_string().contains("block 3 is in both"), "{err}");
+    }
+}

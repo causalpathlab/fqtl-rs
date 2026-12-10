@@ -23,8 +23,8 @@ use fqtl_rs::susie::fit_block_cavi;
 use std::borrow::Cow;
 
 use super::common::{
-    at_least, non_negative, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, PhenotypeArgs,
-    RunArgs, SeedArgs, SusieModelArgs,
+    at_least, block_costs, non_negative, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs,
+    PhenotypeArgs, RunArgs, SeedArgs, ShardArgs, SusieModelArgs,
 };
 
 #[derive(Args, Debug, Clone, Serialize)]
@@ -76,6 +76,10 @@ pub struct FitSusieArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub run: RunArgs,
+
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub shard: ShardArgs,
 }
 
 /// Fit and write the outputs; returns the run summary for the parameters file.
@@ -157,6 +161,7 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
 
     let results = fit_blocks_with(
         &blocks,
+        &args.shard.blocks(&block_costs(&blocks, per_block)),
         num_jobs,
         zeros,
         |r| r.fit.avg_elbo,
@@ -175,8 +180,8 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
 
     // ── output ──────────────────────────────────────────────────────────
     report_top_hits(&results, &blocks, names, &geno);
-    let out = &args.run.output;
-    write_fine_mapping(out, &results, &blocks, names, &[], &geno)?;
+    let out = args.shard.output(&args.run.output);
+    write_fine_mapping(&out, &results, &blocks, names, &[], &geno)?;
     Ok(serde_json::json!({
         "prior_var": params.prior_variance,
         "num_individuals": n,

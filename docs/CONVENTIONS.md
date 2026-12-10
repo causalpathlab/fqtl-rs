@@ -55,10 +55,18 @@ existing code in line with them; new code follows them from the start.
 
 ## Outputs
 
-- Every command writes `{out}.parameters.json` with keys `command`, `version`
-  and `args` (serialized, not `Debug`; keyed by long flag name, defaults
-  included), then the run's own summary. A command's `run` returns that summary
-  and `main` writes the file, so no command writes it itself.
+- Every command writes `{out}.parameters.json` with keys `command`, `version`,
+  `run_key` and `args` (serialized, not `Debug`; keyed by long flag name,
+  defaults included), then the run's own summary. A command's `run` returns
+  that summary and `main` writes the file, so no command writes it itself.
+  `main` also creates the file, empty, before the run starts: that claims the
+  prefix, so no run overwrites another's outputs (a failed run gives it back).
+- `run_key` hashes the command, version, arguments (but `output`, `shard` and
+  `jobs`) and the size and mtime of each input file; the shards of one run
+  share it, and `merge` checks it.
+- A fit command with `--shard I/N` writes under `{out}.shard-I-of-N`, and its
+  files must merge by block: every table a fine-mapping command writes has a
+  `block` column, rows in block order.
 - Fine-mapping methods share one format:
   - `{out}.results.bed.gz`: `#chr start end snp_id [trait] block pip cs
     posterior_mean posterior_se z_marginal`, then method-specific columns.

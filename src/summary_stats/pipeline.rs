@@ -19,7 +19,10 @@ use rust_htslib::tpool::ThreadPool;
 use crate::io::plink::BedReader;
 
 use crate::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
-use crate::io::results::{write_credible_sets, write_variant_results, CredibleSetRow, VariantRow};
+use crate::io::results::{
+    output_path, write_credible_sets, write_variant_results, CredibleSetRow, VariantRow,
+    CREDIBLE_SETS_FILE, RESULTS_FILE,
+};
 use crate::stats::{set_of_each_variable, CredibleSet};
 use crate::summary_stats::rss::RssSvd;
 use crate::summary_stats::{
@@ -425,13 +428,41 @@ impl RssRunParams {
     }
 }
 
-/// Fit every LD block with `fit` and return `(block index, result)` in block order.
+/// Split blocks into `num_shards` runs of consecutive blocks of about equal
+/// cost (`costs`, any non-negative scale): block `b` goes to the shard its
+/// cost midpoint falls in, `⌊N · (C_b + c_b / 2) / C⌋`, with `C_b` the cost of
+/// the blocks before it and `C` the total. Each shard covers one stretch of
+/// the genome. Returns each block's shard, `0..num_shards`, in order; the same
+/// costs give the same shards on any machine. With no cost at all, blocks
+/// are split by count.
+pub fn compute_block_shards(costs: &[f64], num_shards: usize) -> Vec<usize> {
+    let n = num_shards.max(1);
+    let total: f64 = costs.iter().sum();
+    let (costs, total) = if total > 0.0 {
+        (costs.to_vec(), total)
+    } else {
+        (vec![1.0; costs.len()], costs.len() as f64)
+    };
+    let mut before = 0.0;
+    costs
+        .iter()
+        .map(|&c| {
+            let mid = before + c / 2.0;
+            before += c;
+            ((n as f64 * mid / total) as usize).min(n - 1)
+        })
+        .collect()
+}
+
+/// Fit the LD blocks `selected` (indices into `blocks`, in order) with `fit`
+/// and return `(block index, result)` in block order.
 ///
 /// Blocks with fewer than 10 variants are skipped (all-zero result, ELBO 0); a block
 /// whose fit fails is logged and gets an all-zero result with ELBO `-inf`. Runs
 /// `num_jobs` blocks at a time.
 pub fn fit_blocks<F>(
     blocks: &[LdBlock],
+    selected: &[usize],
     num_traits: usize,
     num_jobs: usize,
     fit: F,
@@ -442,13 +473,14 @@ where
     let zeros = |_: usize, block: &LdBlock, avg_elbo: f32| {
         BlockFitResult::zeros(block.num_snps(), num_traits, avg_elbo)
     };
-    fit_blocks_with(blocks, num_jobs, zeros, |r| r.avg_elbo, fit)
+    fit_blocks_with(blocks, selected, num_jobs, zeros, |r| r.avg_elbo, fit)
 }
 
 /// [`fit_blocks`] for any per-block result type: `zeros(block index, block, elbo)`
 /// builds the result of a skipped or failed block, and `elbo` reads the value to log.
 pub fn fit_blocks_with<R, F, Z, E>(
     blocks: &[LdBlock],
+    selected: &[usize],
     num_jobs: usize,
     zeros: Z,
     elbo: E,
@@ -481,12 +513,20 @@ where
     };
 
     let mut block_results: Vec<(usize, R)> = if num_jobs <= 1 {
-        blocks.iter().enumerate().map(fit_block_fn).collect()
+        selected
+            .iter()
+            .map(|&b| fit_block_fn((b, &blocks[b])))
+            .collect()
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(num_jobs)
             .build()?;
-        pool.install(|| blocks.par_iter().enumerate().map(fit_block_fn).collect())
+        pool.install(|| {
+            selected
+                .par_iter()
+                .map(|&b| fit_block_fn((b, &blocks[b])))
+                .collect()
+        })
     };
     block_results.sort_by_key(|(idx, _)| *idx);
     Ok(block_results)
@@ -508,29 +548,38 @@ pub fn block_genotypes(geno: &GenotypeMatrix, block: &LdBlock) -> DMatrix<f32> {
     x_block
 }
 
-/// Run an RSS fitter over every LD block, report top hits, and return sorted results.
+/// Run an RSS fitter over the LD blocks `selected` (indices into
+/// `input.blocks`), report top hits, and return sorted results.
 pub fn run_blocks<F: RssBlockFitter>(
     input: &SumstatInput,
+    selected: &[usize],
     fitter: &F,
     run: &RssRunParams,
 ) -> Result<Vec<(usize, BlockFitResult)>> {
     let t = input.zscores.ncols();
     info!(
-        "Fitting {} models for {} blocks ({} jobs)",
+        "Fitting {} models for {} of {} blocks ({} jobs)",
         fitter.method_name(),
+        selected.len(),
         input.blocks.len(),
         run.num_jobs,
     );
     let rss_params = run.rss_params(input);
-    let block_results = fit_blocks(&input.blocks, t, run.num_jobs, |block_idx, block| {
-        let x_block = block_genotypes(&input.geno, block);
-        let z_block = input
-            .zscores
-            .rows(block.snp_start, block.num_snps())
-            .clone_owned();
-        let seed = run.seed.wrapping_add(block_idx as u64);
-        fitter.fit_block(&x_block, &z_block, &rss_params, seed)
-    })?;
+    let block_results = fit_blocks(
+        &input.blocks,
+        selected,
+        t,
+        run.num_jobs,
+        |block_idx, block| {
+            let x_block = block_genotypes(&input.geno, block);
+            let z_block = input
+                .zscores
+                .rows(block.snp_start, block.num_snps())
+                .clone_owned();
+            let seed = run.seed.wrapping_add(block_idx as u64);
+            fitter.fit_block(&x_block, &z_block, &rss_params, seed)
+        },
+    )?;
 
     input.report_top_hits(&block_results);
     Ok(block_results)
@@ -703,7 +752,7 @@ pub fn write_fine_mapping(
     );
     let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
     write_variant_results(
-        &format!("{out}.results.bed.gz"),
+        &output_path(out, RESULTS_FILE),
         &["trait"],
         extra_columns,
         &variant_rows(results, blocks, trait_names),
@@ -711,7 +760,7 @@ pub fn write_fine_mapping(
         &tpool,
     )?;
     write_credible_sets(
-        &format!("{out}.credible_sets.tsv.gz"),
+        &output_path(out, CREDIBLE_SETS_FILE),
         &["trait"],
         &credible_set_rows(results, blocks, trait_names),
         geno,
@@ -836,11 +885,30 @@ mod tests {
                 ..CaviSusieParams::default()
             },
         };
-        let alone = run_blocks(&input_of(&[&signal]), &fitter, &run_params()).unwrap();
-        let both = run_blocks(&input_of(&[&null, &signal]), &fitter, &run_params()).unwrap();
+        let alone = run_blocks(&input_of(&[&signal]), &[0], &fitter, &run_params()).unwrap();
+        let both_input = input_of(&[&null, &signal]);
+        let both = run_blocks(&both_input, &[0, 1], &fitter, &run_params()).unwrap();
+        let second = run_blocks(&both_input, &[1], &fitter, &run_params()).unwrap();
         assert_eq!(alone[0].1.pip, both[1].1.pip);
         assert_eq!(alone[0].1.posterior_mean, both[1].1.posterior_mean);
         assert_eq!(alone[0].1.pip.column(0).iamax(), 7);
+        // fitted on its own, the second block keeps its index and its fit
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, 1);
+        assert_eq!(second[0].1.pip, both[1].1.pip);
+    }
+
+    #[test]
+    fn shards_are_consecutive_blocks_of_about_equal_cost() {
+        // total 30, three shards of about 10: midpoints 0.5, 5.5, 12, 17.5,
+        // 23.5, 27.5, 29.5 → ⌊3 · mid / 30⌋
+        let costs = [1.0, 9.0, 4.0, 7.0, 5.0, 3.0, 1.0];
+        assert_eq!(compute_block_shards(&costs, 3), [0, 0, 1, 1, 2, 2, 2]);
+        // one shard takes all; more shards than blocks leaves some empty
+        assert_eq!(compute_block_shards(&costs, 1), [0; 7]);
+        assert_eq!(compute_block_shards(&[2.0, 1.0], 4), [1, 3]);
+        // no cost anywhere: split by count
+        assert_eq!(compute_block_shards(&[0.0; 4], 2), [0, 0, 1, 1]);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use cli::fit_natto::FitNattoArgs;
 use cli::fit_regression::FitRegressionArgs;
 use cli::fit_susie::FitSusieArgs;
 use cli::fit_susie_rss::FitSusieRssArgs;
+use cli::merge::MergeArgs;
 use cli::sim_geno::*;
 use cli::sim_mediation::*;
 use cli::sim_natto::*;
@@ -13,6 +14,7 @@ use cli::sim_sumstat::*;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
+use fqtl_rs::io::results;
 use log::info;
 use serde::Serialize;
 
@@ -70,6 +72,8 @@ enum Commands {
     FitSusieRss(FitSusieRssArgs),
     /// Generic SGVB regression (Gaussian/NB/Poisson likelihoods × mean-field/SuSiE variational)
     FitRegression(FitRegressionArgs),
+    /// Join the shards of a fit run with --shard I/N into the outputs of the whole run
+    Merge(MergeArgs),
     /// Serve these commands to an AI assistant as MCP tools (JSON-RPC on stdin/stdout)
     Mcp(McpArgs),
 }
@@ -80,20 +84,22 @@ enum Commands {
 struct McpArgs {}
 
 impl Commands {
-    /// The output prefix: `{out}.parameters.json` and the command's files;
-    /// none for `mcp`, which writes no files.
-    fn output(&self) -> Option<&str> {
-        match self {
-            Commands::SimGeno(a) => Some(&a.output),
-            Commands::SimSumstat(a) => Some(&a.output),
-            Commands::SimMediation(a) => Some(&a.output),
-            Commands::SimNatto(a) => Some(&a.output),
-            Commands::FitNatto(a) => Some(&a.run.output),
-            Commands::FitSusie(a) => Some(&a.run.output),
-            Commands::FitSusieRss(a) => Some(&a.run.output),
-            Commands::FitRegression(a) => Some(&a.run.output),
-            Commands::Mcp(_) => None,
-        }
+    /// The output prefix: `{out}.parameters.json` and the command's files
+    /// (a shard's own, `{out}.shard-I-of-N`); none for `mcp`, which writes no
+    /// files.
+    fn output(&self) -> Option<String> {
+        Some(match self {
+            Commands::SimGeno(a) => a.output.to_string(),
+            Commands::SimSumstat(a) => a.output.to_string(),
+            Commands::SimMediation(a) => a.output.to_string(),
+            Commands::SimNatto(a) => a.output.to_string(),
+            Commands::FitNatto(a) => a.shard.output(&a.run.output),
+            Commands::FitSusie(a) => a.shard.output(&a.run.output),
+            Commands::FitSusieRss(a) => a.shard.output(&a.run.output),
+            Commands::FitRegression(a) => a.run.output.to_string(),
+            Commands::Merge(a) => a.output.to_string(),
+            Commands::Mcp(_) => return None,
+        })
     }
 
     /// Run the command; returns its summary for the parameters file.
@@ -107,6 +113,7 @@ impl Commands {
             Commands::FitSusie(a) => cli::fit_susie::run(a),
             Commands::FitSusieRss(a) => cli::fit_susie_rss::run(a),
             Commands::FitRegression(a) => cli::fit_regression::run(a),
+            Commands::Merge(a) => cli::merge::run(a),
             Commands::Mcp(_) => mcp::serve().map(|()| serde_json::Value::Null),
         }
     }
@@ -136,9 +143,28 @@ fn main() -> Result<()> {
 
     let started = std::time::Instant::now();
     info!("fqtl {name} {}: started", env!("CARGO_PKG_VERSION"));
-    let summary = command.run()?;
-    if let Some(out) = command.output() {
-        fqtl_rs::io::results::write_parameters(out, &name, args, summary)?;
+    let Some(out) = command.output() else {
+        command.run()?;
+        return Ok(());
+    };
+    // what the run computes, from its inputs as they are when it starts;
+    // a merge writes the merged run's parameters, with the shards' key
+    let run_key = match command {
+        Commands::Merge(_) => None,
+        _ => Some(results::compute_run_key(&name, &args)),
+    };
+    // held until the parameters are written
+    let claim = cli::claim::claim_output(&out)?;
+    let summary = match command.run() {
+        Ok(summary) => summary,
+        Err(e) => {
+            claim.release();
+            return Err(e);
+        }
+    };
+    match run_key {
+        Some(key) => results::write_parameters(&out, &name, &key, args, summary)?,
+        None => results::write_parameters_json(&out, &summary)?,
     }
     info!(
         "fqtl {name}: finished in {:.1}s",
