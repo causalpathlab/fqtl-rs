@@ -1,204 +1,473 @@
-use nalgebra::{DMatrix, DVector, DVectorView};
+use anyhow::{ensure, Result};
+use nalgebra::{DMatrix, DVector};
 use rand::rngs::SmallRng;
-use rand_distr::{Distribution, Normal};
+use rand::RngExt;
+use rand_distr::{Beta, Distribution, Gamma, StandardNormal};
 
-use crate::engine::mcmc::sampler::{elliptical_slice_step, McmcModel, McmcParams};
+use crate::engine::mcmc::sampler::{McmcModel, McmcParams};
 
-use super::prior::ComponentPrior;
-use super::{compute_pip, compute_posterior_mean_beta, SparseResult, SparseSample};
+use super::{summarize_samples, SparseResult, SparseSample};
 
-/// Additional configuration for regression sampler.
-pub struct SparseRegressionParams {
-    /// Whether to Gibbs-sample the residual variance.
-    pub estimate_residual_var: bool,
-    /// Initial (or fixed) residual variance.
-    pub residual_var: f32,
-    /// Whether to Gibbs-sample the effect size prior variance.
-    pub estimate_effect_var: bool,
-}
+/// Shape and rate of the inverse-gamma prior on the effect variance (also in
+/// `fit-susie-rss --prior-var`'s help).
+const EFFECT_VAR_PRIOR: (f32, f32) = (1.0, 0.01);
 
-/// Linear regression sparse model for the MCMC engine: y = X * theta + eps.
+/// SuSiE with a null option and unit residual variance (as the RSS model),
+/// `y = sum_l x_{g_l} b_l + eps`, `eps ~ N(0, I)`, given by its sufficient
+/// statistics `X'X` and `X'y`. Effect `l` is off (`g_l = None`, size 0) with
+/// probability `null_prob`, else on one of the p variables, uniformly, with
+/// size `b_l ~ N(0, effect_var)`.
 ///
-/// ESS for inclusion weights, conjugate Gaussian for effect sizes,
-/// optional Gibbs update of residual variance.
-pub(crate) struct RegressionModel<'a, P: ComponentPrior> {
-    x: &'a DMatrix<f32>,
-    y: &'a DVector<f32>,
-    prior: P,
+/// `null_prob ~ Beta(L, 1)`: about one effect is on a priori, whatever `L`
+/// (`Beta(1, 1)` would put half of them on).
+///
+/// The effect variance has `InvGamma(1, 0.01)`, weak but proper: when every
+/// effect is off it is drawn from its prior, and a vaguer one (such as
+/// `InvGamma(0.01, 0.01)`) gives draws that overflow, shutting real effects
+/// out (Lindley's paradox) and then failing. Its heavy tail,
+/// `P(effect_var > t) ≈ 0.01 / t`, lets it rise from a poor start.
+struct RegressionModel<'a> {
+    xtx: &'a DMatrix<f32>,
+    xty: &'a DVector<f32>,
     num_components: usize,
-    reg: &'a SparseRegressionParams,
-}
-
-/// Internal Gibbs state for regression sampler.
-pub(crate) struct RegressionState {
-    inclusions: Vec<DVector<f32>>,
-    alphas: Vec<Vec<f32>>,
-    betas: Vec<f32>,
-    sigma2_eps: f32,
+    /// start of the effect variance
     effect_var: f32,
-    residual: DVector<f32>,
-    xa_buf: DVector<f32>,
 }
 
-impl<'a, P> McmcModel for RegressionModel<'a, P>
-where
-    P: ComponentPrior<Inclusion = DVector<f32>>,
-{
+struct RegressionState {
+    selected: Vec<Option<usize>>,
+    betas: Vec<f32>,
+    effect_var: f32,
+    null_prob: f32,
+    /// `X' (y - sum_l x_{g_l} b_l)`
+    xtr: DVector<f32>,
+    /// per variable, for the sweep's effect variance: the size's posterior
+    /// variance, and the log prior plus the size-free part of the log
+    /// Bayes factor
+    var: Vec<f32>,
+    base: Vec<f32>,
+    /// selection weights: each variable's, then the null's
+    weights: Vec<f32>,
+}
+
+/// One draw from the options with log weights `log_w` (overwritten); `None`
+/// if the largest is not finite.
+fn sample_log_weights(log_w: &mut [f32], rng: &mut SmallRng) -> Option<usize> {
+    let max = log_w.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !max.is_finite() {
+        return None;
+    }
+    let mut total = 0.0;
+    for w in log_w.iter_mut() {
+        *w = (*w - max).exp();
+        total += *w;
+    }
+    let mut u = rng.random::<f32>() * total;
+    for (j, &w) in log_w.iter().enumerate() {
+        u -= w;
+        if u < 0.0 {
+            return Some(j);
+        }
+    }
+    // rounding left u at or above 0: the last option with weight
+    log_w.iter().rposition(|&w| w > 0.0)
+}
+
+/// `1 / x`, with `x ~ Gamma(shape, 1 / rate)`.
+fn sample_inv_gamma((shape, rate): (f32, f32), rng: &mut SmallRng) -> f32 {
+    let gamma = Gamma::new(shape as f64, 1.0 / rate as f64).expect("shape and rate are positive");
+    (1.0 / gamma.sample(rng)) as f32
+}
+
+/// Inverse-gamma conditional (shape, rate) of the effect variance given the
+/// sizes of the effects that are on.
+fn effect_var_conditional(selected: &[Option<usize>], betas: &[f32]) -> (f32, f32) {
+    let (a0, b0) = EFFECT_VAR_PRIOR;
+    let (count, ss) = selected
+        .iter()
+        .zip(betas)
+        .filter(|(g, _)| g.is_some())
+        .fold((0.0, 0.0), |(k, ss), (_, &b)| (k + 1.0, ss + b * b));
+    (a0 + count / 2.0, b0 + ss / 2.0)
+}
+
+/// Beta conditional of `null_prob`, prior `Beta(L, 1)`, given the effects
+/// that are on.
+fn null_prob_conditional(selected: &[Option<usize>]) -> (f32, f32) {
+    let num_on = selected.iter().flatten().count();
+    ((2 * selected.len() - num_on) as f32, 1.0 + num_on as f32)
+}
+
+/// Unnormalized log conditional of an effect's variable, its size integrated
+/// out, from `xtr = X' r` with `r` the residual without that effect: one
+/// weight per variable, then the null's.
+fn selection_log_weights(
+    var: &[f32],
+    base: &[f32],
+    null_prob: f32,
+    xtr: &DVector<f32>,
+    out: &mut [f32],
+) {
+    let (on, off) = out.split_at_mut(var.len());
+    for (j, w) in on.iter_mut().enumerate() {
+        *w = base[j] + 0.5 * xtr[j] * xtr[j] * var[j];
+    }
+    off[0] = null_prob.ln();
+}
+
+impl RegressionModel<'_> {
+    /// Each variable's size posterior variance and the size-free part of its
+    /// log weight, for effect variance `tau`.
+    fn effect_constants(&self, tau: f32, null_prob: f32, var: &mut [f32], base: &mut [f32]) {
+        let log_on = ((1.0 - null_prob) / var.len() as f32).ln();
+        for (j, (v, c)) in var.iter_mut().zip(base.iter_mut()).enumerate() {
+            *v = 1.0 / (self.xtx[(j, j)] + 1.0 / tau);
+            *c = log_on + 0.5 * (*v / tau).ln();
+        }
+    }
+
+    /// `xtr -= X'X[:, j] b` for an effect that is on.
+    fn shift(&self, xtr: &mut DVector<f32>, effect: Option<usize>, b: f32) {
+        if let Some(j) = effect {
+            xtr.axpy(-b, &self.xtx.column(j), 1.0);
+        }
+    }
+}
+
+impl McmcModel for RegressionModel<'_> {
     type State = RegressionState;
     type Sample = SparseSample;
     type Result = SparseResult;
 
-    fn init(&self, rng: &mut SmallRng) -> RegressionState {
-        let p = self.x.ncols();
-        let n = self.x.nrows();
-        let inclusions: Vec<DVector<f32>> = (0..self.num_components)
-            .map(|_| self.prior.draw_inclusion(p, rng))
-            .collect();
-        let alphas: Vec<Vec<f32>> = inclusions
-            .iter()
-            .map(|inc| self.prior.to_alpha(inc))
-            .collect();
+    fn init(&self, _rng: &mut SmallRng) -> RegressionState {
+        let p = self.xty.len();
         RegressionState {
-            inclusions,
-            alphas,
-            betas: vec![0.0f32; self.num_components],
-            sigma2_eps: self.reg.residual_var,
-            effect_var: self.prior.effect_var(),
-            residual: self.y.clone(),
-            xa_buf: DVector::from_element(n, 0.0f32),
+            selected: vec![None; self.num_components],
+            betas: vec![0.0; self.num_components],
+            effect_var: self.effect_var,
+            null_prob: 0.5,
+            xtr: self.xty.clone(),
+            var: vec![0.0; p],
+            base: vec![0.0; p],
+            weights: vec![0.0; p + 1],
         }
     }
 
+    /// Each effect in turn: its variable (or none) from the posterior with
+    /// its size integrated out, then its size given the variable. Then the
+    /// null probability and the effect variance.
     fn sweep(&self, state: &mut RegressionState, rng: &mut SmallRng) {
-        let p = self.x.ncols();
-        let n = self.x.nrows();
+        let p = self.xty.len();
+        // X'r afresh, so rounding does not build up over the sweeps
+        state.xtr.copy_from(self.xty);
+        for (&g, &b) in state.selected.iter().zip(&state.betas) {
+            self.shift(&mut state.xtr, g, b);
+        }
+        self.effect_constants(
+            state.effect_var,
+            state.null_prob,
+            &mut state.var,
+            &mut state.base,
+        );
 
-        ////////////////////////////////////
-        // ESS update of inclusion params //
-        ////////////////////////////////////
         for l in 0..self.num_components {
-            let beta_l = state.betas[l];
-            update_residual(&mut state.residual, self.x, &state.alphas[l], beta_l);
-
-            let r_l = state.residual.clone();
-            let s2 = state.sigma2_eps;
-            let lnpdf_inc = |inc: &DVector<f32>| -> f32 {
-                let a = self.prior.to_alpha(inc);
-                let alpha_view = DVectorView::from_slice(&a, a.len());
-                let xa = self.x * alpha_view;
-                let predicted = &xa * beta_l;
-                let diff = &r_l - &predicted;
-                -0.5 * diff.dot(&diff) / s2
-            };
-
-            let cur_ll = lnpdf_inc(&state.inclusions[l]);
-            let prior_sample = self.prior.draw_inclusion(p, rng);
-            let (new_inc, _) =
-                elliptical_slice_step(&state.inclusions[l], &prior_sample, &lnpdf_inc, cur_ll, rng);
-
-            state.inclusions[l] = new_inc;
-            state.alphas[l] = self.prior.to_alpha(&state.inclusions[l]);
-            update_residual(&mut state.residual, self.x, &state.alphas[l], -beta_l);
+            // X'r without effect l
+            self.shift(&mut state.xtr, state.selected[l], -state.betas[l]);
+            selection_log_weights(
+                &state.var,
+                &state.base,
+                state.null_prob,
+                &state.xtr,
+                &mut state.weights,
+            );
+            match sample_log_weights(&mut state.weights, rng) {
+                Some(j) if j < p => {
+                    let var = state.var[j];
+                    let z: f32 = StandardNormal.sample(rng);
+                    state.selected[l] = Some(j);
+                    state.betas[l] = var * state.xtr[j] + var.sqrt() * z;
+                }
+                // the null (weights are finite for finite input: checked on entry)
+                _ => {
+                    state.selected[l] = None;
+                    state.betas[l] = 0.0;
+                }
+            }
+            self.shift(&mut state.xtr, state.selected[l], state.betas[l]);
         }
 
-        ///////////////////////////////////////
-        // Conjugate Gaussian update of beta //
-        ///////////////////////////////////////
-        let effect_var = state.effect_var;
-        for l in 0..self.num_components {
-            let old_beta = state.betas[l];
-
-            let alpha_view = DVectorView::from_slice(&state.alphas[l], p);
-            state.xa_buf.gemv(1.0, self.x, &alpha_view, 0.0);
-
-            state.residual.axpy(old_beta, &state.xa_buf, 1.0);
-
-            let ztz = state.xa_buf.dot(&state.xa_buf);
-            let ztr = state.xa_buf.dot(&state.residual);
-
-            let sigma2_post = 1.0 / (ztz / state.sigma2_eps + 1.0 / effect_var);
-            let mu_post = sigma2_post * ztr / state.sigma2_eps;
-
-            let normal = Normal::new(mu_post, sigma2_post.sqrt()).unwrap();
-            let new_beta: f32 = normal.sample(rng);
-            state.betas[l] = new_beta;
-
-            state.residual.axpy(-new_beta, &state.xa_buf, 1.0);
-        }
-
-        /////////////////////////////////////////////
-        // Conjugate InvGamma update of sigma2_eps //
-        /////////////////////////////////////////////
-        if self.reg.estimate_residual_var {
-            let rss = state.residual.dot(&state.residual);
-            let a_post = 0.01 + n as f32 / 2.0;
-            let b_post = 0.01 + rss / 2.0;
-            let gamma = rand_distr::Gamma::new(a_post as f64, (1.0 / b_post) as f64).unwrap();
-            state.sigma2_eps = 1.0 / gamma.sample(rng) as f32;
-        }
-
-        /////////////////////////////////////////////
-        // Conjugate InvGamma update of effect_var //
-        /////////////////////////////////////////////
-        // beta_l ~ N(0, effect_var), so effect_var | betas ~ InvGamma
-        if self.reg.estimate_effect_var {
-            let l = self.num_components;
-            let ss: f32 = state.betas.iter().map(|&b| b * b).sum();
-            let a_post = 0.01 + l as f32 / 2.0;
-            let b_post = 0.01 + ss / 2.0;
-            let gamma = rand_distr::Gamma::new(a_post as f64, (1.0 / b_post) as f64).unwrap();
-            state.effect_var = 1.0 / gamma.sample(rng) as f32;
-        }
+        let (a, b) = null_prob_conditional(&state.selected);
+        let beta = Beta::new(a as f64, b as f64).expect("positive");
+        state.null_prob = beta.sample(rng) as f32;
+        let post = effect_var_conditional(&state.selected, &state.betas);
+        state.effect_var = sample_inv_gamma(post, rng);
     }
 
     fn collect(&self, state: &RegressionState) -> SparseSample {
         SparseSample {
-            alphas: state.alphas.clone(),
+            selected: state.selected.clone(),
             betas: state.betas.clone(),
-            sigma2_eps: state.sigma2_eps,
         }
     }
 
     fn summarize(&self, samples: Vec<SparseSample>) -> SparseResult {
-        let p = self.x.ncols();
-        let t = samples.len() as f32;
-        let pip = compute_pip(&samples, p);
-        let posterior_mean_beta = compute_posterior_mean_beta(&samples, p);
-        let sigma2_eps_mean = samples.iter().map(|s| s.sigma2_eps).sum::<f32>() / t;
-        SparseResult {
-            samples,
-            pip,
-            posterior_mean_beta,
-            sigma2_eps_mean,
-        }
+        summarize_samples(samples, self.xty.len())
     }
 }
 
-/// Convenience wrapper around [`RegressionModel`] + [`run_mcmc`].
-pub fn fit_sparse_regression_mcmc<P>(
-    x: &DMatrix<f32>,
-    y: &DVector<f32>,
-    prior: &P,
+/// SuSiE by Gibbs sampling, from `X'X` (p × p) and `X'y` with unit residual
+/// variance: `num_components` effects, effect variance sampled from
+/// `effect_var` on.
+pub fn fit_sparse_regression_mcmc(
+    xtx: &DMatrix<f32>,
+    xty: &DVector<f32>,
     config: &McmcParams,
     num_components: usize,
-    reg: &SparseRegressionParams,
-) -> SparseResult
-where
-    P: ComponentPrior<Inclusion = DVector<f32>>,
-{
+    effect_var: f32,
+) -> Result<SparseResult> {
+    let p = xty.len();
+    ensure!(
+        xtx.shape() == (p, p),
+        "X'X is {:?}, X'y has {p} rows",
+        xtx.shape()
+    );
+    ensure!(
+        xtx.iter().chain(xty.iter()).all(|v| v.is_finite()),
+        "X'X or X'y is not finite"
+    );
+    ensure!(
+        effect_var > 0.0,
+        "effect variance {effect_var} is not positive"
+    );
     let model = RegressionModel {
-        x,
-        y,
-        prior: prior.clone(),
+        xtx,
+        xty,
         num_components,
-        reg,
+        effect_var,
     };
-    crate::engine::mcmc::sampler::run_mcmc(&model, config)
+    Ok(crate::engine::mcmc::sampler::run_mcmc(&model, config))
 }
 
-/// residual += X * alpha * beta (sign via beta: pass -beta to subtract)
-fn update_residual(residual: &mut DVector<f32>, x: &DMatrix<f32>, alpha: &[f32], beta: f32) {
-    let alpha_view = DVectorView::from_slice(alpha, alpha.len());
-    let xa = x * alpha_view;
-    residual.axpy(beta, &xa, 1.0);
+/// The sampler is checked through its kernel, not long chains:
+///
+/// - **Detailed balance.** Each step redraws one block `v` of the state from
+///   `q(v | rest)`. It is reversible with respect to the posterior `pi` iff
+///   `pi(v, rest) q(v' | rest) = pi(v', rest) q(v | rest)` for all `v, v'`,
+///   i.e. iff `log pi(v, rest) - log q(v | rest)` is the same for every `v`.
+///   The tests compute `pi` independently, as the model's joint density on
+///   `X` and `y`, and check that for each step.
+/// - **Ergodicity.** Every variable and the null keep a finite log weight from
+///   any state, however extreme, and the size, Beta and inverse-gamma
+///   conditionals have positive densities everywhere: any state is reachable
+///   in one sweep, so the chain is irreducible and aperiodic.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+
+    struct State {
+        selected: Vec<Option<usize>>,
+        betas: Vec<f64>,
+        tau: f64,
+        null_prob: f64,
+    }
+
+    fn start() -> State {
+        State {
+            selected: vec![Some(1), None, Some(2)],
+            betas: vec![0.7, 0.0, 0.9],
+            tau: 0.8,
+            null_prob: 0.4,
+        }
+    }
+
+    /// `x` and `y`, and their `X'X` and `X'y`
+    fn data() -> (DMatrix<f32>, DVector<f32>, DMatrix<f32>, DVector<f32>) {
+        let (n, p) = (12, 4);
+        // fixed, irregular values: no RNG in the test
+        let x = DMatrix::from_fn(n, p, |i, j| (((i * 7 + j * 13) % 11) as f32 - 5.0) / 4.0);
+        let y = DVector::from_fn(n, |i, _| 0.8 * x[(i, 2)] + ((i * 5) % 7) as f32 / 7.0 - 0.4);
+        let (xtx, xty) = (x.transpose() * &x, x.transpose() * &y);
+        (x, y, xtx, xty)
+    }
+
+    fn model<'a>(xtx: &'a DMatrix<f32>, xty: &'a DVector<f32>) -> RegressionModel<'a> {
+        RegressionModel {
+            xtx,
+            xty,
+            num_components: 3,
+            effect_var: 1.0,
+        }
+    }
+
+    /// `y - sum x_{g_l} b_l` over the effects, skipping effect `skip`
+    fn residual(
+        x: &DMatrix<f32>,
+        y: &DVector<f32>,
+        s: &State,
+        skip: Option<usize>,
+    ) -> DVector<f64> {
+        let mut r = y.map(|v| v as f64);
+        for (l, (g, &b)) in s.selected.iter().zip(&s.betas).enumerate() {
+            if let (Some(j), false) = (*g, Some(l) == skip) {
+                r -= x.column(j).map(|v| v as f64) * b;
+            }
+        }
+        r
+    }
+
+    fn log_inv_gamma(v: f64, (shape, rate): (f32, f32)) -> f64 {
+        -(shape as f64 + 1.0) * v.ln() - rate as f64 / v
+    }
+
+    fn log_normal(v: f64, mean: f64, var: f64) -> f64 {
+        -0.5 * var.ln() - (v - mean).powi(2) / (2.0 * var)
+    }
+
+    /// log of the model's joint density, up to a constant: the likelihood,
+    /// the sizes' and selections' priors, `null_prob ~ Beta(L, 1)` and
+    /// `effect_var ~ InvGamma(1, 0.01)`.
+    fn log_joint(x: &DMatrix<f32>, y: &DVector<f32>, s: &State) -> f64 {
+        let (p, num_components) = (x.ncols() as f64, s.selected.len() as f64);
+        let mut lp = -0.5 * residual(x, y, s, None).norm_squared();
+        for (g, &b) in s.selected.iter().zip(&s.betas) {
+            lp += match g {
+                Some(_) => ((1.0 - s.null_prob) / p).ln() + log_normal(b, 0.0, s.tau),
+                None => s.null_prob.ln(),
+            };
+        }
+        lp + (num_components - 1.0) * s.null_prob.ln() + log_inv_gamma(s.tau, (1.0, 0.01))
+    }
+
+    /// Asserts that `log pi - log q` is the same at every value listed.
+    fn assert_constant(values: &[f64]) {
+        for v in values {
+            assert!((v - values[0]).abs() < 1e-3, "log pi - log q: {values:?}");
+        }
+    }
+
+    #[test]
+    fn effect_step_satisfies_detailed_balance() {
+        let (x, y, xtx, xty) = data();
+        let m = model(&xtx, &xty);
+        let (s, l, p) = (start(), 0, x.ncols());
+        // the code's conditional for effect l given the rest
+        let xtr = (x.transpose() * residual(&x, &y, &s, Some(l)).map(|v| v as f32))
+            .column(0)
+            .into_owned();
+        let (mut var, mut base, mut log_w) = (vec![0.0; p], vec![0.0; p], vec![0.0; p + 1]);
+        m.effect_constants(s.tau as f32, s.null_prob as f32, &mut var, &mut base);
+        selection_log_weights(&var, &base, s.null_prob as f32, &xtr, &mut log_w);
+        let log_norm = crate::stats::log_sum_exp(&log_w) as f64;
+
+        let moves = [(Some(0), 0.2), (Some(2), -1.1), (Some(3), 0.9), (None, 0.0)];
+        let gaps: Vec<f64> = moves
+            .iter()
+            .map(|&(g, b)| {
+                let mut t = start();
+                (t.selected[l], t.betas[l]) = (g, b);
+                let log_q = match g {
+                    Some(j) => {
+                        let (mean, v) = (var[j] * xtr[j], var[j]);
+                        log_w[j] as f64 - log_norm + log_normal(b, mean as f64, v as f64)
+                    }
+                    None => log_w[p] as f64 - log_norm,
+                };
+                log_joint(&x, &y, &t) - log_q
+            })
+            .collect();
+        assert_constant(&gaps);
+    }
+
+    #[test]
+    fn null_prob_step_satisfies_detailed_balance() {
+        let (x, y, ..) = data();
+        let (a, b) = null_prob_conditional(&start().selected);
+        let gaps: Vec<f64> = [0.05, 0.4, 0.9]
+            .iter()
+            .map(|&v: &f64| {
+                let log_q = (a as f64 - 1.0) * v.ln() + (b as f64 - 1.0) * (1.0 - v).ln();
+                log_joint(
+                    &x,
+                    &y,
+                    &State {
+                        null_prob: v,
+                        ..start()
+                    },
+                ) - log_q
+            })
+            .collect();
+        assert_constant(&gaps);
+    }
+
+    #[test]
+    fn effect_var_step_satisfies_detailed_balance() {
+        let (x, y, ..) = data();
+        let s = start();
+        let betas: Vec<f32> = s.betas.iter().map(|&b| b as f32).collect();
+        let post = effect_var_conditional(&s.selected, &betas);
+        let gaps: Vec<f64> = [0.05, 0.8, 7.0]
+            .iter()
+            .map(|&v| log_joint(&x, &y, &State { tau: v, ..start() }) - log_inv_gamma(v, post))
+            .collect();
+        assert_constant(&gaps);
+    }
+
+    #[test]
+    fn a_sweep_keeps_x_r_in_step_with_the_effects() {
+        let (x, y, xtx, xty) = data();
+        let m = model(&xtx, &xty);
+        let mut rng = SmallRng::seed_from_u64(1);
+        let mut state = m.init(&mut rng);
+        let mut num_on = 0;
+        for _ in 0..20 {
+            m.sweep(&mut state, &mut rng);
+            let mut r = y.clone();
+            for (g, &b) in state.selected.iter().zip(&state.betas) {
+                if let Some(j) = *g {
+                    r -= x.column(j) * b;
+                    num_on += 1;
+                }
+            }
+            let xtr = x.transpose() * r;
+            assert!((xtr - &state.xtr).amax() < 1e-4);
+        }
+        assert!(num_on > 0, "no effect was ever on");
+    }
+
+    #[test]
+    fn every_option_stays_reachable_from_extreme_states() {
+        let (_, _, xtx, xty) = data();
+        let m = model(&xtx, &xty);
+        let p = xty.len();
+        let (mut var, mut base, mut log_w) = (vec![0.0; p], vec![0.0; p], vec![0.0; p + 1]);
+        for tau in [1e-6, 1e6] {
+            for null_prob in [1e-6, 0.5, 1.0 - 1e-6] {
+                m.effect_constants(tau, null_prob, &mut var, &mut base);
+                selection_log_weights(&var, &base, null_prob, &xty, &mut log_w);
+                assert!(log_w.iter().all(|w| w.is_finite()), "{log_w:?}");
+                assert!(var.iter().all(|&v| v > 0.0 && v.is_finite()));
+            }
+        }
+        // Beta and inverse-gamma parameters stay positive, all effects on or off
+        for selected in [vec![None; 3], vec![Some(0); 3]] {
+            let (a, b) = null_prob_conditional(&selected);
+            assert!(a > 0.0 && b > 0.0);
+            let (shape, rate) = effect_var_conditional(&selected, &[0.0, 1e3, 0.0]);
+            assert!(shape > 0.0 && rate > 0.0 && rate.is_finite());
+        }
+    }
+
+    #[test]
+    fn non_finite_input_is_an_error() {
+        let (_, _, xtx, mut xty) = data();
+        xty[1] = f32::NAN;
+        let config = McmcParams {
+            num_samples: 1,
+            warmup: 0,
+            thin: 1,
+            seed: 0,
+        };
+        assert!(fit_sparse_regression_mcmc(&xtx, &xty, &config, 2, 1.0).is_err());
+    }
 }

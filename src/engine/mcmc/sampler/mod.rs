@@ -1,11 +1,7 @@
-//! MCMC engine: sampling primitives and generic runner.
+//! MCMC engine: the generic runner a model plugs into.
 
-mod elliptical_slice;
 mod model;
 mod runner;
-pub mod traits;
 
-pub use elliptical_slice::elliptical_slice_step;
 pub use model::McmcModel;
 pub use runner::{run_mcmc, McmcParams};
-pub use traits::EssParam;

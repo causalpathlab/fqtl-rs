@@ -27,7 +27,8 @@ use super::common::{
 pub enum RssAlgorithm {
     /// Coordinate ascent (IBSS), as susieR's susie_rss
     Cavi,
-    /// Elliptical slice sampling (not with --prs)
+    /// Gibbs sampling of SuSiE's model, each effect on one variant or off,
+    /// with the share of effects off sampled too (not with --prs)
     Mcmc,
 }
 
@@ -154,14 +155,6 @@ pub struct FitSusieRssArgs {
         help = "Thinning interval (collect every N-th sweep)"
     )]
     pub thin: usize,
-
-    #[arg(
-        long,
-        default_value_t = 1.0,
-        help_heading = "MCMC",
-        help = "Prior variance on inclusion logits (sets the ESS step size)"
-    )]
-    pub logit_var: f32,
 
     #[command(flatten)]
     pub rng: SeedArgs,
@@ -306,7 +299,7 @@ fn fit_cavi(
     Ok((results, extra_params))
 }
 
-/// MCMC (elliptical slice sampling) on the RSS likelihood.
+/// MCMC (Gibbs sampling of SuSiE's model) on the RSS likelihood.
 fn fit_mcmc(
     args: &FitSusieRssArgs,
     input: &SumstatInput,
@@ -314,14 +307,13 @@ fn fit_mcmc(
     prior_var: f32,
 ) -> Result<(BlockResults, serde_json::Value)> {
     info!(
-        "MCMC: L={}, logit_var={}, num_mcmc_samples={}, warmup={}, thin={}",
-        run.num_components, args.logit_var, args.num_mcmc_samples, args.warmup, args.thin,
+        "MCMC: L={}, num_mcmc_samples={}, warmup={}, thin={}",
+        run.num_components, args.num_mcmc_samples, args.warmup, args.thin,
     );
 
     let fitter = McmcSampler::new(McmcFitParams {
         num_components: run.num_components,
         prior_var,
-        logit_var: args.logit_var,
         num_samples: args.num_mcmc_samples,
         warmup: args.warmup,
         thin: args.thin,
@@ -332,7 +324,6 @@ fn fit_mcmc(
     let extra_params = serde_json::json!({
         "command": "fit-susie-rss",
         "algorithm": "mcmc",
-        "logit_var": args.logit_var,
         "num_mcmc_samples": args.num_mcmc_samples,
         "warmup": args.warmup,
         "thin": args.thin,
