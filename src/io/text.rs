@@ -11,6 +11,7 @@ use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter};
+use std::num::NonZero;
 use std::path::Path;
 
 #[cfg(test)]
@@ -277,19 +278,6 @@ pub fn open_buf_reader(input_file: &str) -> anyhow::Result<Box<dyn BufRead>> {
 // First-line inspection of a table //
 ////////////////////////////////////
 
-/// Open a BGZF writer with htslib thread pool for parallel compression.
-pub fn open_bgzf_writer(
-    path: &str,
-    tpool: Option<&rust_htslib::tpool::ThreadPool>,
-) -> anyhow::Result<rust_htslib::bgzf::Writer> {
-    let mut writer =
-        rust_htslib::bgzf::Writer::from_path(path).with_context(|| format!("creating {path}"))?;
-    if let Some(tp) = tpool {
-        writer.set_thread_pool(tp)?;
-    }
-    Ok(writer)
-}
-
 ///
 /// Open a file for writing, and return a buffered writer
 /// * `output_file` - file name--either gzipped or not
@@ -311,6 +299,19 @@ pub fn open_buf_writer(output_file: &str) -> anyhow::Result<Box<dyn std::io::Wri
         )))),
         _ => Ok(Box::new(BufWriter::new(file))),
     }
+}
+
+/// A BGZF file being written (gzip blocks that `bgzip`/`tabix` read),
+/// compressed on worker threads. Call `finish` to see the last write's
+/// error; dropping it finishes silently.
+pub type BgzfWriter = noodles_bgzf::io::MultithreadedWriter<File>;
+
+/// Create a BGZF file at `path`, compressed on as many threads as the
+/// current rayon pool has.
+pub fn open_bgzf_writer(path: &str) -> anyhow::Result<BgzfWriter> {
+    let file = File::create(path).with_context(|| format!("creating {path}"))?;
+    let workers = NonZero::new(rayon::current_num_threads()).unwrap_or(NonZero::<usize>::MIN);
+    Ok(BgzfWriter::with_worker_count(workers, file))
 }
 
 /// Ensure the parent directory of an output path/prefix exists.

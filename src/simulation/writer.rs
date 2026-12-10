@@ -3,7 +3,6 @@
 use anyhow::Result;
 use log::info;
 use nalgebra::DMatrix;
-use rust_htslib::tpool::ThreadPool;
 use std::io::Write;
 
 use crate::io::text::{open_bgzf_writer, open_buf_writer};
@@ -18,7 +17,6 @@ pub fn write_ground_truth(
     snp_ids: &[Box<str>],
     chromosomes: &[Box<str>],
     positions: &[u64],
-    tpool: Option<&ThreadPool>,
 ) -> Result<()> {
     // Collect all records, then sort by position for tabix compatibility
     struct GtRecord {
@@ -71,7 +69,7 @@ pub fn write_ground_truth(
     // Sort by position for tabix compatibility
     records.sort_by_key(|r| positions[r.global_idx]);
 
-    let mut writer = open_bgzf_writer(path, tpool)?;
+    let mut writer = open_bgzf_writer(path)?;
     writeln!(
         writer,
         "#chr\tstart\tend\tsnp_id\tblock_idx\teffect_type\ttrait_idx\teffect_size"
@@ -93,7 +91,7 @@ pub fn write_ground_truth(
         )?;
     }
 
-    writer.flush()?;
+    writer.finish()?;
     info!("Wrote ground truth to {}", path);
     Ok(())
 }
@@ -138,7 +136,6 @@ pub fn write_mediation_ground_truth(
     snp_ids: &[Box<str>],
     chromosomes: &[Box<str>],
     positions: &[u64],
-    tpool: Option<&ThreadPool>,
 ) -> Result<()> {
     use crate::simulation::GeneRole;
 
@@ -173,7 +170,7 @@ pub fn write_mediation_ground_truth(
     // Sort by position for tabix compatibility
     records.sort_by_key(|r| (positions[r.snp_idx], r.gene_idx));
 
-    let mut writer = open_bgzf_writer(path, tpool)?;
+    let mut writer = open_bgzf_writer(path)?;
     writeln!(
         writer,
         "#chr\tstart\tend\tsnp_id\tgene_idx\tgene_id\trole\tis_observed\talpha\tbeta\ttheta"
@@ -198,7 +195,7 @@ pub fn write_mediation_ground_truth(
         )?;
     }
 
-    writer.flush()?;
+    writer.finish()?;
     info!("Wrote mediation ground truth to {}", path);
     Ok(())
 }
@@ -217,11 +214,7 @@ pub struct GeneTableInput<'a> {
 ///
 /// `num_cis_snps` should be precomputed per gene (one entry per effect) to
 /// avoid an O(G×M) scan inside the writer.
-pub fn write_gene_table(
-    path: &str,
-    input: &GeneTableInput,
-    tpool: Option<&ThreadPool>,
-) -> Result<()> {
+pub fn write_gene_table(path: &str, input: &GeneTableInput) -> Result<()> {
     let GeneTableInput {
         effects,
         gene_ids,
@@ -230,7 +223,7 @@ pub fn write_gene_table(
         gene_tss,
         num_cis_snps,
     } = input;
-    let mut writer = open_bgzf_writer(path, tpool)?;
+    let mut writer = open_bgzf_writer(path)?;
     writeln!(
         writer,
         "#chr\ttss\tgene_idx\tgene_id\tgene_name\trole\tis_observed\tbeta\tnum_cis_snps\tnum_eqtl_snps"
@@ -256,7 +249,7 @@ pub fn write_gene_table(
         )?;
     }
 
-    writer.flush()?;
+    writer.finish()?;
     info!("Wrote gene table ({} genes) to {}", effects.len(), path);
     Ok(())
 }

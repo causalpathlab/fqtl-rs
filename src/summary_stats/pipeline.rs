@@ -14,7 +14,6 @@ use anyhow::{ensure, Result};
 use log::info;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
-use rust_htslib::tpool::ThreadPool;
 
 use crate::io::plink::BedReader;
 
@@ -750,21 +749,18 @@ pub fn write_fine_mapping(
             .all(|(_, r)| r.extra.len() == extra_columns.len()),
         "each result needs one matrix per extra column {extra_columns:?}"
     );
-    let tpool = ThreadPool::new(rayon::current_num_threads().max(1) as u32)?;
     write_variant_results(
         &output_path(out, RESULTS_FILE),
         &["trait"],
         extra_columns,
         &variant_rows(results, blocks, trait_names),
         geno,
-        &tpool,
     )?;
     write_credible_sets(
         &output_path(out, CREDIBLE_SETS_FILE),
         &["trait"],
         &credible_set_rows(results, blocks, trait_names),
         geno,
-        &tpool,
     )
 }
 

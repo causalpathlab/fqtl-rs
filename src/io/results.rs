@@ -1,7 +1,6 @@
 use crate::io::text::{open_bgzf_writer, open_buf_reader};
 use anyhow::{bail, ensure, Context, Result};
 use log::{info, warn};
-use rust_htslib::tpool::ThreadPool;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -116,11 +115,10 @@ pub fn write_variant_results(
     extra_columns: &[&str],
     rows: &[VariantRow],
     geno: &GenotypeMatrix,
-    tpool: &ThreadPool,
 ) -> Result<()> {
     info!("Writing results to {}", out_file);
 
-    let mut writer = open_bgzf_writer(out_file, Some(tpool))?;
+    let mut writer = open_bgzf_writer(out_file)?;
 
     write!(writer, "#chr\tstart\tend\tsnp_id")?;
     for col in label_columns {
@@ -160,7 +158,7 @@ pub fn write_variant_results(
         writeln!(writer)?;
     }
 
-    writer.flush()?;
+    writer.finish()?;
     info!("Results written: {}", out_file);
     Ok(())
 }
@@ -174,9 +172,8 @@ pub fn write_credible_sets(
     label_columns: &[&str],
     rows: &[CredibleSetRow],
     geno: &GenotypeMatrix,
-    tpool: &ThreadPool,
 ) -> Result<()> {
-    let mut writer = open_bgzf_writer(out_file, Some(tpool))?;
+    let mut writer = open_bgzf_writer(out_file)?;
     for col in label_columns {
         write!(writer, "{}\t", col)?;
     }
@@ -195,7 +192,7 @@ pub fn write_credible_sets(
             row.cum_alpha,
         )?;
     }
-    writer.flush()?;
+    writer.finish()?;
     info!("Credible sets written: {}", out_file);
     Ok(())
 }
@@ -331,11 +328,7 @@ fn collect_input_files(value: &serde_json::Value, inputs: &mut Vec<serde_json::V
 /// order of a `block` column) into `output`, rows in block order: each
 /// block's rows as one input holds them. The headers must agree, and a block
 /// may be in one input only. Returns the number of rows written.
-pub fn merge_tables_by_block(
-    inputs: &[String],
-    output: &str,
-    tpool: Option<&ThreadPool>,
-) -> Result<usize> {
+pub fn merge_tables_by_block(inputs: &[String], output: &str) -> Result<usize> {
     ensure!(!inputs.is_empty(), "no tables to merge into {output}");
     let mut readers = Vec::with_capacity(inputs.len());
     let mut header: Option<String> = None;
@@ -381,7 +374,7 @@ pub fn merge_tables_by_block(
         heads.push(next_row(i, reader)?);
     }
 
-    let mut writer = open_bgzf_writer(output, tpool)?;
+    let mut writer = open_bgzf_writer(output)?;
     writer.write_all(header.as_bytes())?;
     let mut rows = 0usize;
     // the block written last and the input it came from
@@ -420,7 +413,7 @@ pub fn merge_tables_by_block(
             }
         }
     }
-    writer.flush()?;
+    writer.finish()?;
     info!("Merged {} tables into {output}: {rows} rows", inputs.len());
     Ok(rows)
 }
@@ -528,8 +521,7 @@ mod tests {
         write_gz(&p("a.gz"), "x\tblock\nr0\t0\nr0b\t0\nr3\t3\n");
         write_gz(&p("b.gz"), "x\tblock\nr1\t1\nr2\t2\nr4\t4\n");
         write_gz(&p("c.gz"), "x\tblock\n");
-        let rows =
-            merge_tables_by_block(&[p("a.gz"), p("b.gz"), p("c.gz")], &p("m.gz"), None).unwrap();
+        let rows = merge_tables_by_block(&[p("a.gz"), p("b.gz"), p("c.gz")], &p("m.gz")).unwrap();
         assert_eq!(rows, 6);
         assert_eq!(
             read_gz(&p("m.gz")),
@@ -547,7 +539,7 @@ mod tests {
         write_gz(&p("d.gz"), "x\tblock\nr3\t3\nr2\t2\n");
         let merge = |inputs: &[&str]| {
             let inputs: Vec<String> = inputs.iter().map(|f| p(f)).collect();
-            merge_tables_by_block(&inputs, &p("m.gz"), None)
+            merge_tables_by_block(&inputs, &p("m.gz"))
                 .unwrap_err()
                 .to_string()
         };

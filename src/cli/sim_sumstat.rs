@@ -6,7 +6,6 @@ use log::info;
 use nalgebra::DMatrix;
 use rand::SeedableRng;
 use rayon::prelude::*;
-use rust_htslib::tpool::ThreadPool;
 use serde::Serialize;
 
 use fqtl_rs::io::plink::BedReader;
@@ -171,9 +170,7 @@ const SEED_EFFECTS: u64 = 300;
 pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<serde_json::Value> {
     mkdir_parent(&args.output)?;
 
-    // Create htslib thread pool for parallel BGZF compression
-    let num_threads = rayon::current_num_threads().max(1) as u32;
-    let tpool = ThreadPool::new(num_threads)?;
+    let num_threads = rayon::current_num_threads();
     info!("Using {} threads", num_threads);
 
     // ── Step 1: Read genotypes ───────────────────────────────────────────
@@ -219,7 +216,7 @@ pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<serde_json::Value> {
 
     // Write LD blocks
     let blocks_file = format!("{}.ld_blocks.bed.gz", args.output);
-    write_ld_blocks(&blocks_file, &blocks, Some(&tpool))?;
+    write_ld_blocks(&blocks_file, &blocks)?;
 
     // ── Step 3: Pass 1 — Build phenotypes ────────────────────────────────
     // Select causal blocks: pick num_causal_blocks blocks at random
@@ -402,7 +399,6 @@ pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<serde_json::Value> {
         &geno.snp_ids,
         &geno.chromosomes,
         &geno.positions,
-        Some(&tpool),
     )?;
 
     // Write confounders (if any)
@@ -423,7 +419,6 @@ pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<serde_json::Value> {
         allele1: &geno.allele1,
         allele2: &geno.allele2,
         num_individuals: n,
-        tpool: Some(&tpool),
     })?;
 
     let ld_score_file = format!("{}.ld_scores.bed.gz", args.output);
@@ -432,13 +427,12 @@ pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<serde_json::Value> {
         &geno.snp_ids,
         &geno.chromosomes,
         &geno.positions,
-        Some(&tpool),
     )?;
 
     let yty_diag = compute_yty_diagonal(&phenotypes);
 
     // Process blocks in batches: parallel compute, sequential write
-    let batch_size = num_threads as usize * 2;
+    let batch_size = num_threads * 2;
     for batch_start in (0..num_blocks).step_by(batch_size) {
         let batch_end = (batch_start + batch_size).min(num_blocks);
         let batch_indices: Vec<usize> = (batch_start..batch_end).collect();
