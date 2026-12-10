@@ -1,0 +1,322 @@
+use super::*;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+/// A writer the test can read back: every line the server sends.
+#[derive(Clone, Default)]
+struct Sink(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sink {
+    fn messages(&self) -> Vec<Value> {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+fn new_server() -> (Arc<Server>, Sink) {
+    let sink = Sink::default();
+    (Server::new(Box::new(sink.clone())), sink)
+}
+
+/// The one reply to a request sent alone.
+fn reply(request: Value) -> Value {
+    let (server, sink) = new_server();
+    server.handle_line(&request.to_string());
+    // slow tools reply from their own thread
+    let start = std::time::Instant::now();
+    while sink.messages().is_empty() && start.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut got = sink.messages();
+    assert_eq!(got.len(), 1, "{got:?}");
+    let reply = got.remove(0);
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert_eq!(reply["id"], request["id"]);
+    reply
+}
+
+fn call(name: &str, arguments: Value) -> Value {
+    reply(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                 "params": {"name": name, "arguments": arguments}}))["result"]
+        .clone()
+}
+
+#[test]
+fn initialize_names_the_server_its_tools_and_how_to_use_them() {
+    let got = reply(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "t", "version": "0"}}}));
+    let r = &got["result"];
+    assert_eq!(r["protocolVersion"], "2025-06-18");
+    assert_eq!(r["serverInfo"]["name"], "fqtl");
+    assert_eq!(r["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(r["capabilities"]["tools"].is_object());
+    assert!(r["instructions"].as_str().unwrap().contains("results"));
+    // a version this server does not know gets its latest
+    let got = reply(json!({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+        "params": {"protocolVersion": "1999-01-01"}}));
+    assert_eq!(got["result"]["protocolVersion"], protocol::LATEST_VERSION);
+}
+
+#[test]
+fn notifications_get_no_reply_and_errors_get_json_rpc_codes() {
+    let (server, sink) = new_server();
+    server.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    assert!(sink.messages().is_empty());
+
+    let got = reply(json!({"jsonrpc": "2.0", "id": "a", "method": "no/such"}));
+    assert_eq!(got["error"]["code"], -32601);
+    assert_eq!(
+        reply(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}))["result"],
+        json!({})
+    );
+
+    let (server, sink) = new_server();
+    server.handle_line("{not json");
+    let got = sink.messages();
+    assert_eq!(got[0]["error"]["code"], -32700);
+    assert_eq!(got[0]["id"], Value::Null);
+}
+
+#[test]
+fn tools_are_listed_with_input_schemas() {
+    let got = reply(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    let tools = got["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "commands",
+            "run",
+            "job_status",
+            "job_wait",
+            "job_cancel",
+            "results"
+        ]
+    );
+    for t in tools {
+        assert_eq!(t["inputSchema"]["type"], "object", "{t}");
+        assert!(!t["description"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn commands_come_from_the_command_line_definition() {
+    let all = call("commands", json!({}));
+    let names: Vec<&str> = all["structuredContent"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"fit-susie") && names.contains(&"sim-natto"));
+    assert!(!names.contains(&"mcp"));
+
+    let one = call("commands", json!({"command": "fit-susie-rss"}));
+    let flags = one["structuredContent"]["flags"].as_array().unwrap();
+    let flag = |name: &str| flags.iter().find(|f| f["flag"] == name).unwrap().clone();
+    assert_eq!(flag("num-components")["default"], "10");
+    assert_eq!(flag("sumstat")["required"], true);
+    assert_eq!(flag("no-ldsc-intercept")["switch"], true);
+    assert_eq!(flag("algorithm")["choices"], json!(["cavi", "mcmc"]));
+
+    let bad = call("commands", json!({"command": "no-such"}));
+    assert_eq!(bad["isError"], true);
+}
+
+#[test]
+fn flags_become_long_options() {
+    let flags =
+        json!({"a": 1, "b": true, "c": false, "d": ["x", "y"], "e": "s", "--f": 0.5, "g": null});
+    assert_eq!(
+        tools::flags_to_argv(flags.as_object().unwrap()).unwrap(),
+        ["--a=1", "--b", "--d=x", "--d=y", "--e=s", "--f=0.5"]
+    );
+    assert!(tools::flags_to_argv(json!({"a": {"b": 1}}).as_object().unwrap()).is_err());
+}
+
+#[test]
+fn a_run_is_checked_before_anything_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("sim").to_str().unwrap().to_owned();
+
+    // clap's own message
+    let got = call(
+        "run",
+        json!({"command": "sim-natto", "flags": {"output": out, "num-individuals": 0}}),
+    );
+    assert_eq!(got["isError"], true);
+    let text = got["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("--num-individuals"), "{text}");
+
+    for command in ["mcp", "no-such"] {
+        let got = call("run", json!({"command": command, "flags": {"output": out}}));
+        assert_eq!(got["isError"], true, "{command}");
+    }
+
+    // outputs are never overwritten
+    std::fs::write(format!("{out}.bed"), "").unwrap();
+    let got = call(
+        "run",
+        json!({"command": "sim-natto", "flags": {"output": out}}),
+    );
+    assert_eq!(got["isError"], true);
+    assert!(got["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("sim.bed"));
+}
+
+#[test]
+fn results_summarize_credible_sets_and_top_variants() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("fit").to_str().unwrap().to_owned();
+    std::fs::write(
+        format!("{out}.parameters.json"),
+        json!({"command": "fit-susie", "version": "0", "args": {}, "num_blocks": 1}).to_string(),
+    )
+    .unwrap();
+    let gz = |path: String, text: &str| {
+        let mut w = flate2::write::GzEncoder::new(
+            std::fs::File::create(path).unwrap(),
+            flate2::Compression::default(),
+        );
+        w.write_all(text.as_bytes()).unwrap();
+        w.finish().unwrap();
+    };
+    gz(
+        format!("{out}.results.bed.gz"),
+        "#chr\tstart\tend\tsnp_id\ttrait\tblock\tpip\tcs\tposterior_mean\tposterior_se\tz_marginal\n\
+         1\t99\t100\trs1\ty\t0\t0.900000\tL1\t0.5\t0.1\t6.0\n\
+         1\t199\t200\trs2\ty\t0\t0.080000\tL1\t0.0\t0.1\t5.0\n\
+         1\t299\t300\trs3\ty\t0\t0.010000\t.\t0.0\t0.1\t0.2\n",
+    );
+    gz(
+        format!("{out}.credible_sets.tsv.gz"),
+        "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha\n\
+         y\t0\tL1\trs1\t0.900000\t0.900000\n\
+         y\t0\tL1\trs2\t0.080000\t0.980000\n",
+    );
+
+    let got = call("results", json!({"output": out}));
+    assert!(got.get("isError").is_none(), "{got}");
+    let r = &got["structuredContent"];
+    assert_eq!(r["parameters"]["command"], "fit-susie");
+    assert_eq!(r["num_credible_sets"], 1);
+    let set = &r["credible_sets"][0];
+    assert_eq!(
+        (set["trait"].clone(), set["cs"].clone(), set["size"].clone()),
+        (json!("y"), json!("L1"), json!(2))
+    );
+    assert_eq!(set["top"][0]["snp_id"], "rs1");
+    assert_eq!(set["top"][0]["pip"], 0.9);
+    assert_eq!(r["top_variants"][0]["snp_id"], "rs1");
+    assert_eq!(r["top_variants"].as_array().unwrap().len(), 3);
+
+    let missing = call("results", json!({"output": format!("{out}-none")}));
+    assert_eq!(missing["isError"], true);
+}
+
+#[test]
+fn a_wait_is_clamped_whatever_the_client_asks() {
+    assert_eq!(
+        tools::wait_timeout(&json!(1e20)),
+        std::time::Duration::from_secs(120)
+    );
+    assert_eq!(tools::wait_timeout(&json!(-5)), std::time::Duration::ZERO);
+    assert_eq!(
+        tools::wait_timeout(&Value::Null),
+        std::time::Duration::from_secs(60)
+    );
+}
+
+#[test]
+fn a_batch_is_an_invalid_request() {
+    let (server, sink) = new_server();
+    server.handle_line(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#);
+    assert_eq!(sink.messages()[0]["error"]["code"], -32600);
+}
+
+#[test]
+fn a_run_owns_its_files_but_not_a_longer_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
+    for f in [
+        "fit.v2.log",
+        "fit.v2.results.bed.gz",
+        "fit.results.bed.gz",
+        "fitx.log",
+    ] {
+        std::fs::write(p(f), "").unwrap();
+    }
+    assert_eq!(
+        jobs::output_files(&p("fit")).unwrap(),
+        [p("fit.results.bed.gz")]
+    );
+    assert_eq!(
+        jobs::output_files(&p("fit.v2")).unwrap(),
+        [p("fit.v2.log"), p("fit.v2.results.bed.gz")]
+    );
+    assert!(jobs::output_files(&p("new")).unwrap().is_empty());
+}
+
+#[test]
+fn results_keep_the_highest_pips_over_many_rows_and_skip_nan() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("fit").to_str().unwrap().to_owned();
+    std::fs::write(format!("{out}.parameters.json"), "{}").unwrap();
+    let gz = |path: String, text: String| {
+        let mut w = flate2::write::GzEncoder::new(
+            std::fs::File::create(path).unwrap(),
+            flate2::Compression::default(),
+        );
+        w.write_all(text.as_bytes()).unwrap();
+        w.finish().unwrap();
+    };
+    // pips in a scrambled order, so the top list fills, drops and refills
+    let mut rows = String::from("#chr\tstart\tend\tsnp_id\ttrait\tpip\tcs\n");
+    for k in 0..200 {
+        let pip = ((k * 37) % 200) as f64 / 200.0;
+        rows += &format!("1\t{k}\t{}\trs{k}\ty\t{pip}\t.\n", k + 1);
+    }
+    rows += "1\t500\t501\trsnan\ty\tNaN\t.\n";
+    gz(format!("{out}.results.bed.gz"), rows);
+    gz(
+        format!("{out}.credible_sets.tsv.gz"),
+        "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha\n\
+         y\t0\tL1\trs1\t0.6\t0.6\n\
+         y\t0\tL1\trs2\t0.38\t0.98\n\
+         y\t0\tL2\trs2\t0.97\t0.97\n"
+            .to_owned(),
+    );
+
+    let r = call("results", json!({"output": out}))["structuredContent"].clone();
+    let pips: Vec<f64> = r["top_variants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["pip"].as_f64().unwrap())
+        .collect();
+    let expected: Vec<f64> = (180..200).rev().map(|k| k as f64 / 200.0).collect();
+    assert_eq!(pips, expected);
+    assert_eq!(r["num_credible_sets"], 2);
+    let sets = r["credible_sets"].as_array().unwrap();
+    assert_eq!(sets[0]["coverage"], 0.98);
+    // rs2 is in both sets and has its PIP in each
+    let rs2_pip = 74.0 / 200.0;
+    assert_eq!(sets[0]["top"][1]["pip"], rs2_pip);
+    assert_eq!(sets[1]["top"][0]["pip"], rs2_pip);
+}
