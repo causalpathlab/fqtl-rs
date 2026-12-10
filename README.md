@@ -30,7 +30,9 @@ cargo build --release --features cuda    # Linux + CUDA
 
 ### Fine-mapping and regression
 
-- **`fit-natto`** — NATTO: nuisance-adjusted causal selection of 0/1/2 variants (individual-level)
+- **`fit-natto`** — NATTO: nuisance-adjusted causal selection of 0/1/2 variants (individual-level).
+  Each cut's contrast is AIPW by default, with cross-fitted kernel-ridge expected outcomes on the
+  confounders and the selected effects; `--estimator hajek` gives the Hájek contrast
 - **`fit-susie`** — SuSiE on individual-level genotypes and a phenotype, per LD block,
   as susieR: covariates and an intercept are regressed out of both the phenotype and the
   genotypes (the finemapping vignette's recipe), then `susie()` at its defaults (checked

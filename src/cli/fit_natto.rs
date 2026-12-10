@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::parquet::{write_table_by_block, Column};
 use fqtl_rs::io::plink::BedReader;
 use fqtl_rs::io::results::{output_path, HISTORY_FILE};
 use fqtl_rs::linalg::dmatrix::subset_columns;
 use fqtl_rs::natto::logistic::LogitParams;
-use fqtl_rs::natto::rounds::{bonferroni_cutoff, NUM_CUTS};
+use fqtl_rs::natto::rounds::{bonferroni_cutoff, Estimator, NUM_CUTS};
 use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
 use fqtl_rs::stats::CredibleSet;
 use fqtl_rs::summary_stats::pipeline::{
@@ -24,6 +24,26 @@ use super::common::{
     PhenotypeArgs, RunArgs, SeedArgs, ShardArgs,
 };
 use std::ops::Bound::Excluded;
+
+/// How each cut's contrast adjusts for the outcome.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NattoEstimator {
+    /// AIPW with cross-fitted kernel-ridge expected outcomes: one shared by
+    /// both arms for the selection z, per arm for a credible set's effects
+    Aipw,
+    /// Hájek contrast (a constant expected outcome)
+    Hajek,
+}
+
+impl From<NattoEstimator> for Estimator {
+    fn from(e: NattoEstimator) -> Self {
+        match e {
+            NattoEstimator::Aipw => Estimator::Aipw,
+            NattoEstimator::Hajek => Estimator::Hajek,
+        }
+    }
+}
 
 #[derive(Args, Debug, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -159,6 +179,15 @@ pub struct FitNattoArgs {
     )]
     pub backfit_sweeps: usize,
 
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = NattoEstimator::Aipw,
+        help_heading = "NATTO",
+        help = "Contrast of each cut"
+    )]
+    pub estimator: NattoEstimator,
+
     #[command(flatten)]
     #[serde(flatten)]
     pub rng: SeedArgs,
@@ -244,6 +273,7 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
         propensity_tol: args.propensity_tol,
         seed: args.rng.seed,
         backfit_sweeps: args.backfit_sweeps,
+        estimator: args.estimator.into(),
         ..NattoParams::default()
     };
     let mut fits: Vec<TraitFit> = Vec::new();

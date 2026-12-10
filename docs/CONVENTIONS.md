@@ -89,7 +89,10 @@ existing code in line with them; new code follows them from the start.
       a set; a variant in several sets gets the one where its α is largest.
     - `posterior_mean` = Σₗ αₗⱼ bₗⱼ, with bₗⱼ and sₗⱼ effect l's posterior
       mean and sd (SuSiE) or θⱼ and its IJ se from the round that selected
-      effect l (NATTO). `posterior_se` is, for SuSiE, susieR's
+      effect l (NATTO; with `--estimator aipw`, the default, the credible
+      set's variants are refitted with per-arm expected outcomes for this,
+      while the selection z uses one expected outcome shared by both arms).
+      `posterior_se` is, for SuSiE, susieR's
       `susie_get_posterior_sd`, √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − (αₗⱼbₗⱼ)²) (the
       effects independent a posteriori); for NATTO,
       √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − posterior_mean²).

@@ -3,6 +3,7 @@
 //! See [`rounds::fit_natto`] for the algorithm.
 
 pub mod abf;
+pub mod expected;
 pub mod ipw;
 pub mod logistic;
 pub mod pcs;
