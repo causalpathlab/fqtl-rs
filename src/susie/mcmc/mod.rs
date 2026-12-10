@@ -11,11 +11,11 @@ use nalgebra::DMatrix;
 
 /// Configuration for MCMC block fitting: SuSiE's model, each component picking
 /// one variant. The effect-size prior variance, shared by the components, is
-/// sampled (conjugate inverse-gamma Gibbs step), starting from `prior_var`.
+/// sampled (conjugate inverse-gamma Gibbs step), starting from
+/// [`RssParams::start_prior_var`].
 #[derive(Debug, Clone)]
 pub struct McmcFitParams {
     pub num_components: usize,
-    pub prior_var: f32,
     pub num_samples: usize,
     pub warmup: usize,
     pub thin: usize,
@@ -94,42 +94,49 @@ impl RssBlockFitter for McmcSampler {
         seed: u64,
     ) -> Result<BlockFitResult> {
         let cfg = &self.config;
-        fit_rss_groups(x_block, z_block, rss_params, |x_obs, svd, y, group| {
-            // y is in the eigen-space, with unit residual variance; the
-            // results are per observed variant
-            let (p_obs, t_obs) = (x_obs.ncols(), group.cols.len());
-            let design = svd.x_design();
-            let xtx = design.tr_mul(design);
-            let xty = design.tr_mul(y);
-            let mut fit = BlockFitResult::zeros(p_obs, t_obs, f32::NAN);
-            // each trait on its own, seeded by its index in the block
-            for (c, &tt) in group.cols.iter().enumerate() {
-                let gibbs = GibbsParams {
-                    num_samples: cfg.num_samples,
-                    warmup: cfg.warmup,
-                    thin: cfg.thin,
-                    seed: seed.wrapping_add(tt as u64),
-                };
-                let result = fit_susie_gibbs(
-                    &xtx,
-                    &xty.column(c).into_owned(),
-                    &gibbs,
-                    cfg.num_components,
-                    cfg.prior_var,
-                )?;
-                fit.pip.column_mut(c).copy_from_slice(&result.pip);
-                fit.posterior_mean
-                    .column_mut(c)
-                    .copy_from_slice(&result.posterior_mean_beta);
-                fit.posterior_se
-                    .column_mut(c)
-                    .copy_from_slice(&result.posterior_std_beta);
-                let alphas = mean_alphas(&result.samples, p_obs);
-                fit.credible_sets[c] = susie_credible_sets(&alphas, x_obs);
-            }
-            // no ELBO
-            Ok((fit, 0))
-        })
+        let l = cfg.num_components;
+        fit_rss_groups(
+            x_block,
+            z_block,
+            rss_params,
+            l,
+            |x_obs, svd, y, group, prior_var| {
+                // y is in the eigen-space, with unit residual variance; the
+                // results are per observed variant
+                let (p_obs, t_obs) = (x_obs.ncols(), group.cols.len());
+                let design = svd.x_design();
+                let xtx = design.tr_mul(design);
+                let xty = design.tr_mul(y);
+                let mut fit = BlockFitResult::zeros(p_obs, t_obs, f32::NAN);
+                // each trait on its own, seeded by its index in the block
+                for (c, &tt) in group.cols.iter().enumerate() {
+                    let gibbs = GibbsParams {
+                        num_samples: cfg.num_samples,
+                        warmup: cfg.warmup,
+                        thin: cfg.thin,
+                        seed: seed.wrapping_add(tt as u64),
+                    };
+                    let result = fit_susie_gibbs(
+                        &xtx,
+                        &xty.column(c).into_owned(),
+                        &gibbs,
+                        cfg.num_components,
+                        prior_var,
+                    )?;
+                    fit.pip.column_mut(c).copy_from_slice(&result.pip);
+                    fit.posterior_mean
+                        .column_mut(c)
+                        .copy_from_slice(&result.posterior_mean_beta);
+                    fit.posterior_se
+                        .column_mut(c)
+                        .copy_from_slice(&result.posterior_std_beta);
+                    let alphas = mean_alphas(&result.samples, p_obs);
+                    fit.credible_sets[c] = susie_credible_sets(&alphas, x_obs);
+                }
+                // no ELBO
+                Ok((fit, 0))
+            },
+        )
     }
 
     fn method_name(&self) -> &str {
@@ -207,7 +214,6 @@ mod tests {
         }
         let sampler = McmcSampler::new(McmcFitParams {
             num_components: 2,
-            prior_var: 0.1,
             // a short chain: the check is equality, not convergence
             num_samples: 10,
             warmup: 5,
@@ -217,6 +223,8 @@ mod tests {
             max_rank: 10,
             lambda: 0.1,
             ldsc_intercept: false,
+            prior_var: Some(0.1),
+            prior_scale: n as f32,
         };
         let seed = 9;
         let both = sampler.fit_block(&x, &z, &rss, seed).unwrap();

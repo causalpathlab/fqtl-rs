@@ -12,10 +12,11 @@ use serde::Serialize;
 use fqtl_rs::linalg::dmatrix::subset_columns;
 
 use fqtl_rs::summary_stats::pipeline::{
-    block_genotypes, estimate_adaptive_prior_var, fit_blocks, observed_traits, read_sumstat_input,
-    run_blocks, write_sumstat_output, RssRunParams, SumstatInput, SumstatInputParams,
+    block_genotypes, compute_block_prior_var, fit_blocks, observed_traits, read_sumstat_input,
+    run_blocks, write_sumstat_output, RssParams, RssRunParams, SumstatInput, SumstatInputParams,
 };
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
+use fqtl_rs::summary_stats::rss::RssSvd;
 use fqtl_rs::susie::cavi::CaviSusieParams;
 use fqtl_rs::susie::{fit_block_cavi, BlockFitResult, CaviRss, McmcFitParams, McmcSampler};
 
@@ -209,6 +210,7 @@ pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
         num_components: args.model.num_components,
         lambda: args.lambda,
         ldsc_intercept: !args.no_ldsc_intercept,
+        prior_var: args.model.prior_var,
         seed: args.rng.seed,
         num_jobs,
     };
@@ -222,20 +224,18 @@ pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
     let mut input = read_sumstat_input(&args.input_params())?;
     let skipped = assign_traits_to_blocks(args, &mut input)?;
 
-    // --prs fits predicted phenotypes, not z-scores
-    let prior_var = args.model.prior_var.unwrap_or_else(|| {
-        estimate_adaptive_prior_var(&input, run.num_components, run.lambda, !args.prs)
-    });
-    info!("prior_var: {prior_var:.4}");
+    match run.prior_var {
+        Some(v) => info!("prior_var: {v}"),
+        None => info!("prior_var: h²/L from each block's own LDSC h²"),
+    }
 
     let results = match (algo, args.prs) {
-        (RssAlgorithm::Mcmc, _) => fit_mcmc(args, &input, &run, prior_var)?,
-        (_, true) => fit_prs(args, &input, &run, prior_var)?,
-        (RssAlgorithm::Cavi, false) => fit_cavi(args, &input, &run, prior_var)?,
+        (RssAlgorithm::Mcmc, _) => fit_mcmc(args, &input, &run)?,
+        (_, true) => fit_prs(args, &input, &run)?,
+        (RssAlgorithm::Cavi, false) => fit_cavi(args, &input, &run)?,
     };
 
     let mut summary = write_sumstat_output(&input, &results, &run, &args.run.output)?;
-    summary["prior_var"] = prior_var.into();
     summary["skipped_traits"] = skipped_json(&input.trait_names, &skipped);
     Ok(summary)
 }
@@ -272,8 +272,8 @@ fn assign_traits_to_blocks(
     Ok(assigned.skipped)
 }
 
-/// CAVI settings, starting each effect's prior variance at `prior_var`.
-fn cavi_params(args: &FitSusieRssArgs, run: &RssRunParams, prior_var: f32) -> CaviSusieParams {
+/// CAVI settings; each block sets the starting prior variance.
+fn cavi_params(args: &FitSusieRssArgs, run: &RssRunParams) -> CaviSusieParams {
     info!(
         "CAVI: L={}, num_iterations={}, tol={}",
         run.num_components, args.num_iterations, args.tol
@@ -282,7 +282,6 @@ fn cavi_params(args: &FitSusieRssArgs, run: &RssRunParams, prior_var: f32) -> Ca
         num_components: run.num_components,
         max_iter: args.num_iterations,
         tol: args.tol,
-        prior_variance: prior_var.into(),
         ..CaviSusieParams::default()
     }
 }
@@ -292,10 +291,9 @@ fn fit_cavi(
     args: &FitSusieRssArgs,
     input: &SumstatInput,
     run: &RssRunParams,
-    prior_var: f32,
 ) -> Result<BlockResults> {
     let fitter = CaviRss {
-        params: cavi_params(args, run, prior_var),
+        params: cavi_params(args, run),
     };
     run_blocks(input, &fitter, run)
 }
@@ -305,7 +303,6 @@ fn fit_mcmc(
     args: &FitSusieRssArgs,
     input: &SumstatInput,
     run: &RssRunParams,
-    prior_var: f32,
 ) -> Result<BlockResults> {
     info!(
         "MCMC: L={}, num_mcmc_samples={}, warmup={}, thin={}",
@@ -314,7 +311,6 @@ fn fit_mcmc(
 
     let fitter = McmcSampler::new(McmcFitParams {
         num_components: run.num_components,
-        prior_var,
         num_samples: args.num_mcmc_samples,
         warmup: args.warmup,
         thin: args.thin,
@@ -328,7 +324,6 @@ fn fit_prs(
     args: &FitSusieRssArgs,
     input: &SumstatInput,
     run: &RssRunParams,
-    prior_var: f32,
 ) -> Result<BlockResults> {
     let t = input.zscores.ncols();
     // a missing z-score counts as no association
@@ -345,7 +340,12 @@ fn fit_prs(
         yhat.ncols(),
         args.ridge_lambda,
     );
-    let params = cavi_params(args, run, prior_var);
+    let params = cavi_params(args, run);
+    // the predicted phenotypes are on the phenotype scale
+    let rss = RssParams {
+        prior_scale: 1.0,
+        ..run.rss_params(input)
+    };
     info!(
         "Fitting individual-level SuSiE for {} blocks ({} jobs)",
         input.blocks.len(),
@@ -357,6 +357,32 @@ fn fit_prs(
         let traits = observed_traits(&input.zscores.rows(block.snp_start, block.num_snps()));
         let y = subset_columns(&yhat, traits.iter().copied())?;
         let x_block = block_genotypes(&input.geno, block);
+        // on the phenotype scale: h²/L from this block's own LDSC h²
+        // the h² only sets where CAVI starts: a failed SVD leaves the floor
+        let prior_variance = match rss.prior_var {
+            Some(v) => v,
+            None => match RssSvd::from_genotypes(&x_block, rss.max_rank, rss.lambda) {
+                Ok(svd) => {
+                    // missing z-scores count as no association, as in the PRS
+                    let z = z0
+                        .rows(block.snp_start, block.num_snps())
+                        .select_columns(&traits);
+                    rss.start_prior_var(&svd, &z, x_block.nrows(), run.num_components)
+                }
+                Err(e) => {
+                    log::warn!(
+                        "block {}: no LD SVD ({e:#}); prior starts at the floor",
+                        block.block_idx
+                    );
+                    compute_block_prior_var(&[], run.num_components, 1.0)
+                }
+            },
+        };
+        log::debug!("block {}: prior_var {prior_variance}", block.block_idx);
+        let params = CaviSusieParams {
+            prior_variance: prior_variance.into(),
+            ..params.clone()
+        };
         let mut fit = fit_block_cavi(&x_block, &y, &params)?;
         // back to every trait's column; the others stay zero
         let mut full = BlockFitResult::zeros(block.num_snps(), t, fit.avg_elbo);
