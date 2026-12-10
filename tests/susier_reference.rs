@@ -5,7 +5,7 @@
 use candle_core::{Device, Tensor};
 use fqtl_rs::linalg::traits::ConvertMatOps;
 use fqtl_rs::stats::mean_sd_sample;
-use fqtl_rs::susie::cavi::{fit_susie_cavi_traits, CaviSusieParams};
+use fqtl_rs::susie::ibss::{fit_susie_ibss_traits, IbssParams};
 use fqtl_rs::susie::individual::{fit_block_susie, remove_covariate_effects, unusable_traits};
 use nalgebra::DMatrix;
 use serde_json::Value;
@@ -60,10 +60,10 @@ fn assert_close(got: &[f64], expected: &[f64], tol: f64, what: &str) {
     }
 }
 
-fn params() -> CaviSusieParams {
-    CaviSusieParams {
+fn params() -> IbssParams {
+    IbssParams {
         num_components: 10,
-        ..CaviSusieParams::default()
+        ..IbssParams::default()
     }
 }
 
@@ -90,7 +90,7 @@ fn ibss_matches_susie() {
             col.apply(|v| *v = (*v - mean) / sd);
         }
         let xt: Tensor = xs.to_tensor(&Device::Cpu).unwrap();
-        let res = fit_susie_cavi_traits(&xt, &y, &params())
+        let res = fit_susie_ibss_traits(&xt, &y, &params())
             .unwrap()
             .pop()
             .unwrap()

@@ -154,7 +154,7 @@ fn every_fit_command_sharded_and_merged_equals_the_whole_run() {
     let commands: [(&str, &[&str]); 5] = [
         ("natto", &["fit-natto"]),
         ("susie", &["fit-susie"]),
-        ("cavi", &["fit-susie-rss"]),
+        ("ibss", &["fit-susie-rss"]),
         (
             "mcmc",
             &[

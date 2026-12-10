@@ -1,7 +1,6 @@
-//! Coordinate Ascent Variational Inference (CAVI) for SuSiE.
-//!
-//! The Iterative Bayesian Stepwise Selection (IBSS) of susieR 0.14.2's
-//! `susie()`, step for step: each sweep updates every single effect in turn
+//! SuSiE by Iterative Bayesian Stepwise Selection (IBSS), the
+//! coordinate-ascent variational fit of susieR 0.14.2's `susie()`, step for
+//! step: each sweep updates every single effect in turn
 //! (`update_each_effect`), with its prior variance re-estimated by Brent's
 //! method on log V over `[-30, 15]` and set to 0 when no variance beats no
 //! effect (`optimize_prior_variance`, `check_null_threshold = 0`); then the
@@ -10,7 +9,7 @@
 //! expected residual sum of squares (`estimate_residual_variance`), floored
 //! at var(y)/1e4. The response is an individual-level outcome or, for
 //! summary statistics, z-scores projected into the LD eigen-space
-//! ([`CaviResponse`]).
+//! ([`IbssResponse`]).
 //!
 //! The design is used as given: susieR standardizes it (`standardize =
 //! TRUE`), so callers pass columns centred and scaled to unit sd.
@@ -27,9 +26,9 @@ use crate::linalg::traits::ConvertMatOps;
 use crate::stats::{brent_fmin, log_sum_exp_extended, mean_sd_sample, ser_log_bf, ser_posterior};
 use crate::susie::SUSIE_PRIOR_TOL;
 
-/// Parameters for CAVI SuSiE.
+/// Parameters for IBSS SuSiE.
 #[derive(Debug, Clone)]
-pub struct CaviSusieParams {
+pub struct IbssParams {
     /// Number of single-effect components L (at most p are used)
     pub num_components: usize,
     /// Maximum IBSS iterations
@@ -51,13 +50,13 @@ pub struct CaviSusieParams {
     pub estimate_prior_variance: bool,
     /// What the response is: an individual-level outcome, or projected
     /// z-scores (RSS).
-    pub response: CaviResponse,
+    pub response: IbssResponse,
     /// Prior inclusion weights π_j (length p). If None, uniform 1/p.
     /// Will be normalized to sum to 1.
     pub prior_weights: Option<Vec<f64>>,
 }
 
-impl Default for CaviSusieParams {
+impl Default for IbssParams {
     fn default() -> Self {
         Self {
             num_components: 5,
@@ -66,15 +65,15 @@ impl Default for CaviSusieParams {
             prior_variance: 0.2,
             scale_prior_variance: true,
             estimate_prior_variance: true,
-            response: CaviResponse::Individual,
+            response: IbssResponse::Individual,
             prior_weights: None,
         }
     }
 }
 
-/// The kind of response CAVI fits.
+/// The kind of response IBSS fits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaviResponse {
+pub enum IbssResponse {
     /// An individual-level outcome: centred on its observed samples, with a
     /// residual variance that starts at their variance and is estimated.
     Individual,
@@ -84,12 +83,12 @@ pub enum CaviResponse {
     Rss,
 }
 
-/// Results from CAVI SuSiE fit, with all L effects (susieR's `alpha`, `mu`,
+/// Results from IBSS SuSiE fit, with all L effects (susieR's `alpha`, `mu`,
 /// `V`, ...). Effects whose prior variance is at most
 /// [`SUSIE_PRIOR_TOL`] are inactive: they count in no PIP and no credible
 /// set.
 #[derive(Debug)]
-pub struct CaviSusieResult {
+pub struct IbssResult {
     /// Selection probabilities, shape (L, p)
     pub alpha: Vec<Vec<f64>>,
     /// Posterior means, shape (L, p)
@@ -110,7 +109,7 @@ pub struct CaviSusieResult {
     pub converged: bool,
 }
 
-impl CaviSusieResult {
+impl IbssResult {
     /// Whether each effect is active: prior variance above
     /// [`SUSIE_PRIOR_TOL`].
     pub fn active(&self) -> Vec<bool> {
@@ -147,15 +146,15 @@ impl CaviSusieResult {
     }
 }
 
-/// Run CAVI SuSiE on one response: the one-column case of
-/// [`fit_susie_cavi_traits`].
+/// Run IBSS SuSiE on one response: the one-column case of
+/// [`fit_susie_ibss_traits`].
 ///
 /// * `x` - design matrix, shape (n, p)
 /// * `y` - response, shape (n,) or (n, 1); NaN = missing
-pub fn fit_susie_cavi(x: &Tensor, y: &Tensor, params: &CaviSusieParams) -> Result<CaviSusieResult> {
+pub fn fit_susie_ibss(x: &Tensor, y: &Tensor, params: &IbssParams) -> Result<IbssResult> {
     let y: Vec<f64> = y.flatten_all()?.to_dtype(DType::F64)?.to_vec1()?;
     let y = DMatrix::from_column_slice(y.len(), 1, &y);
-    fit_susie_cavi_traits(x, &y, params)?
+    fit_susie_ibss_traits(x, &y, params)?
         .pop()
         .expect("one result per response")
 }
@@ -186,7 +185,7 @@ impl TraitFit {
     /// The starting state of a response with observed values `obs`: no
     /// effect, prior variance and residual variance from var(y) (n - 1) as
     /// susieR's `init_setup`, or an error if it cannot be fitted.
-    fn new(obs: &[f64], d: &[f64], l: usize, params: &CaviSusieParams) -> Result<Self> {
+    fn new(obs: &[f64], d: &[f64], l: usize, params: &IbssParams) -> Result<Self> {
         let num_obs = obs.len();
         ensure!(
             !obs.iter().any(|v| v.is_infinite()),
@@ -196,7 +195,7 @@ impl TraitFit {
         ensure!(obs.iter().any(|&v| v != obs[0]), "outcome is constant");
         let (mean, sd) = mean_sd_sample(obs);
         let var_y = sd * sd;
-        let is_rss = params.response == CaviResponse::Rss;
+        let is_rss = params.response == IbssResponse::Rss;
         let v0 = if is_rss || !params.scale_prior_variance {
             params.prior_variance
         } else {
@@ -221,8 +220,8 @@ impl TraitFit {
     }
 
     /// The result, with every effect.
-    fn into_result(self, p: usize) -> CaviSusieResult {
-        CaviSusieResult {
+    fn into_result(self, p: usize) -> IbssResult {
+        IbssResult {
             pip: self.pip(p),
             alpha: self.alpha,
             mu: self.mu,
@@ -257,8 +256,8 @@ impl TraitFit {
     }
 }
 
-/// Run CAVI SuSiE on every column of `y` (n × m; NaN = missing) with the same
-/// design `x` (n × p), as [`fit_susie_cavi`] would one column at a time.
+/// Run IBSS SuSiE on every column of `y` (n × m; NaN = missing) with the same
+/// design `x` (n × p), as [`fit_susie_ibss`] would one column at a time.
 ///
 /// `X'` and `d` are computed once, and each component update is one matrix
 /// product over every response still iterating; each response keeps its own
@@ -266,18 +265,18 @@ impl TraitFit {
 /// are left out of its residuals and of its `d`, so it gets the fit of its
 /// observed rows. A response with fewer than 2 observed values, or a constant
 /// one, gets its own error; the others are unaffected.
-pub fn fit_susie_cavi_traits(
+pub fn fit_susie_ibss_traits(
     x: &Tensor,
     y: &DMatrix<f64>,
-    params: &CaviSusieParams,
-) -> Result<Vec<Result<CaviSusieResult>>> {
+    params: &IbssParams,
+) -> Result<Vec<Result<IbssResult>>> {
     let dev = x.device();
     let x = x.to_dtype(DType::F64)?;
     let (n, p) = x.dims2()?;
     let m = y.ncols();
     ensure!(y.nrows() == n, "y has {} samples, x {}", y.nrows(), n);
     let l = params.num_components.min(p);
-    let is_rss = params.response == CaviResponse::Rss;
+    let is_rss = params.response == IbssResponse::Rss;
 
     // susieR adds sqrt(eps) to every prior weight
     let log_prior: Vec<f64> = {
@@ -419,7 +418,7 @@ pub fn fit_susie_cavi_traits(
                     .collect();
                 log!(
                     level,
-                    "CAVI response {t} iter {:4}: ELBO = {:12.4}, σ² = {:.6}, top PIPs: {}",
+                    "IBSS response {t} iter {:4}: ELBO = {:12.4}, σ² = {:.6}, top PIPs: {}",
                     iter,
                     elbo,
                     f.sigma2,
@@ -430,7 +429,7 @@ pub fn fit_susie_cavi_traits(
             if elbo - prev < params.tol {
                 log!(
                     level,
-                    "CAVI response {t} converged at iteration {} (ΔELBO = {:.2e})",
+                    "IBSS response {t} converged at iteration {} (ΔELBO = {:.2e})",
                     iter,
                     elbo - prev
                 );
@@ -456,7 +455,7 @@ fn update_effect(
     xtr: &[f64],
     log_prior: &[f64],
     null_evidence: f64,
-    params: &CaviSusieParams,
+    params: &IbssParams,
     scratch: &mut [f64],
 ) {
     let ser = Ser {
@@ -541,11 +540,11 @@ mod tests {
     fn unused_effects_get_zero_prior_variance() {
         // y0 has one causal variant; L = 4
         let (x, y) = data(300, 40);
-        let params = CaviSusieParams {
+        let params = IbssParams {
             num_components: 4,
-            ..CaviSusieParams::default()
+            ..IbssParams::default()
         };
-        let fit = fit_susie_cavi_traits(&tensor(&x), &y.columns(0, 1).into_owned(), &params)
+        let fit = fit_susie_ibss_traits(&tensor(&x), &y.columns(0, 1).into_owned(), &params)
             .unwrap()
             .pop()
             .unwrap()
@@ -570,12 +569,12 @@ mod tests {
         let y0: Vec<f64> = y.column(0).iter().copied().collect();
         let mean = y0.iter().sum::<f64>() / 300.0;
         let var_y = y0.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 299.0;
-        let params = CaviSusieParams {
+        let params = IbssParams {
             num_components: 4,
             estimate_prior_variance: false,
-            ..CaviSusieParams::default()
+            ..IbssParams::default()
         };
-        let fit = fit_susie_cavi_traits(&tensor(&x), &y.columns(0, 1).into_owned(), &params)
+        let fit = fit_susie_ibss_traits(&tensor(&x), &y.columns(0, 1).into_owned(), &params)
             .unwrap()
             .pop()
             .unwrap()
@@ -592,19 +591,19 @@ mod tests {
         let y = y.columns(0, 1).map(|v| v + 3.0);
         let x = tensor(&x);
         let fit = |response| {
-            let params = CaviSusieParams {
+            let params = IbssParams {
                 response,
-                ..CaviSusieParams::default()
+                ..IbssParams::default()
             };
-            fit_susie_cavi_traits(&x, &y, &params)
+            fit_susie_ibss_traits(&x, &y, &params)
                 .unwrap()
                 .pop()
                 .unwrap()
                 .unwrap()
         };
-        let rss = fit(CaviResponse::Rss);
+        let rss = fit(IbssResponse::Rss);
         assert_eq!((rss.sigma2, rss.intercept), (1.0, 0.0));
-        let ind = fit(CaviResponse::Individual);
+        let ind = fit(IbssResponse::Individual);
         assert!((ind.intercept - 3.0).abs() < 0.5 && ind.sigma2 != 1.0);
     }
 
@@ -630,12 +629,12 @@ mod tests {
         Tensor::from_vec(rows, m.shape(), &Device::Cpu).unwrap()
     }
 
-    fn column_fit(x: &DMatrix<f64>, y: &[f64]) -> CaviSusieResult {
+    fn column_fit(x: &DMatrix<f64>, y: &[f64]) -> IbssResult {
         let yt = Tensor::from_slice(y, (y.len(),), &Device::Cpu).unwrap();
-        fit_susie_cavi(&tensor(x), &yt, &CaviSusieParams::default()).unwrap()
+        fit_susie_ibss(&tensor(x), &yt, &IbssParams::default()).unwrap()
     }
 
-    fn assert_close(a: &CaviSusieResult, b: &CaviSusieResult) {
+    fn assert_close(a: &IbssResult, b: &IbssResult) {
         let close = |u: &[f64], v: &[f64], what: &str| {
             for (s, t) in u.iter().zip(v) {
                 // each effect's prior variance is a numerical maximum, so
@@ -657,7 +656,7 @@ mod tests {
     #[test]
     fn traits_fitted_together_equal_each_alone() {
         let (x, y) = data(300, 30);
-        let res = fit_susie_cavi_traits(&tensor(&x), &y, &CaviSusieParams::default()).unwrap();
+        let res = fit_susie_ibss_traits(&tensor(&x), &y, &IbssParams::default()).unwrap();
         for (t, r) in res.iter().take(2).enumerate() {
             let y_t: Vec<f64> = y.column(t).iter().copied().collect();
             assert_close(r.as_ref().unwrap(), &column_fit(&x, &y_t));
@@ -668,7 +667,7 @@ mod tests {
     #[test]
     fn missing_values_equal_a_fit_on_the_observed_rows() {
         let (x, y) = data(300, 30);
-        let res = fit_susie_cavi_traits(&tensor(&x), &y, &CaviSusieParams::default()).unwrap();
+        let res = fit_susie_ibss_traits(&tensor(&x), &y, &IbssParams::default()).unwrap();
         let obs: Vec<usize> = (0..300).filter(|i| i % 3 != 0).collect();
         let x_obs = x.select_rows(&obs);
         let y_obs: Vec<f64> = obs.iter().map(|&i| y[(i, 2)]).collect();
@@ -684,7 +683,7 @@ mod tests {
         let mut y = y.insert_column(3, 0.0);
         y.set_column(3, &y.column(0).clone_owned());
         y[(5, 3)] = f64::INFINITY;
-        let res = fit_susie_cavi_traits(&tensor(&x), &y, &CaviSusieParams::default()).unwrap();
+        let res = fit_susie_ibss_traits(&tensor(&x), &y, &IbssParams::default()).unwrap();
         let y0: Vec<f64> = y.column(0).iter().copied().collect();
         assert_close(res[0].as_ref().unwrap(), &column_fit(&x, &y0));
         let e1 = res[1].as_ref().unwrap_err().to_string();

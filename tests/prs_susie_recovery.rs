@@ -19,8 +19,8 @@ use fqtl_rs::summary_stats::polygenic_score::{
     compute_all_polygenic_scores_ridge, compute_block_polygenic_scores_ridge,
 };
 use fqtl_rs::summary_stats::LdBlock;
-use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviSusieParams};
-use fqtl_rs::susie::{CaviRss, RssParams};
+use fqtl_rs::susie::ibss::{fit_susie_ibss, IbssParams};
+use fqtl_rs::susie::{IbssRss, RssParams};
 use nalgebra::DMatrix;
 use rand::prelude::*;
 use rand_distr::Normal;
@@ -160,55 +160,55 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
         corr
     );
 
-    // ── CAVI SuSiE: yhat ~ X_causal_block * beta ─────────────────────────
+    // ── IBSS SuSiE: yhat ~ X_causal_block * beta ─────────────────────────
     // Fine-map only the causal block (mimicking per-block fitting)
-    let pip_cavi = run_cavi(&x_block, &yhat, 10, 0.5)?;
+    let pip_ibss = run_ibss(&x_block, &yhat, 10, 0.5)?;
 
     println!(
-        "\n  CAVI SuSiE top PIPs (within causal block, SNPs {}-{}):",
+        "\n  IBSS SuSiE top PIPs (within causal block, SNPs {}-{}):",
         causal_block.snp_start, causal_block.snp_end
     );
     print_top_pips(
-        &pip_cavi,
+        &pip_ibss,
         &effects.shared_causal_indices.iter().copied().collect(),
         10,
     );
 
     // Check: causal SNPs (local indices) should be in top-5
     let local_causal_set: HashSet<usize> = effects.shared_causal_indices.iter().copied().collect();
-    let cavi_recovered = num_in_top(&pip_cavi, &local_causal_set, 5);
+    let ibss_recovered = num_in_top(&pip_ibss, &local_causal_set, 5);
 
     println!(
         "\n  Causal SNPs in top-5 PIPs: {}/{}",
-        cavi_recovered,
+        ibss_recovered,
         local_causal_set.len(),
     );
 
-    // ── RSS CAVI SuSiE ────────────────────────────────────────────────────
+    // ── RSS IBSS SuSiE ────────────────────────────────────────────────────
     let z_block = z.rows(causal_block.snp_start, block_m).clone_owned();
-    let pip_rss_cavi = run_rss_cavi(&x_block, &z_block, 10, 0.5 * n as f64)?;
+    let pip_rss_ibss = run_rss_ibss(&x_block, &z_block, 10, 0.5 * n as f64)?;
 
-    println!("\n  RSS CAVI top PIPs:");
-    print_top_pips(&pip_rss_cavi, &local_causal_set, 10);
+    println!("\n  RSS IBSS top PIPs:");
+    print_top_pips(&pip_rss_ibss, &local_causal_set, 10);
 
-    let rss_cavi_recovered = num_in_top(&pip_rss_cavi, &local_causal_set, 5);
+    let rss_ibss_recovered = num_in_top(&pip_rss_ibss, &local_causal_set, 5);
 
     println!(
-        "\n  Summary — causal in top-5: CAVI(PRS)={}, RSS-CAVI={}  (of {})",
-        cavi_recovered,
-        rss_cavi_recovered,
+        "\n  Summary — causal in top-5: IBSS(PRS)={}, RSS-IBSS={}  (of {})",
+        ibss_recovered,
+        rss_ibss_recovered,
         local_causal_set.len(),
     );
 
     assert!(
-        cavi_recovered >= 1,
-        "CAVI should recover ≥1 causal SNP in top-5, got {}",
-        cavi_recovered,
+        ibss_recovered >= 1,
+        "IBSS should recover ≥1 causal SNP in top-5, got {}",
+        ibss_recovered,
     );
     assert!(
-        rss_cavi_recovered >= 1,
-        "RSS CAVI should recover ≥1 causal SNP in top-5, got {}",
-        rss_cavi_recovered,
+        rss_ibss_recovered >= 1,
+        "RSS IBSS should recover ≥1 causal SNP in top-5, got {}",
+        rss_ibss_recovered,
     );
 
     Ok(())
@@ -276,7 +276,7 @@ fn test_ridge_vs_truncation_prs() -> Result<()> {
 /// n < p regime: more SNPs than individuals.
 ///
 /// Ridge regularization is essential here — without it, D has many near-zero
-/// singular values and the PRS explodes. Tests CAVI on the PRS and on the
+/// singular values and the PRS explodes. Tests IBSS on the PRS and on the
 /// summary statistics (RSS).
 #[test]
 fn test_prs_susie_n_less_than_p() -> Result<()> {
@@ -338,34 +338,34 @@ fn test_prs_susie_n_less_than_p() -> Result<()> {
 
     let local_causal_set: HashSet<usize> = effects.shared_causal_indices.iter().copied().collect();
 
-    // ── CAVI ────────────────────────────────────────────────────────────
-    let pip_cavi = run_cavi(&x_block, &yhat, 10, 0.5)?;
+    // ── IBSS ────────────────────────────────────────────────────────────
+    let pip_ibss = run_ibss(&x_block, &yhat, 10, 0.5)?;
 
-    println!("\n  CAVI top PIPs (n<p):");
-    print_top_pips(&pip_cavi, &local_causal_set, 10);
+    println!("\n  IBSS top PIPs (n<p):");
+    print_top_pips(&pip_ibss, &local_causal_set, 10);
 
-    let cavi_recovered = num_in_top(&pip_cavi, &local_causal_set, 5);
+    let ibss_recovered = num_in_top(&pip_ibss, &local_causal_set, 5);
 
-    // ── RSS CAVI ─────────────────────────────────────────────────────────
+    // ── RSS IBSS ─────────────────────────────────────────────────────────
     let z_block = z.rows(causal_block.snp_start, block_m).clone_owned();
-    let pip_rss_cavi = run_rss_cavi(&x_block, &z_block, 10, 0.5 * n as f64)?;
+    let pip_rss_ibss = run_rss_ibss(&x_block, &z_block, 10, 0.5 * n as f64)?;
 
-    println!("\n  RSS CAVI top PIPs (n<p):");
-    print_top_pips(&pip_rss_cavi, &local_causal_set, 10);
+    println!("\n  RSS IBSS top PIPs (n<p):");
+    print_top_pips(&pip_rss_ibss, &local_causal_set, 10);
 
-    let rss_cavi_recovered = num_in_top(&pip_rss_cavi, &local_causal_set, 5);
+    let rss_ibss_recovered = num_in_top(&pip_rss_ibss, &local_causal_set, 5);
 
     println!(
-        "\n  Causal in top-5: CAVI(PRS)={}, RSS-CAVI={}  (of {})",
-        cavi_recovered,
-        rss_cavi_recovered,
+        "\n  Causal in top-5: IBSS(PRS)={}, RSS-IBSS={}  (of {})",
+        ibss_recovered,
+        rss_ibss_recovered,
         local_causal_set.len(),
     );
 
     assert!(
-        cavi_recovered >= 1,
-        "CAVI n<p: should recover ≥1 causal in top-5, got {}",
-        cavi_recovered,
+        ibss_recovered >= 1,
+        "IBSS n<p: should recover ≥1 causal in top-5, got {}",
+        ibss_recovered,
     );
 
     Ok(())
@@ -453,31 +453,31 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
 
     let local_causal_set: HashSet<usize> = effects.shared_causal_indices.iter().copied().collect();
 
-    // ── CAVI (no polygenic correction) ──────────────────────────────────
-    let pip_cavi = run_cavi(&x_block, &yhat, 10, 0.5)?;
+    // ── IBSS (no polygenic correction) ──────────────────────────────────
+    let pip_ibss = run_ibss(&x_block, &yhat, 10, 0.5)?;
 
-    println!("\n  CAVI top PIPs (with polygenic background):");
-    print_top_pips(&pip_cavi, &local_causal_set, 10);
+    println!("\n  IBSS top PIPs (with polygenic background):");
+    print_top_pips(&pip_ibss, &local_causal_set, 10);
 
-    let cavi_recovered = num_in_top(&pip_cavi, &local_causal_set, 10);
+    let ibss_recovered = num_in_top(&pip_ibss, &local_causal_set, 10);
 
-    // ── RSS CAVI ─────────────────────────────────────────────────────────
+    // ── RSS IBSS ─────────────────────────────────────────────────────────
     let z_block = z.rows(causal_block.snp_start, block_m).clone_owned();
-    let pip_rss_cavi = run_rss_cavi(&x_block, &z_block, 10, 0.5 * n as f64)?;
+    let pip_rss_ibss = run_rss_ibss(&x_block, &z_block, 10, 0.5 * n as f64)?;
 
-    println!("\n  RSS CAVI top PIPs (polygenic):");
-    print_top_pips(&pip_rss_cavi, &local_causal_set, 10);
+    println!("\n  RSS IBSS top PIPs (polygenic):");
+    print_top_pips(&pip_rss_ibss, &local_causal_set, 10);
 
-    let rss_cavi_recovered = num_in_top(&pip_rss_cavi, &local_causal_set, 10);
+    let rss_ibss_recovered = num_in_top(&pip_rss_ibss, &local_causal_set, 10);
 
     println!(
-        "\n  Causal in top-10: CAVI(PRS)={}, RSS-CAVI={}  (of {})",
-        cavi_recovered,
-        rss_cavi_recovered,
+        "\n  Causal in top-10: IBSS(PRS)={}, RSS-IBSS={}  (of {})",
+        ibss_recovered,
+        rss_ibss_recovered,
         local_causal_set.len(),
     );
 
-    let best = cavi_recovered.max(rss_cavi_recovered);
+    let best = ibss_recovered.max(rss_ibss_recovered);
     assert!(
         best >= 1,
         "At least one method should recover ≥1 causal in top-10 (polygenic)",
@@ -486,9 +486,9 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
     Ok(())
 }
 
-/// CAVI SuSiE of the first predicted phenotype `yhat` on a block's
+/// IBSS SuSiE of the first predicted phenotype `yhat` on a block's
 /// genotypes; per-SNP PIPs.
-fn run_cavi(
+fn run_ibss(
     x_block: &DMatrix<f32>,
     yhat: &DMatrix<f32>,
     num_components: usize,
@@ -497,22 +497,22 @@ fn run_cavi(
     let x = x_block.to_tensor(&Device::Cpu)?;
     let y: Vec<f32> = yhat.column(0).iter().copied().collect();
     let y = fqtl_rs::engine::candle_core::Tensor::from_slice(&y, (y.len(),), &Device::Cpu)?;
-    let params = CaviSusieParams {
+    let params = IbssParams {
         num_components,
         max_iter: 200,
         tol: 1e-6,
         prior_variance,
         // on the phenotype scale already
         scale_prior_variance: false,
-        ..CaviSusieParams::default()
+        ..IbssParams::default()
     };
-    let fit = fit_susie_cavi(&x, &y, &params)?;
+    let fit = fit_susie_ibss(&x, &y, &params)?;
     Ok(fit.pip.iter().map(|&v| v as f32).collect())
 }
 
-/// RSS CAVI SuSiE ([`CaviRss`]) on a block's genotypes (standardized here)
+/// RSS IBSS SuSiE ([`IbssRss`]) on a block's genotypes (standardized here)
 /// and z-scores, with a prior variance on the z-score scale; per-SNP PIPs.
-fn run_rss_cavi(
+fn run_rss_ibss(
     x_block: &DMatrix<f32>,
     z_block: &DMatrix<f32>,
     num_components: usize,
@@ -521,12 +521,12 @@ fn run_rss_cavi(
     let mut x = x_block.clone();
     x.scale_columns_inplace();
     let n = x.nrows();
-    let fitter = CaviRss {
-        params: CaviSusieParams {
+    let fitter = IbssRss {
+        params: IbssParams {
             num_components,
             max_iter: 200,
             tol: 1e-6,
-            ..CaviSusieParams::default()
+            ..IbssParams::default()
         },
     };
     let rss = RssParams {

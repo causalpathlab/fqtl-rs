@@ -1,7 +1,7 @@
 //! Simulation: does over-specifying L in SuSiE lead to false positives?
 //!
 //! Setup: n=500, p=200, 2 true causal SNPs (h²≈0.4), LD blocks of 10.
-//! Sweep L ∈ {1, 2, 5, 10, 20, 50} for CAVI SuSiE on individual-level data
+//! Sweep L ∈ {1, 2, 5, 10, 20, 50} for IBSS SuSiE on individual-level data
 //! and on summary statistics (RSS).
 //!
 //! Run: cargo test -p fqtl-rs --test num_components_fp -- --nocapture
@@ -10,8 +10,8 @@ use anyhow::Result;
 use fqtl_rs::engine::candle_core::{Device, Tensor};
 use fqtl_rs::linalg::traits::{ConvertMatOps, MatOps};
 use fqtl_rs::summary_stats::pipeline::RssBlockFitter;
-use fqtl_rs::susie::cavi::{fit_susie_cavi, CaviSusieParams};
-use fqtl_rs::susie::{CaviRss, RssParams};
+use fqtl_rs::susie::ibss::{fit_susie_ibss, IbssParams};
+use fqtl_rs::susie::{IbssRss, RssParams};
 use nalgebra::DMatrix;
 use rand::prelude::*;
 use rand_distr::Normal;
@@ -136,26 +136,26 @@ fn sweep(method: &str, mut fit: impl FnMut(usize) -> Result<Vec<f32>>) -> Result
 }
 
 #[test]
-fn test_cavi_fp_vs_num_components() -> Result<()> {
+fn test_ibss_fp_vs_num_components() -> Result<()> {
     let (x, y) = simulate();
     let x_t = x.to_tensor(&Device::Cpu)?;
     let y_t = Tensor::from_slice(y.as_slice(), N, &Device::Cpu)?;
-    sweep("CAVI SuSiE", |l| {
-        let params = CaviSusieParams {
+    sweep("IBSS SuSiE", |l| {
+        let params = IbssParams {
             num_components: l,
             max_iter: 200,
             tol: 1e-6,
             prior_variance: 1.0,
             scale_prior_variance: false,
-            ..CaviSusieParams::default()
+            ..IbssParams::default()
         };
-        let fit = fit_susie_cavi(&x_t, &y_t, &params)?;
+        let fit = fit_susie_ibss(&x_t, &y_t, &params)?;
         Ok(fit.pip.iter().map(|&v| v as f32).collect())
     })
 }
 
 #[test]
-fn test_rss_cavi_fp_vs_num_components() -> Result<()> {
+fn test_rss_ibss_fp_vs_num_components() -> Result<()> {
     let (x, y) = simulate();
     // marginal z-scores of the standardized genotypes
     let z = x.transpose() * &y / (N as f32).sqrt();
@@ -167,13 +167,13 @@ fn test_rss_cavi_fp_vs_num_components() -> Result<()> {
         prior_var: Some(0.2 * N as f32),
         prior_scale: N as f32,
     };
-    sweep("CAVI SuSiE-RSS", |l| {
-        let fitter = CaviRss {
-            params: CaviSusieParams {
+    sweep("IBSS SuSiE-RSS", |l| {
+        let fitter = IbssRss {
+            params: IbssParams {
                 num_components: l,
                 max_iter: 200,
                 tol: 1e-6,
-                ..CaviSusieParams::default()
+                ..IbssParams::default()
             },
         };
         let fit = fitter.fit_block(&x, &z, &rss, 0)?;

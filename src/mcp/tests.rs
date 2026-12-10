@@ -133,7 +133,7 @@ fn commands_come_from_the_command_line_definition() {
     assert_eq!(flag("num-components")["default"], "10");
     assert_eq!(flag("sumstat")["required"], true);
     assert_eq!(flag("no-ldsc-intercept")["switch"], true);
-    assert_eq!(flag("algorithm")["choices"], json!(["cavi", "mcmc"]));
+    assert_eq!(flag("algorithm")["choices"], json!(["ibss", "mcmc"]));
     assert!(flag("shard").get("positional").is_none());
 
     let merge = call("commands", json!({"command": "merge"}));

@@ -34,7 +34,7 @@ impl McmcSampler {
 }
 
 /// A component on in fewer than this share of the draws gets no credible set:
-/// its effect is more likely absent than present (CAVI's analogue is an
+/// its effect is more likely absent than present (IBSS's analogue is an
 /// effect whose prior variance is estimated at 0).
 const MIN_ON_SHARE: f32 = 0.5;
 

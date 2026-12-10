@@ -23,7 +23,7 @@ existing code in line with them; new code follows them from the start.
 |---|---|
 | Modules | snake_case nouns named for their subject (`plink`, `annotations`, `pip`). Never `util`/`utils`. A name is reused only when a method's module fits the model a data module prepares (`susie::rss` on `summary_stats::rss`). |
 | Settings types | `*Params` in the library; `*Args` only for clap structs in the binary. Results are `*Result`. |
-| Acronyms | Written as words: `SgvbParams`, `RssSvd`, `LdBlock`, `CaviSusieParams`, `McmcFitParams`. |
+| Acronyms | Written as words: `SgvbParams`, `RssSvd`, `LdBlock`, `IbssParams`, `McmcFitParams`. |
 | Fields | Counts `num_*`; variances `*_var`; `max_iter`, `tol`, `learning_rate`, `num_mc_samples`, `seed`. |
 | Functions | `read_*` / `write_*` for files, `parse_*` for strings, `simulate_*` for a public simulator, `sample_*` for one random draw, `fit_*` for estimators, `estimate_*` for a statistical estimate that is not a model fit (LD blocks, LDSC intercept, a prior variance), `compute_*` for deterministic values. |
 
@@ -102,7 +102,7 @@ existing code in line with them; new code follows them from the start.
     SuSiE sets are at 95% coverage and dropped when their members' smallest
     absolute correlation is below 0.5 (susieR's purity filter); NATTO's are
     its selected effects' sets at `--coverage`. As susieR's `susie_get_cs`, an
-    inactive CAVI effect (prior variance at most 1e-9) has no set and no part
+    inactive IBSS effect (prior variance at most 1e-9) has no set and no part
     in `pip`, and a set with the same members as an earlier effect's is listed
     once, under the earlier label.
 - Other tables are `{out}.<what>.parquet`. The variant column is always
