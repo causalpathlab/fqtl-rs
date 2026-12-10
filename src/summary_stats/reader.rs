@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::{info, warn};
 use nalgebra::DMatrix;
 use rust_htslib::bgzf;
@@ -155,8 +155,9 @@ pub fn read_sumstat_zscores_with_n(
     let mut n_matched_pos: usize = 0;
     let mut n_matched_id: usize = 0;
 
-    for line in buf_reader.lines() {
-        let line = line?;
+    for (line_no, line) in buf_reader.lines().enumerate() {
+        let at = || format!("{path}:{}", line_no + 1);
+        let line = line.with_context(at)?;
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -193,7 +194,8 @@ pub fn read_sumstat_zscores_with_n(
 
         if fields.len() < min_fields {
             anyhow::bail!(
-                "Sumstat line has {} fields, expected at least {}: {}",
+                "{}: {} fields, expected at least {}: {}",
+                at(),
                 fields.len(),
                 min_fields,
                 line
@@ -201,7 +203,7 @@ pub fn read_sumstat_zscores_with_n(
         }
 
         let chr = fields[c.chr];
-        let pos: u64 = fields[c.end].parse()?;
+        let pos: u64 = fields[c.end].parse().with_context(at)?;
         let snp_id = c.snp_id.map(|i| fields[i]);
         let sum_a1 = c.a1.map(|i| fields[i]);
         let sum_a2 = c.a2.map(|i| fields[i]);
@@ -214,8 +216,12 @@ pub fn read_sumstat_zscores_with_n(
                 trait_keys.len() - 1
             }
         };
-        let n: u64 = c.n.map(|i| fields[i].parse()).transpose()?.unwrap_or(0);
-        let z: f32 = fields[c.z].parse()?;
+        let n: u64 =
+            c.n.map(|i| fields[i].parse())
+                .transpose()
+                .with_context(at)?
+                .unwrap_or(0);
+        let z: f32 = fields[c.z].parse().with_context(at)?;
 
         // Match to reference panel: prefer chr+pos, fall back to snp_id
         let ref_idx = if has_pos {

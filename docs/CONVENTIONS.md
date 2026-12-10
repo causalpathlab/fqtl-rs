@@ -48,13 +48,17 @@ existing code in line with them; new code follows them from the start.
   | output prefix | `-o, --output` (required) |
 
 - Every choice is a `value_enum`; every flag has help text; every argument group
-  has a `help_heading`. Groups used by more than one command live in
+  has a `help_heading`. A flag with a valid range says so with a value parser
+  (`at_least`, `positive`, `non_negative` in `src/cli/common.rs`), so clap
+  rejects a bad value with the flag's name before anything runs. Groups used by more than one command live in
   `src/cli/common.rs`.
 
 ## Outputs
 
 - Every command writes `{out}.parameters.json` with keys `command`, `version`
-  and `args` (serialized, not `Debug`), plus a method summary where there is one.
+  and `args` (serialized, not `Debug`; keyed by long flag name, defaults
+  included), then the run's own summary. A command's `run` returns that summary
+  and `main` writes the file, so no command writes it itself.
 - Fine-mapping methods share one format:
   - `{out}.results.bed.gz`: `#chr start end snp_id [trait] block pip cs
     posterior_mean posterior_se z_marginal`, then method-specific columns.
@@ -86,7 +90,7 @@ existing code in line with them; new code follows them from the start.
 - Return `anyhow::Result`, with `.context()` wherever a file is read.
 - No `unwrap`/`expect`/`assert!` on user input; keep those for internal
   invariants.
-- Each command logs one start line and one finish line.
+- Each command logs one start line and one finish line (written by `main`).
 
 ## Checks before every commit
 

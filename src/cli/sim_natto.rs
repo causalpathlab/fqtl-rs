@@ -1,3 +1,4 @@
+use super::common::at_least;
 use anyhow::Result;
 use clap::Args;
 use fqtl_rs::io::genotype::GenotypeMatrix;
@@ -7,9 +8,11 @@ use fqtl_rs::simulation::dosage_confounded::{
     simulate_dosage_confounded, DosageSimParams, EffectMode, NoiseModel,
 };
 use log::info;
+use serde::Serialize;
 use std::io::Write;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct SimNattoArgs {
     #[arg(
         short,
@@ -18,13 +21,13 @@ pub struct SimNattoArgs {
     )]
     pub output: Box<str>,
 
-    #[arg(long, default_value = "2000", help = "Number of individuals")]
+    #[arg(long, value_parser = at_least(1), default_value = "2000", help = "Number of individuals")]
     pub num_individuals: usize,
 
-    #[arg(long, default_value = "40", help = "Number of variants")]
+    #[arg(long, value_parser = at_least(1), default_value = "40", help = "Number of variants")]
     pub num_snps: usize,
 
-    #[arg(long, default_value = "10", help = "Variants per LD block")]
+    #[arg(long, value_parser = at_least(1), default_value = "10", help = "Variants per LD block")]
     pub block_size: usize,
 
     #[arg(
@@ -113,6 +116,7 @@ pub struct SimNattoArgs {
         default_value = "gaussian",
         help = "Outcome noise: gaussian, t3 (heavy tails), skewed (centered chi-square 1), vqtl (null variants scale the noise sd)"
     )]
+    #[serde(serialize_with = "noise_name")]
     pub noise: NoiseModel,
 
     #[arg(
@@ -136,7 +140,13 @@ pub struct SimNattoArgs {
     pub seed: u64,
 }
 
-pub fn sim_natto(args: &SimNattoArgs) -> Result<()> {
+/// `--noise` as spelled on the command line.
+fn noise_name<S: serde::Serializer>(noise: &NoiseModel, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(noise.name())
+}
+
+/// Simulate and write the outputs; returns the run summary for the parameters file.
+pub fn sim_natto(args: &SimNattoArgs) -> Result<serde_json::Value> {
     mkdir_parent(&args.output)?;
     let modes = args
         .modes
@@ -225,14 +235,20 @@ pub fn sim_natto(args: &SimNattoArgs) -> Result<()> {
     }
     w.flush()?;
 
+    let causal: Vec<&str> = sim
+        .causal
+        .iter()
+        .map(|&j| geno.snp_ids[j].as_ref())
+        .collect();
     info!(
         "sim-natto: {} individuals × {} variants, causal {:?}; wrote {out}.*",
         geno.num_individuals(),
         geno.num_snps(),
-        sim.causal
-            .iter()
-            .map(|&j| geno.snp_ids[j].as_ref())
-            .collect::<Vec<_>>()
+        causal
     );
-    Ok(())
+    Ok(serde_json::json!({
+        "num_individuals": geno.num_individuals(),
+        "num_snps": geno.num_snps(),
+        "causal": causal,
+    }))
 }

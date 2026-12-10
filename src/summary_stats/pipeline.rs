@@ -19,9 +19,7 @@ use rust_htslib::tpool::ThreadPool;
 use crate::io::plink::BedReader;
 
 use crate::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
-use crate::io::results::{
-    write_credible_sets, write_parameters, write_variant_results, CredibleSetRow, VariantRow,
-};
+use crate::io::results::{write_credible_sets, write_variant_results, CredibleSetRow, VariantRow};
 use crate::stats::{set_of_each_variable, CredibleSet};
 use crate::summary_stats::rss::RssSvd;
 use crate::summary_stats::{
@@ -325,37 +323,30 @@ pub fn read_genotypes(args: &GenotypeInputParams) -> Result<GenotypeMatrix> {
     let mut geno = reader.read(args.max_individuals, Some(region))?;
 
     // Apply --keep / --remove individual filtering
-    if let Some(ref keep_val) = args.keep {
-        let keep_ids = parse_individual_ids(keep_val)?;
-        let keep_indices: Vec<usize> = geno
-            .individual_ids
-            .iter()
-            .enumerate()
-            .filter(|(_, id)| keep_ids.contains(id.as_ref()))
-            .map(|(i, _)| i)
+    let filter = match (&args.keep, &args.remove) {
+        (Some(value), _) => Some(("--keep", value, true)),
+        (None, Some(value)) => Some(("--remove", value, false)),
+        (None, None) => None,
+    };
+    if let Some((flag, value, keep)) = filter {
+        let (ids, read_as) = parse_individual_ids(value)?;
+        let rows: Vec<usize> = (0..geno.num_individuals())
+            .filter(|&i| ids.contains(geno.individual_ids[i].as_ref()) == keep)
             .collect();
+        ensure!(
+            !rows.is_empty(),
+            "{flag} {value} (read as {read_as}) leaves no genotyped individual{}",
+            match args.max_individuals {
+                Some(n) => format!(" among the first {n} (--max-individuals)"),
+                None => String::new(),
+            }
+        );
         let n_before = geno.num_individuals();
-        filter_individuals(&mut geno, &keep_indices);
+        filter_individuals(&mut geno, &rows);
         info!(
-            "Kept {}/{} individuals (--keep)",
+            "{flag}: kept {}/{} individuals",
             geno.num_individuals(),
             n_before
-        );
-    } else if let Some(ref remove_val) = args.remove {
-        let remove_ids = parse_individual_ids(remove_val)?;
-        let keep_indices: Vec<usize> = geno
-            .individual_ids
-            .iter()
-            .enumerate()
-            .filter(|(_, id)| !remove_ids.contains(id.as_ref()))
-            .map(|(i, _)| i)
-            .collect();
-        let n_before = geno.num_individuals();
-        filter_individuals(&mut geno, &keep_indices);
-        info!(
-            "Removed {}/{} individuals (--remove)",
-            n_before - geno.num_individuals(),
-            n_before,
         );
     }
     Ok(geno)
@@ -573,21 +564,15 @@ pub fn run_blocks<F: RssBlockFitter>(
     Ok(block_results)
 }
 
-/// Write `{output}.results.bed.gz`, `{output}.credible_sets.tsv.gz` and
-/// `{output}.parameters.json` for an RSS run.
-///
-/// The parameters JSON holds the shared input and run settings, merged with
-/// `extra_params` (method-specific settings).
+/// Write `{output}.results.bed.gz` and `{output}.credible_sets.tsv.gz` for
+/// an RSS run; returns its summary (sizes, the median sample size, the LD
+/// rank and λ) for the parameters file.
 pub fn write_sumstat_output(
     input: &SumstatInput,
     block_results: &[(usize, BlockFitResult)],
-    input_params: &SumstatInputParams,
     run: &RssRunParams,
     output: &str,
-    extra_params: serde_json::Value,
-) -> Result<()> {
-    let t = input.zscores.ncols();
-
+) -> Result<serde_json::Value> {
     write_fine_mapping(
         output,
         &observed_results(block_results, &input.blocks, &input.zscores),
@@ -597,33 +582,15 @@ pub fn write_sumstat_output(
         &input.geno,
     )?;
 
-    let mut params = serde_json::json!({
-        "sumstat_file": input_params.sumstat,
-        "bed_prefix": input_params.reference.bed_prefix,
-        "chromosome": input_params.reference.chromosome,
+    Ok(serde_json::json!({
         "num_individuals": input.geno.num_individuals(),
         "num_snps": input.geno.num_snps(),
-        "num_traits": t,
         "traits": &input.trait_names,
         "median_n": input.median_n,
         "num_blocks": input.blocks.len(),
-        "num_components": run.num_components,
         "max_rank": input.max_rank,
         "lambda": rss_lambda(run.lambda, input.max_rank),
-        "seed": run.seed,
-        "pve_adjust": input_params.pve_adjust,
-        "ldsc_intercept": run.ldsc_intercept,
-    });
-
-    if let (Some(base), Some(extra)) = (params.as_object_mut(), extra_params.as_object()) {
-        for (k, v) in extra {
-            base.insert(k.clone(), v.clone());
-        }
-    }
-
-    write_parameters(&format!("{}.parameters.json", output), &params)?;
-
-    Ok(())
+    }))
 }
 
 // ── Helper functions ────────────────────────────────────────────────────────
@@ -663,8 +630,9 @@ pub fn report_top_hits(
     }
 }
 
-/// Parse individual IDs from either a file path or a comma-separated list.
-pub(crate) fn parse_individual_ids(value: &str) -> Result<HashSet<Box<str>>> {
+/// Parse individual IDs from either a file path or a comma-separated list;
+/// also says which of the two `value` was read as.
+pub(crate) fn parse_individual_ids(value: &str) -> Result<(HashSet<Box<str>>, &'static str)> {
     if value.contains(',') || !std::path::Path::new(value).is_file() {
         let ids: HashSet<Box<str>> = value
             .split(',')
@@ -674,7 +642,7 @@ pub(crate) fn parse_individual_ids(value: &str) -> Result<HashSet<Box<str>>> {
             .collect();
         ensure!(!ids.is_empty(), "Empty individual ID list");
         info!("Parsed {} individual IDs from command line", ids.len());
-        Ok(ids)
+        Ok((ids, "a comma-separated ID list"))
     } else {
         let lines = read_lines(value)?;
         let mut ids: HashSet<Box<str>> = Default::default();
@@ -693,7 +661,7 @@ pub(crate) fn parse_individual_ids(value: &str) -> Result<HashSet<Box<str>>> {
         }
         ensure!(!ids.is_empty(), "No individual IDs found in {}", value);
         info!("Read {} individual IDs from {}", ids.len(), value);
-        Ok(ids)
+        Ok((ids, "a file"))
     }
 }
 

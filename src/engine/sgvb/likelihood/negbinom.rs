@@ -56,10 +56,12 @@ impl NegativeBinomialLikelihood {
 
 impl BlackBoxLikelihood for NegativeBinomialLikelihood {
     fn log_likelihood(&self, etas: &[&Tensor]) -> Result<Tensor> {
-        assert!(
-            etas.len() >= 2,
-            "NegativeBinomialLikelihood requires 2 etas (log_mean, log_dispersion)"
-        );
+        if etas.len() < 2 {
+            candle_core::bail!(
+                "NegativeBinomialLikelihood needs 2 etas (log_mean, log_dispersion), got {}",
+                etas.len()
+            );
+        }
 
         let log_mu_raw = etas[0]; // log-mean: (S, n, k)
         let log_r_raw = etas[1]; // log-dispersion: (S, n, k)

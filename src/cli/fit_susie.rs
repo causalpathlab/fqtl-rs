@@ -6,8 +6,8 @@ use anyhow::{ensure, Result};
 use clap::Args;
 use log::{info, warn};
 use nalgebra::DMatrix;
+use serde::Serialize;
 
-use fqtl_rs::io::results::write_parameters;
 use fqtl_rs::linalg::dmatrix::{subset_columns, subset_rows};
 use fqtl_rs::linalg::traits::MatOps;
 use fqtl_rs::stats::{is_degenerate, mean_sd, standardize};
@@ -23,29 +23,36 @@ use fqtl_rs::susie::fit_block_cavi;
 use std::borrow::Cow;
 
 use super::common::{
-    skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, PhenotypeArgs, RunArgs, SeedArgs,
-    SusieModelArgs,
+    at_least, non_negative, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, PhenotypeArgs,
+    RunArgs, SeedArgs, SusieModelArgs,
 };
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 #[command(mut_arg("chromosome", |a| a.required(true)))]
 pub struct FitSusieArgs {
     #[command(flatten)]
+    #[serde(flatten)]
     pub genotypes: GenotypeArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub phenotype: PhenotypeArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub ld: LdBlockArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub genes: GeneArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub model: SusieModelArgs,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value_t = 100,
         help_heading = "Algorithm",
@@ -55,6 +62,7 @@ pub struct FitSusieArgs {
 
     #[arg(
         long,
+        value_parser = non_negative::<f64>(),
         default_value_t = 1e-3,
         help_heading = "Algorithm",
         help = "ELBO convergence tolerance"
@@ -62,15 +70,17 @@ pub struct FitSusieArgs {
     pub tol: f64,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub rng: SeedArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub run: RunArgs,
 }
 
-pub fn run(args: &FitSusieArgs) -> Result<()> {
+/// Fit and write the outputs; returns the run summary for the parameters file.
+pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
     args.run.init()?;
-    info!("Starting fit-susie");
 
     // ── data ────────────────────────────────────────────────────────────
     // missing calls stay missing: each block is standardized on its observed calls
@@ -167,26 +177,15 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
     report_top_hits(&results, &blocks, names, &geno);
     let out = &args.run.output;
     write_fine_mapping(out, &results, &blocks, names, &[], &geno)?;
-    write_parameters(
-        &format!("{out}.parameters.json"),
-        &serde_json::json!({
-            "command": "fit-susie",
-            "algorithm": "cavi",
-            "num_components": args.model.num_components,
-            "prior_var": params.prior_variance,
-            "num_iterations": args.num_iterations,
-            "tol": args.tol,
-            "num_individuals": n,
-            "num_snps": geno.num_snps(),
-            "num_covariates": pheno.w.ncols(),
-            "num_blocks": blocks.len(),
-            "traits": names,
-            "skipped_traits": skipped_json(names, &skipped),
-            "seed": args.rng.seed,
-        }),
-    )?;
-    info!("fit-susie completed successfully");
-    Ok(())
+    Ok(serde_json::json!({
+        "prior_var": params.prior_variance,
+        "num_individuals": n,
+        "num_snps": geno.num_snps(),
+        "num_covariates": pheno.w.ncols(),
+        "num_blocks": blocks.len(),
+        "traits": names,
+        "skipped_traits": skipped_json(names, &skipped),
+    }))
 }
 
 /// Each column of `y` (NaN = missing) on its observed rows: the residual after

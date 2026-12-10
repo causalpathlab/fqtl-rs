@@ -91,6 +91,29 @@ fn natto_and_susie_share_the_output_format() {
             }
         }
         assert!(labelled > 0, "{out}: no credible set");
-        assert!(std::path::Path::new(&p(&format!("{out}.parameters.json"))).exists());
     }
+
+    // every command writes {out}.parameters.json: command, version, and its
+    // arguments keyed by flag name, defaults included
+    for (out, command) in [
+        ("sim", "sim-natto"),
+        ("natto", "fit-natto"),
+        ("susie", "fit-susie"),
+    ] {
+        let text = std::fs::read_to_string(p(&format!("{out}.parameters.json"))).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["command"], command, "{out}");
+        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"), "{out}");
+        assert_eq!(json["args"]["output"], p(out), "{out}");
+        assert!(json["args"]["seed"].is_u64(), "{out}: {text}");
+    }
+    let susie = std::fs::read_to_string(p("susie.parameters.json")).unwrap();
+    let susie: serde_json::Value = serde_json::from_str(&susie).unwrap();
+    assert_eq!(susie["args"]["chromosome"], "1");
+    assert_eq!(susie["args"]["bed-prefix"], bed);
+    assert!(susie["args"]["num-components"].is_u64());
+    assert!(
+        susie["num_blocks"].is_u64(),
+        "the run's own summary is kept"
+    );
 }

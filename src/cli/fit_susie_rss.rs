@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
 use log::info;
 use nalgebra::DMatrix;
+use serde::Serialize;
 
 use fqtl_rs::linalg::dmatrix::subset_columns;
 
@@ -19,11 +20,13 @@ use fqtl_rs::susie::cavi::CaviSusieParams;
 use fqtl_rs::susie::{fit_block_cavi, BlockFitResult, CaviRss, McmcFitParams, McmcSampler};
 
 use super::common::{
-    skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, RunArgs, SeedArgs, SusieModelArgs,
+    at_least, non_negative, positive, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, RunArgs,
+    SeedArgs, SusieModelArgs,
 };
 
 /// Inference algorithm for `fit-susie-rss`.
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum RssAlgorithm {
     /// Coordinate ascent (IBSS), as susieR's susie_rss
     Cavi,
@@ -32,7 +35,8 @@ pub enum RssAlgorithm {
     Mcmc,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 #[command(mut_arg("chromosome", |a| a.required(true)))]
 pub struct FitSusieRssArgs {
     #[arg(
@@ -51,15 +55,19 @@ pub struct FitSusieRssArgs {
 
     /// LD reference panel.
     #[command(flatten)]
+    #[serde(flatten)]
     pub reference: GenotypeArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub ld: LdBlockArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub genes: GeneArgs,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         help_heading = "RSS Eigenspace",
         help = "Max rank for per-block rSVD (default: reference panel sample size n)"
@@ -68,6 +76,7 @@ pub struct FitSusieRssArgs {
 
     #[arg(
         long,
+        value_parser = positive::<f64>(),
         help_heading = "RSS Eigenspace",
         help = "SVD regularization lambda (default: 0.1 / max_rank)"
     )]
@@ -88,6 +97,7 @@ pub struct FitSusieRssArgs {
     pub no_ldsc_intercept: bool,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub model: SusieModelArgs,
 
     #[arg(
@@ -108,6 +118,7 @@ pub struct FitSusieRssArgs {
 
     #[arg(
         long,
+        value_parser = positive::<f32>(),
         default_value_t = 0.1,
         help_heading = "Algorithm",
         help = "Ridge regularization λ for --prs: inv(D + λI)"
@@ -115,6 +126,7 @@ pub struct FitSusieRssArgs {
     pub ridge_lambda: f32,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value_t = 100,
         help_heading = "Algorithm",
@@ -124,6 +136,7 @@ pub struct FitSusieRssArgs {
 
     #[arg(
         long,
+        value_parser = non_negative::<f64>(),
         default_value_t = 1e-3,
         help_heading = "Algorithm",
         help = "ELBO convergence tolerance (cavi)"
@@ -131,6 +144,7 @@ pub struct FitSusieRssArgs {
     pub tol: f64,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value_t = 2000,
         help_heading = "MCMC",
@@ -149,6 +163,7 @@ pub struct FitSusieRssArgs {
     pub warmup: usize,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value_t = 2,
         help_heading = "MCMC",
@@ -157,9 +172,11 @@ pub struct FitSusieRssArgs {
     pub thin: usize,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub rng: SeedArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub run: RunArgs,
 }
 
@@ -183,9 +200,9 @@ impl FitSusieRssArgs {
     }
 }
 
-pub fn run(args: &FitSusieRssArgs) -> Result<()> {
+/// Fit and write the outputs; returns the run summary for the parameters file.
+pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
     args.run.init()?;
-    info!("Starting fit-susie-rss");
     let algo = args.algorithm()?;
     let num_jobs = args.run.num_jobs();
     let run = RssRunParams {
@@ -202,8 +219,7 @@ pub fn run(args: &FitSusieRssArgs) -> Result<()> {
         run.num_jobs
     );
 
-    let input_params = args.input_params();
-    let mut input = read_sumstat_input(&input_params)?;
+    let mut input = read_sumstat_input(&args.input_params())?;
     let skipped = assign_traits_to_blocks(args, &mut input)?;
 
     // --prs fits predicted phenotypes, not z-scores
@@ -212,24 +228,16 @@ pub fn run(args: &FitSusieRssArgs) -> Result<()> {
     });
     info!("prior_var: {prior_var:.4}");
 
-    let (results, mut extra_params) = match (algo, args.prs) {
+    let results = match (algo, args.prs) {
         (RssAlgorithm::Mcmc, _) => fit_mcmc(args, &input, &run, prior_var)?,
         (_, true) => fit_prs(args, &input, &run, prior_var)?,
         (RssAlgorithm::Cavi, false) => fit_cavi(args, &input, &run, prior_var)?,
     };
-    extra_params["prior_var"] = prior_var.into();
-    extra_params["skipped_traits"] = skipped_json(&input.trait_names, &skipped);
 
-    write_sumstat_output(
-        &input,
-        &results,
-        &input_params,
-        &run,
-        &args.run.output,
-        extra_params,
-    )?;
-    info!("fit-susie-rss completed successfully");
-    Ok(())
+    let mut summary = write_sumstat_output(&input, &results, &run, &args.run.output)?;
+    summary["prior_var"] = prior_var.into();
+    summary["skipped_traits"] = skipped_json(&input.trait_names, &skipped);
+    Ok(summary)
 }
 
 type BlockResults = Vec<(usize, BlockFitResult)>;
@@ -285,18 +293,11 @@ fn fit_cavi(
     input: &SumstatInput,
     run: &RssRunParams,
     prior_var: f32,
-) -> Result<(BlockResults, serde_json::Value)> {
+) -> Result<BlockResults> {
     let fitter = CaviRss {
         params: cavi_params(args, run, prior_var),
     };
-    let results = run_blocks(input, &fitter, run)?;
-    let extra_params = serde_json::json!({
-        "command": "fit-susie-rss",
-        "algorithm": "cavi",
-        "num_iterations": args.num_iterations,
-        "tol": args.tol,
-    });
-    Ok((results, extra_params))
+    run_blocks(input, &fitter, run)
 }
 
 /// MCMC (Gibbs sampling of SuSiE's model) on the RSS likelihood.
@@ -305,7 +306,7 @@ fn fit_mcmc(
     input: &SumstatInput,
     run: &RssRunParams,
     prior_var: f32,
-) -> Result<(BlockResults, serde_json::Value)> {
+) -> Result<BlockResults> {
     info!(
         "MCMC: L={}, num_mcmc_samples={}, warmup={}, thin={}",
         run.num_components, args.num_mcmc_samples, args.warmup, args.thin,
@@ -319,16 +320,7 @@ fn fit_mcmc(
         thin: args.thin,
     });
 
-    let results = run_blocks(input, &fitter, run)?;
-
-    let extra_params = serde_json::json!({
-        "command": "fit-susie-rss",
-        "algorithm": "mcmc",
-        "num_mcmc_samples": args.num_mcmc_samples,
-        "warmup": args.warmup,
-        "thin": args.thin,
-    });
-    Ok((results, extra_params))
+    run_blocks(input, &fitter, run)
 }
 
 /// Ridge-PRS route: predict phenotypes from z-scores, then fit SuSiE on them.
@@ -337,7 +329,7 @@ fn fit_prs(
     input: &SumstatInput,
     run: &RssRunParams,
     prior_var: f32,
-) -> Result<(BlockResults, serde_json::Value)> {
+) -> Result<BlockResults> {
     let t = input.zscores.ncols();
     // a missing z-score counts as no association
     let z0 = input.zscores.map(|z| if z.is_nan() { 0.0 } else { z });
@@ -380,11 +372,5 @@ fn fit_prs(
 
     input.report_top_hits(&results);
 
-    let extra_params = serde_json::json!({
-        "command": "fit-susie-rss",
-        "algorithm": "cavi",
-        "prs": true,
-        "ridge_lambda": args.ridge_lambda,
-    });
-    Ok((results, extra_params))
+    Ok(results)
 }

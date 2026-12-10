@@ -1,3 +1,4 @@
+use super::common::at_least;
 use anyhow::Result;
 use clap::Args;
 use fqtl_rs::io::text::mkdir_parent;
@@ -6,6 +7,7 @@ use nalgebra::DMatrix;
 use rand::SeedableRng;
 use rayon::prelude::*;
 use rust_htslib::tpool::ThreadPool;
+use serde::Serialize;
 
 use fqtl_rs::io::plink::BedReader;
 
@@ -22,7 +24,8 @@ use fqtl_rs::summary_stats::{
     LdBlockParams, LdScoreWriter, SnpWriterParams, SumstatWriter,
 };
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct SimSumstatArgs {
     // ── Input ────────────────────────────────────────────────────────────
     #[arg(long, help = "PLINK BED file prefix (without .bed/.bim/.fam)")]
@@ -37,14 +40,14 @@ pub struct SimSumstatArgs {
     #[arg(long, help = "Right genomic position bound (bp)")]
     pub right_bound: Option<u64>,
 
-    #[arg(long, help = "Max individuals to use from genotype file")]
+    #[arg(long, value_parser = at_least(1), help = "Max individuals to use from genotype file")]
     pub max_individuals: Option<usize>,
 
     #[arg(long, default_value = "42", help = "Random seed")]
     pub seed: u64,
 
     // ── Trait parameters ─────────────────────────────────────────────────
-    #[arg(long, default_value = "10", help = "Number of traits to simulate")]
+    #[arg(long, value_parser = at_least(1), default_value = "10", help = "Number of traits to simulate")]
     pub num_traits: usize,
 
     #[arg(
@@ -134,6 +137,7 @@ pub struct SimSumstatArgs {
     pub ld_block_file: Option<Box<str>>,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value = "500",
         help = "Landmark SNPs for Nystrom LD block estimation"
@@ -141,6 +145,7 @@ pub struct SimSumstatArgs {
     pub num_landmarks: usize,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value = "20",
         help = "rSVD components for LD block estimation"
@@ -150,7 +155,7 @@ pub struct SimSumstatArgs {
     #[arg(long, default_value = "50", help = "Minimum LD block size in SNPs")]
     pub min_block_snps: usize,
 
-    #[arg(long, default_value = "5000", help = "Maximum LD block size in SNPs")]
+    #[arg(long, value_parser = at_least(1), default_value = "5000", help = "Maximum LD block size in SNPs")]
     pub max_block_snps: usize,
 
     // ── Output ───────────────────────────────────────────────────────────
@@ -162,9 +167,9 @@ const SEED_CONFOUNDERS: u64 = 100;
 const SEED_PHENOTYPE: u64 = 200;
 const SEED_EFFECTS: u64 = 300;
 
-pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<()> {
+/// Simulate and write the outputs; returns the run summary for the parameters file.
+pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<serde_json::Value> {
     mkdir_parent(&args.output)?;
-    info!("Starting sim-sumstat");
 
     // Create htslib thread pool for parallel BGZF compression
     let num_threads = rayon::current_num_threads().max(1) as u32;
@@ -281,8 +286,7 @@ pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<()> {
                     block_h2,
                     block_seed,
                 ),
-            }
-            .expect("Failed to sample genetic effects");
+            }?;
 
             let x_block = geno
                 .genotypes
@@ -290,9 +294,9 @@ pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<()> {
                 .clone_owned();
 
             let g_block = compute_genetic_values(&x_block, &effects);
-            (block_idx, effects, g_block)
+            Ok((block_idx, effects, g_block))
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     // Accumulate genetic values (sequential reduction)
     let mut g_total = DMatrix::<f32>::zeros(n, t);
@@ -319,7 +323,7 @@ pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<()> {
             1.0 / m as f64,
         );
         let mut rng_poly = rand::rngs::StdRng::seed_from_u64(args.seed + SEED_EFFECTS + 999999);
-        let normal = rand_distr::Normal::new(0.0f32, (1.0 / m as f32).sqrt()).unwrap();
+        let normal = rand_distr::Normal::new(0.0f32, (1.0 / m as f32).sqrt())?;
 
         // beta_poly: p x T, each element ~ N(0, 1/p)
         let beta_poly = DMatrix::from_fn(m, t, |_, _| {
@@ -477,36 +481,13 @@ pub fn sim_sumstat(args: &SimSumstatArgs) -> Result<()> {
     sumstat_writer.finish()?;
     ld_writer.finish()?;
 
-    // ── Step 5: Write parameters ─────────────────────────────────────────
-    let param_file = format!("{}.parameters.json", args.output);
-    let params = serde_json::json!({
-        "command": "sim-sumstat",
+    Ok(serde_json::json!({
         "num_individuals": n,
         "num_snps": m,
-        "num_traits": t,
         "num_blocks": num_blocks,
         "num_causal_blocks": num_causal_blocks,
-        "num_shared_causal_per_block": args.num_shared_causal,
-        "num_independent_causal_per_block": args.num_independent_causal,
-        "h2_sparse": args.h2_sparse,
-        "h2_polygenic": args.h2_polygenic,
-        "num_confounders": args.num_confounders,
-        "num_hidden_factors": args.num_hidden_factors,
         "pve_confounders": pve_conf,
-        "ld_block_file": args.ld_block_file,
-        "num_landmarks": args.num_landmarks,
-        "num_ld_components": args.num_ld_components,
-        "min_block_snps": args.min_block_snps,
-        "max_block_snps": args.max_block_snps,
-        "seed": args.seed,
-        "bed_prefix": args.bed_prefix,
-        "chromosome": args.chromosome,
-    });
-    std::fs::write(&param_file, serde_json::to_string_pretty(&params)?)?;
-    info!("Wrote parameters: {}", param_file);
-
-    info!("sim-sumstat completed successfully");
-    Ok(())
+    }))
 }
 
 /// Write a dense trait-by-trait matrix as a gzipped TSV with a header row.

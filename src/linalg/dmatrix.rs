@@ -57,9 +57,9 @@ where
     }
 
     let ncols = matrices[0].ncols();
-    assert!(
+    anyhow::ensure!(
         matrices.iter().all(|m| m.ncols() == ncols),
-        "should have the same number of columns"
+        "concatenating matrices with different numbers of columns"
     );
 
     let rows = matrices
@@ -84,9 +84,9 @@ where
     }
 
     let nrows = matrices[0].nrows();
-    assert!(
+    anyhow::ensure!(
         matrices.iter().all(|m| m.nrows() == nrows),
-        "should have the same number of rows"
+        "concatenating matrices with different numbers of rows"
     );
 
     let cols = matrices

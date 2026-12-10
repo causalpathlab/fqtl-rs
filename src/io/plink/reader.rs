@@ -4,7 +4,7 @@
 //! by the FaST-LMM Team (Apache-2.0), stripped of Python/numpy/pyo3
 //! dependencies. See <https://github.com/fastlmm/bed-reader>.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use log::info;
 use nalgebra::DMatrix;
 use rayon::iter::ParallelBridge;
@@ -389,6 +389,11 @@ impl GenotypeReader for BedReader {
         let num_individuals = max_individuals
             .map(|max| max.min(num_individuals_total))
             .unwrap_or(num_individuals_total);
+        ensure!(
+            num_individuals > 0,
+            "{}: no individuals to read",
+            self.bed.bed_path.display()
+        );
 
         // Filter SNPs by genomic region if specified
         let snp_indices: Option<Vec<usize>> = if let Some(ref r) = region {
@@ -408,7 +413,16 @@ impl GenotypeReader for BedReader {
             info!("Selected {} SNPs within region", indices.len());
 
             if indices.is_empty() {
-                anyhow::bail!("No SNPs found in specified genomic region");
+                let bound = |b: Option<u64>| b.map_or(String::new(), |b| b.to_string());
+                let span = match (r.left_bound, r.right_bound) {
+                    (None, None) => String::new(),
+                    (l, u) => format!(", bp {}..{}", bound(l), bound(u)),
+                };
+                anyhow::bail!(
+                    "{}: no SNPs on chromosome {}{span}",
+                    self.bed.bed_path.display(),
+                    r.chromosome.as_deref().unwrap_or("(any)"),
+                );
             }
 
             Some(indices)
@@ -596,6 +610,8 @@ mod tests {
         let kept = reader.read(None, None).unwrap().genotypes;
         assert!(kept[(1, 1)].is_nan());
         assert_eq!(kept[(0, 1)], 0.0);
+        // reading no individuals is an error, not a panic
+        assert!(reader.read(Some(0), None).is_err());
     }
 
     #[test]

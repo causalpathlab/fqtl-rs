@@ -4,8 +4,9 @@ use fqtl_rs::engine::candle_core::{DType, Device, Tensor};
 use fqtl_rs::engine::candle_nn::{Optimizer, VarBuilder, VarMap};
 use fqtl_rs::io::tensor::IoOps;
 use log::info;
+use serde::Serialize;
 
-use super::common::{DeviceArgs, RunArgs};
+use super::common::{at_least, positive, DeviceArgs, RunArgs};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -169,7 +170,8 @@ where
 // CLI types
 //
 
-#[derive(Clone, Debug, ValueEnum)]
+#[derive(Clone, Debug, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum LikelihoodType {
     /// Gaussian: y ~ N(X*β, exp(X_var*γ))
     Gaussian,
@@ -180,7 +182,8 @@ pub enum LikelihoodType {
 }
 
 /// Variational family for the coefficients.
-#[derive(Clone, Debug, ValueEnum)]
+#[derive(Clone, Debug, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum VariationalType {
     /// Mean-field Gaussian
     Gaussian,
@@ -188,7 +191,8 @@ pub enum VariationalType {
     Susie,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct FitRegressionArgs {
     #[arg(
         short,
@@ -262,6 +266,7 @@ pub struct FitRegressionArgs {
     pub num_components: usize,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value_t = 500,
         help_heading = "SGVB",
@@ -271,6 +276,7 @@ pub struct FitRegressionArgs {
 
     #[arg(
         long,
+        value_parser = positive::<f64>(),
         default_value_t = 0.01,
         help_heading = "SGVB",
         help = "AdamW learning rate"
@@ -278,6 +284,7 @@ pub struct FitRegressionArgs {
     pub learning_rate: f64,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value_t = 50,
         help_heading = "SGVB",
@@ -286,9 +293,11 @@ pub struct FitRegressionArgs {
     pub num_mc_samples: usize,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub device: DeviceArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub run: RunArgs,
 }
 
@@ -723,7 +732,8 @@ fn run_negbin_susie(ctx: RegressionContext) -> Result<()> {
 // Main entry point
 //
 
-pub fn run(args: &FitRegressionArgs) -> Result<()> {
+/// Fit and write the outputs; returns the run summary for the parameters file.
+pub fn run(args: &FitRegressionArgs) -> Result<serde_json::Value> {
     // Validate argument combinations
     if matches!(args.model, VariationalType::Susie) && args.num_components == 0 {
         anyhow::bail!("--num-components must be greater than 0 with --model susie");
@@ -755,6 +765,11 @@ pub fn run(args: &FitRegressionArgs) -> Result<()> {
 
     let x = x_loaded.tensor;
     let y = y_loaded.tensor;
+    let summary = serde_json::json!({
+        "num_samples": x.dim(0)?,
+        "num_features": x.dim(1)?,
+        "num_outputs": y.dim(1)?,
+    });
 
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
@@ -803,5 +818,6 @@ pub fn run(args: &FitRegressionArgs) -> Result<()> {
             run_negbin_gaussian(mk_ctx(x, y, vb))
         }
         (LikelihoodType::Negbin, VariationalType::Susie) => run_negbin_susie(mk_ctx(x, y, vb)),
-    }
+    }?;
+    Ok(summary)
 }

@@ -12,6 +12,8 @@ use cli::sim_sumstat::*;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
+use log::info;
+use serde::Serialize;
 
 const LOGO: &str = include_str!("../logo.txt");
 
@@ -46,7 +48,10 @@ struct Cli {
     commands: Commands,
 }
 
-#[derive(Subcommand)]
+/// Serialized as `{"command": <subcommand name>, "args": {...}}`; serde's
+/// kebab-case variant names are clap's subcommand names.
+#[derive(Subcommand, Serialize)]
+#[serde(tag = "command", content = "args", rename_all = "kebab-case")]
 enum Commands {
     /// Simulate genotype data via Wright-Fisher forward simulation → PLINK BED
     SimGeno(SimGenoArgs),
@@ -66,6 +71,36 @@ enum Commands {
     FitRegression(FitRegressionArgs),
 }
 
+impl Commands {
+    /// The output prefix: `{out}.parameters.json` and the command's files.
+    fn output(&self) -> &str {
+        match self {
+            Commands::SimGeno(a) => &a.output,
+            Commands::SimSumstat(a) => &a.output,
+            Commands::SimMediation(a) => &a.output,
+            Commands::SimNatto(a) => &a.output,
+            Commands::FitNatto(a) => &a.run.output,
+            Commands::FitSusie(a) => &a.run.output,
+            Commands::FitSusieRss(a) => &a.run.output,
+            Commands::FitRegression(a) => &a.run.output,
+        }
+    }
+
+    /// Run the command; returns its summary for the parameters file.
+    fn run(&self) -> Result<serde_json::Value> {
+        match self {
+            Commands::SimGeno(a) => sim_geno(a),
+            Commands::SimSumstat(a) => sim_sumstat(a),
+            Commands::SimMediation(a) => sim_mediation(a),
+            Commands::SimNatto(a) => sim_natto(a),
+            Commands::FitNatto(a) => cli::fit_natto::run(a),
+            Commands::FitSusie(a) => cli::fit_susie::run(a),
+            Commands::FitSusieRss(a) => cli::fit_susie_rss::run(a),
+            Commands::FitRegression(a) => cli::fit_regression::run(a),
+        }
+    }
+}
+
 fn main() -> Result<()> {
     // Show logo if help is requested
     if std::env::args().any(|arg| arg == "--help" || arg == "-h") {
@@ -82,24 +117,19 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter))
         .init();
 
-    match &cli.commands {
-        Commands::SimGeno(args) => {
-            sim_geno(args)?;
-        }
-        Commands::SimSumstat(args) => {
-            sim_sumstat(args)?;
-        }
-        Commands::SimMediation(args) => {
-            sim_mediation(args)?;
-        }
-        Commands::SimNatto(args) => {
-            sim_natto(args)?;
-        }
-        Commands::FitNatto(args) => cli::fit_natto::run(args)?,
-        Commands::FitSusie(args) => cli::fit_susie::run(args)?,
-        Commands::FitSusieRss(args) => cli::fit_susie_rss::run(args)?,
-        Commands::FitRegression(args) => cli::fit_regression::run(args)?,
-    }
+    let command = &cli.commands;
+    // serialized first: a failure here must not come after a long run
+    let mut tagged = serde_json::to_value(command)?;
+    let name = tagged["command"].as_str().unwrap_or_default().to_owned();
+    let args = tagged["args"].take();
 
+    let started = std::time::Instant::now();
+    info!("fqtl {name} {}: started", env!("CARGO_PKG_VERSION"));
+    let summary = command.run()?;
+    fqtl_rs::io::results::write_parameters(command.output(), &name, args, summary)?;
+    info!(
+        "fqtl {name}: finished in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
 }

@@ -20,6 +20,9 @@ pub struct SumstatRecord {
 ///   SE = sqrt(RSS / (n-2)) / sqrt(X_j'X_j)
 ///   z = beta_hat / SE
 ///   p from Student's t(n-2)
+///
+/// With fewer than 3 individuals SE, z and p are NaN (z = 0, p = 1 for a
+/// monomorphic SNP, as with more).
 pub fn compute_block_sumstats(
     x_block: &DMatrix<f32>,
     phenotypes: &DMatrix<f32>,
@@ -42,8 +45,9 @@ pub fn compute_block_sumstats(
     // X'Y: M_b x T (BLAS dgemm)
     let xty = x_block.transpose() * phenotypes;
 
-    // Student's t distribution for p-values
-    let t_dist = StudentsT::new(0.0, 1.0, df).unwrap();
+    // Student's t distribution for p-values; none with fewer than 3
+    // individuals, which leave no residual degree of freedom
+    let t_dist = StudentsT::new(0.0, 1.0, df).ok();
 
     let mut records = Vec::with_capacity(m_b * t);
 
@@ -67,6 +71,17 @@ pub fn compute_block_sumstats(
         for trait_idx in 0..t {
             let xty_jt = xty[(j, trait_idx)];
             let beta = xty_jt / xtx_j;
+            let Some(t_dist) = &t_dist else {
+                records.push(SumstatRecord {
+                    trait_idx,
+                    snp_idx: global_snp_offset + j,
+                    beta,
+                    se: f32::NAN,
+                    z: f32::NAN,
+                    pvalue: f64::NAN,
+                });
+                continue;
+            };
 
             // RSS = yTy - beta * xTy
             let rss = (yty_diag[trait_idx] - beta * xty_jt).max(0.0);
@@ -110,6 +125,20 @@ pub fn compute_yty_diagonal(phenotypes: &DMatrix<f32>) -> Vec<f32> {
 mod tests {
     use super::*;
     use crate::linalg::traits::SampleOps;
+
+    #[test]
+    fn two_individuals_leave_no_degree_of_freedom() {
+        let x = DMatrix::<f32>::from_row_slice(2, 2, &[1.0, 0.0, -1.0, 0.0]);
+        let y = DMatrix::<f32>::from_row_slice(2, 1, &[0.5, -0.2]);
+        let records = compute_block_sumstats(&x, &y, &compute_yty_diagonal(&y), 0);
+        assert_eq!(records.len(), 2);
+        let r = &records[0];
+        assert!((r.beta - 0.35).abs() < 1e-6);
+        assert!(r.se.is_nan() && r.z.is_nan() && r.pvalue.is_nan());
+        // a monomorphic SNP is an observed null, as with more individuals
+        let r = &records[1];
+        assert_eq!((r.beta, r.z, r.pvalue), (0.0, 0.0, 1.0));
+    }
 
     #[test]
     fn test_compute_block_sumstats_null() {

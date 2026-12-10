@@ -3,7 +3,6 @@ use clap::Args;
 use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::parquet::{write_table, Column};
 use fqtl_rs::io::plink::BedReader;
-use fqtl_rs::io::results::write_parameters;
 use fqtl_rs::linalg::dmatrix::subset_columns;
 use fqtl_rs::natto::logistic::LogitParams;
 use fqtl_rs::natto::rounds::{bonferroni_cutoff, NUM_CUTS};
@@ -17,23 +16,31 @@ use fqtl_rs::summary_stats::LdBlock;
 use log::{info, warn};
 use nalgebra::DMatrix;
 use rustc_hash::FxHashMap as HashMap;
+use serde::Serialize;
 
 use super::common::{
-    skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, PhenotypeArgs, RunArgs, SeedArgs,
+    at_least, positive, skipped_json, within, GeneArgs, GenotypeArgs, LdBlockArgs, PhenotypeArgs,
+    RunArgs, SeedArgs,
 };
+use std::ops::Bound::Excluded;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct FitNattoArgs {
     #[command(flatten)]
+    #[serde(flatten)]
     pub genotypes: GenotypeArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub phenotype: PhenotypeArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub ld: LdBlockArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub genes: GeneArgs,
 
     #[arg(
@@ -44,6 +51,7 @@ pub struct FitNattoArgs {
     pub pc_bed: Option<Box<str>>,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value_t = 5,
         help_heading = "Ancestry",
@@ -52,6 +60,7 @@ pub struct FitNattoArgs {
     pub num_pcs: usize,
 
     #[arg(
+        value_parser = at_least(1),
         short = 'L',
         long,
         default_value_t = 10,
@@ -61,6 +70,7 @@ pub struct FitNattoArgs {
     pub num_components: usize,
 
     #[arg(
+        value_parser = at_least(2),
         long,
         default_value_t = 5,
         help_heading = "NATTO",
@@ -70,6 +80,7 @@ pub struct FitNattoArgs {
 
     #[arg(
         long,
+        value_parser = within((Excluded(0.0), Excluded(1.0))),
         default_value_t = 0.95,
         help_heading = "NATTO",
         help = "Credible-set coverage"
@@ -78,6 +89,7 @@ pub struct FitNattoArgs {
 
     #[arg(
         long,
+        value_parser = within(0.0..0.5),
         default_value_t = 0.01,
         help_heading = "NATTO",
         help = "Clip propensities to [clip, 1-clip]"
@@ -86,6 +98,7 @@ pub struct FitNattoArgs {
 
     #[arg(
         long,
+        value_parser = positive::<f64>(),
         help_heading = "NATTO",
         help = "Stopping cutoff on |z| (default: Bonferroni, qnorm(1 - 0.05/(2p)))",
         long_help = "Stopping cutoff on |z|. Default: Bonferroni, qnorm(1 - 0.05/(2p)), where p\n\
@@ -96,6 +109,7 @@ pub struct FitNattoArgs {
 
     #[arg(
         long,
+        value_parser = positive::<f64>(),
         default_value_t = 0.2,
         help_heading = "NATTO",
         help = "ABF prior sd of an effect, as a fraction of sd(y)"
@@ -119,6 +133,7 @@ pub struct FitNattoArgs {
     pub max_eta_levels: usize,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value_t = LogitParams::default().max_iter,
         help_heading = "NATTO",
@@ -128,6 +143,7 @@ pub struct FitNattoArgs {
 
     #[arg(
         long,
+        value_parser = positive::<f64>(),
         default_value_t = LogitParams::default().tol,
         help_heading = "NATTO",
         help = "Propensity fits stop once a Newton step changes the penalized log-likelihood by at most this times 1 + |log-likelihood|"
@@ -143,9 +159,11 @@ pub struct FitNattoArgs {
     pub backfit_sweeps: usize,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub rng: SeedArgs,
 
     #[command(flatten)]
+    #[serde(flatten)]
     pub run: RunArgs,
 }
 
@@ -156,7 +174,8 @@ struct TraitFit {
     res: NattoResult,
 }
 
-pub fn run(args: &FitNattoArgs) -> Result<()> {
+/// Fit and write the outputs; returns the run summary for the parameters file.
+pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     args.run.init()?;
 
     // ── data ────────────────────────────────────────────────────────────
@@ -287,27 +306,21 @@ pub fn run(args: &FitNattoArgs) -> Result<()> {
             serde_json::json!({
                 "trait": names[f.trait_idx],
                 "block": f.block,
-                "num_variants": block.num_snps(),
+                "num_snps": block.num_snps(),
                 "rounds_run": f.res.history.len(),
                 "cutoff": f.res.cutoff,
                 "backfit_sweeps_run": f.res.backfit_sweeps_run,
             })
         })
         .collect();
-    write_parameters(
-        &format!("{out}.parameters.json"),
-        &serde_json::json!({
-            "method": "natto",
-            "num_individuals": n,
-            "num_variants": p,
-            "covariates": w.ncols(),
-            "num_blocks": blocks.len(),
-            "traits": per_trait,
-            "skipped_traits": skipped_json(names, &skipped),
-            "args": format!("{args:?}"),
-        }),
-    )?;
-    Ok(())
+    Ok(serde_json::json!({
+        "num_individuals": n,
+        "num_snps": p,
+        "num_covariates": w.ncols(),
+        "num_blocks": blocks.len(),
+        "traits": per_trait,
+        "skipped_traits": skipped_json(names, &skipped),
+    }))
 }
 
 /// Top `k` PCs of the genome-wide genotypes at `prefix`, for the kept

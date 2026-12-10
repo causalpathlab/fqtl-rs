@@ -12,11 +12,13 @@ use fqtl_rs::summary_stats::{assign_traits, LdBlock, LdBlockParams, TraitAssignm
 use log::{info, warn};
 use nalgebra::{DMatrix, DVector};
 use rustc_hash::FxHashMap as HashMap;
+use serde::Serialize;
 
 // ── Run: output, threads, seed ───────────────────────────────────────────────
 
 /// Output prefix and thread count; every fit command takes these.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct RunArgs {
     #[arg(
         short,
@@ -57,7 +59,8 @@ impl RunArgs {
 }
 
 /// Random seed, for commands whose randomness can be seeded.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct SeedArgs {
     #[arg(long, default_value_t = 42, help_heading = "Run", help = "Random seed")]
     pub seed: u64,
@@ -66,7 +69,8 @@ pub struct SeedArgs {
 // ── Device ───────────────────────────────────────────────────────────────────
 
 /// Hardware backend for SGVB (fit-regression).
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum DeviceKind {
     Cpu,
     Cuda,
@@ -74,7 +78,8 @@ pub enum DeviceKind {
 }
 
 /// Compute device for SGVB fits (fit-regression).
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct DeviceArgs {
     #[arg(
         long,
@@ -107,7 +112,8 @@ impl DeviceArgs {
 // ── Genotypes ────────────────────────────────────────────────────────────────
 
 /// A PLINK BED region and the individuals to use from it.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct GenotypeArgs {
     #[arg(
         long,
@@ -138,6 +144,7 @@ pub struct GenotypeArgs {
     pub right_bound: Option<u64>,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         help_heading = "Genotypes",
         help = "Subsample to at most N individuals"
@@ -187,7 +194,8 @@ impl From<&GenotypeArgs> for GenotypeInputParams {
 // ── LD blocks ────────────────────────────────────────────────────────────────
 
 /// LD blocks: read from a file, or estimated from the genotypes.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct LdBlockArgs {
     #[arg(
         long,
@@ -200,6 +208,7 @@ pub struct LdBlockArgs {
     pub ld_blocks: Option<Box<str>>,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value_t = 500,
         help_heading = "LD Blocks",
@@ -208,6 +217,7 @@ pub struct LdBlockArgs {
     pub num_landmarks: usize,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value_t = 20,
         help_heading = "LD Blocks",
@@ -224,6 +234,7 @@ pub struct LdBlockArgs {
     pub min_block_snps: usize,
 
     #[arg(
+        value_parser = at_least(1),
         long,
         default_value_t = 5000,
         help_heading = "LD Blocks",
@@ -252,9 +263,11 @@ impl LdBlockArgs {
 // ── SuSiE model ──────────────────────────────────────────────────────────────
 
 /// SuSiE model settings shared by `fit-susie` and `fit-susie-rss`.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct SusieModelArgs {
     #[arg(
+        value_parser = at_least(1),
         short = 'L',
         long,
         default_value_t = 10,
@@ -266,7 +279,7 @@ pub struct SusieModelArgs {
     #[arg(
         long,
         help_heading = "Model",
-        value_parser = parse_positive,
+        value_parser = positive::<f32>(),
         help = "Prior variance of one effect",
         long_help = "Prior variance of one effect. CAVI starts each effect there and then\n\
                      estimates its own prior variance (an effect estimated at 0 is\n\
@@ -279,17 +292,72 @@ pub struct SusieModelArgs {
     pub prior_var: Option<f32>,
 }
 
+// ── Value checks (clap reports a failure with the flag's name) ─────────────
+
+/// A count of at least `min`.
+pub fn at_least(min: usize) -> impl Fn(&str) -> Result<usize> + Clone + Send + Sync + 'static {
+    move |s| {
+        let v: usize = s.parse()?;
+        ensure!(v >= min, "must be at least {min}");
+        Ok(v)
+    }
+}
+
+/// A finite number in `range`, e.g. `(Excluded(0.0), Excluded(1.0))` or
+/// `0.0..0.5`.
+pub fn within<T, R>(range: R) -> impl Fn(&str) -> Result<T> + Clone + Send + Sync + 'static
+where
+    T: num_traits::Float + std::str::FromStr + std::fmt::Display + Send + Sync + 'static,
+    T::Err: std::error::Error + Send + Sync + 'static,
+    R: std::ops::RangeBounds<T> + Clone + Send + Sync + 'static,
+{
+    use std::ops::Bound::*;
+    let lower = match range.start_bound() {
+        Included(a) => format!("[{a}"),
+        Excluded(a) => format!("({a}"),
+        Unbounded => "(-inf".into(),
+    };
+    let upper = match range.end_bound() {
+        Included(b) => format!("{b}]"),
+        Excluded(b) => format!("{b})"),
+        Unbounded => "inf)".into(),
+    };
+    move |s| {
+        let v: T = s.parse()?;
+        ensure!(
+            v.is_finite() && range.contains(&v),
+            "must be a finite number in {lower}, {upper}"
+        );
+        Ok(v)
+    }
+}
+
 /// A finite number above 0.
-fn parse_positive(s: &str) -> Result<f32> {
-    let v: f32 = s.parse()?;
-    ensure!(v.is_finite() && v > 0.0, "must be a finite number above 0");
-    Ok(v)
+pub fn positive<T>() -> impl Fn(&str) -> Result<T> + Clone + Send + Sync + 'static
+where
+    T: num_traits::Float + std::str::FromStr + std::fmt::Display + Send + Sync + 'static,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    within((
+        std::ops::Bound::Excluded(T::zero()),
+        std::ops::Bound::Unbounded,
+    ))
+}
+
+/// A finite number of at least 0.
+pub fn non_negative<T>() -> impl Fn(&str) -> Result<T> + Clone + Send + Sync + 'static
+where
+    T: num_traits::Float + std::str::FromStr + std::fmt::Display + Send + Sync + 'static,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    within(T::zero()..)
 }
 
 // ── Genes ────────────────────────────────────────────────────────────────────
 
 /// Gene annotations that place each trait (gene) in an LD block.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct GeneArgs {
     #[arg(
         long,
@@ -363,7 +431,8 @@ pub fn skipped_json(names: &[Box<str>], skipped: &[(usize, String)]) -> serde_js
 // ── Phenotypes ───────────────────────────────────────────────────────────────
 
 /// Phenotype and covariate tables for individual-level fits.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct PhenotypeArgs {
     #[arg(
         long,
@@ -595,6 +664,33 @@ mod tests {
     struct Model {
         #[command(flatten)]
         model: SusieModelArgs,
+    }
+
+    #[test]
+    fn value_checks_reject_what_is_out_of_range() {
+        let unit = within((
+            std::ops::Bound::Excluded(0.0),
+            std::ops::Bound::Excluded(1.0),
+        ));
+        assert_eq!(unit("0.5").unwrap(), 0.5);
+        assert!(unit("0").is_err() && unit("1").is_err() && unit("nan").is_err());
+        let half = within(0.0..0.5);
+        assert!(half("0").is_ok() && half("0.5").is_err());
+        assert_eq!(
+            unit("2").unwrap_err().to_string(),
+            "must be a finite number in (0, 1)",
+        );
+        let two = at_least(2);
+        assert_eq!(two("2").unwrap(), 2);
+        assert!(two("1").is_err() && two("x").is_err() && two("-1").is_err());
+        assert_eq!(positive::<f32>()("0.5").unwrap(), 0.5);
+        for bad in ["0", "-1", "nan", "inf", "x"] {
+            assert!(positive::<f64>()(bad).is_err(), "{bad}");
+        }
+        assert_eq!(non_negative::<f64>()("0").unwrap(), 0.0);
+        for bad in ["-0.1", "nan", "inf"] {
+            assert!(non_negative::<f32>()(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

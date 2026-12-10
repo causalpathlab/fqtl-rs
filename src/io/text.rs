@@ -6,6 +6,7 @@ pub const VERBOSE_LOG_FILTER: &str = "info";
 /// Default `env_logger` filter when verbose mode is off.
 pub const QUIET_LOG_FILTER: &str = "warn";
 
+use anyhow::Context;
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
 use std::fs::File;
@@ -75,7 +76,7 @@ pub fn read_lines_of_words_generic<T>(
     input_file: &str,
     hdr_line: i64,
     parse_header_fn: impl Fn(&str) -> Vec<Box<str>> + Sync,
-    parse_fn: impl Fn(&str) -> Vec<T> + Sync,
+    parse_fn: impl Fn(&str) -> anyhow::Result<Vec<T>> + Sync,
 ) -> anyhow::Result<ReadLinesResult<T>>
 where
     T: Send,
@@ -86,46 +87,34 @@ where
         !(line.starts_with('#') || line.starts_with('%'))
     }
 
-    let lines_raw: Vec<Box<str>> = buf_reader
-        .lines()
-        .map_while(Result::ok)
-        .map(|x| x.into_boxed_str())
-        .filter(|x| is_not_comment_line(x.as_ref()))
-        .collect();
-
-    let mut header = vec![];
-
-    // Parsing takes more time, so split them into parallel jobs
-    let mut lines: Vec<(usize, Vec<T>)> = if hdr_line < 0 {
-        lines_raw
-            .iter()
-            .enumerate()
-            .par_bridge()
-            .map(|(i, s)| (i, parse_fn(s)))
-            .collect()
-    } else {
-        let n_skip = hdr_line as usize;
-        if lines_raw.len() < (n_skip + 1) {
-            return Err(anyhow::anyhow!("not enough data"));
+    // (line number from 1, text) of every line that is not a comment
+    let mut lines_raw: Vec<(usize, Box<str>)> = Vec::new();
+    for (i, line) in buf_reader.lines().enumerate() {
+        let line = line.with_context(|| format!("{input_file}:{}", i + 1))?;
+        if is_not_comment_line(&line) {
+            lines_raw.push((i + 1, line.into_boxed_str()));
         }
-
-        header.extend(parse_header_fn(&lines_raw[n_skip]));
-
-        lines_raw[(n_skip + 1)..]
-            .iter()
-            .enumerate()
-            .par_bridge()
-            .map(|(i, s)| (i, parse_fn(s)))
-            .collect()
-    };
-
-    if lines.len() > 100_000 {
-        lines.par_sort_by_key(|&(i, _)| i);
-    } else {
-        lines.sort_by_key(|&(i, _)| i);
     }
 
-    let lines = lines.into_iter().map(|(_, x)| x).collect();
+    let mut header = vec![];
+    let body = if hdr_line < 0 {
+        &lines_raw[..]
+    } else {
+        let n_skip = hdr_line as usize;
+        anyhow::ensure!(
+            lines_raw.len() > n_skip,
+            "{input_file}: no header at line {}",
+            n_skip + 1
+        );
+        header.extend(parse_header_fn(&lines_raw[n_skip].1));
+        &lines_raw[(n_skip + 1)..]
+    };
+
+    // Parsing takes more time, so lines are parsed in parallel, in order
+    let lines = body
+        .par_iter()
+        .map(|(no, s)| parse_fn(s).with_context(|| format!("{input_file}:{no}")))
+        .collect::<anyhow::Result<_>>()?;
     Ok(ReadLinesResult { lines, header })
 }
 
@@ -147,16 +136,14 @@ where
 {
     let delim = delim.into(); // Convert the input delimiter into the Delimiter enum
 
-    let parse_fn = move |line: &str| -> Vec<T> {
+    let parse = |x: &str| {
+        x.parse::<T>()
+            .map_err(|e| anyhow::anyhow!("cannot parse '{x}': {e:?}"))
+    };
+    let parse_fn = move |line: &str| -> anyhow::Result<Vec<T>> {
         match &delim {
-            Delimiter::Str(s) => line
-                .split(s.as_str())
-                .map(|x| x.parse::<T>().expect("failed to parse"))
-                .collect(),
-            Delimiter::Chars(chars) => line
-                .split(chars.as_slice())
-                .map(|x| x.parse::<T>().expect("failed to parse"))
-                .collect(),
+            Delimiter::Str(s) => line.split(s.as_str()).map(parse).collect(),
+            Delimiter::Chars(chars) => line.split(chars.as_slice()).map(parse).collect(),
         }
     };
 
@@ -185,7 +172,7 @@ pub fn read_lines_of_words(
             .collect()
     };
 
-    read_lines_of_words_generic(input_file, hdr_line, parse_fn, parse_fn)
+    read_lines_of_words_generic(input_file, hdr_line, parse_fn, |line| Ok(parse_fn(line)))
 }
 
 ///
@@ -251,7 +238,7 @@ pub fn read_lines_of_words_delim(
         }
     };
 
-    read_lines_of_words_generic(input_file, hdr_line, parse_fn, parse_fn)
+    read_lines_of_words_generic(input_file, hdr_line, parse_fn, |line| Ok(parse_fn(line)))
 }
 
 ////////////////////////////////////////////////////////////
@@ -267,7 +254,8 @@ pub fn open_buf_reader(input_file: &str) -> anyhow::Result<Box<dyn BufRead>> {
     let ext = Path::new(input_file).extension().and_then(|x| x.to_str());
     match ext {
         Some("gz") | Some("bgz") | Some("bgzf") => {
-            let input_file = File::open(input_file)?;
+            let input_file =
+                File::open(input_file).with_context(|| format!("opening {input_file}"))?;
             // `MultiGzDecoder`, not `GzDecoder`: BGZF and anything else
             // written by `bgzip` is a concatenation of gzip members, and a
             // decoder that stops after the first one drops the rest of the
@@ -278,8 +266,8 @@ pub fn open_buf_reader(input_file: &str) -> anyhow::Result<Box<dyn BufRead>> {
             Ok(Box::new(BufReader::with_capacity(1 << 20, decoder)))
         }
         _ => {
-            // dbg!(input_file);
-            let input_file = File::open(input_file)?;
+            let input_file =
+                File::open(input_file).with_context(|| format!("opening {input_file}"))?;
             Ok(Box::new(BufReader::new(input_file)))
         }
     }
@@ -294,7 +282,8 @@ pub fn open_bgzf_writer(
     path: &str,
     tpool: Option<&rust_htslib::tpool::ThreadPool>,
 ) -> anyhow::Result<rust_htslib::bgzf::Writer> {
-    let mut writer = rust_htslib::bgzf::Writer::from_path(path)?;
+    let mut writer =
+        rust_htslib::bgzf::Writer::from_path(path).with_context(|| format!("creating {path}"))?;
     if let Some(tp) = tpool {
         writer.set_thread_pool(tp)?;
     }
@@ -314,21 +303,13 @@ pub fn open_buf_writer(output_file: &str) -> anyhow::Result<Box<dyn std::io::Wri
         return Ok(Box::new(std::io::BufWriter::new(std::io::stderr())));
     }
 
-    // take a look at the extension
-    let output_file = Path::new(output_file);
-    let ext = output_file.extension().and_then(|x| x.to_str());
-
-    match ext {
-        Some("gz") => {
-            let output_file = File::create(output_file)?;
-            let encoder =
-                flate2::write::GzEncoder::new(output_file, flate2::Compression::default());
-            Ok(Box::new(BufWriter::new(encoder)))
-        }
-        _ => {
-            let output_file = File::create(output_file)?;
-            Ok(Box::new(BufWriter::new(output_file)))
-        }
+    let file = File::create(output_file).with_context(|| format!("creating {output_file}"))?;
+    match Path::new(output_file).extension().and_then(|x| x.to_str()) {
+        Some("gz") => Ok(Box::new(BufWriter::new(flate2::write::GzEncoder::new(
+            file,
+            flate2::Compression::default(),
+        )))),
+        _ => Ok(Box::new(BufWriter::new(file))),
     }
 }
 
