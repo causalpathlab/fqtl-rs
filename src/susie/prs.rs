@@ -15,24 +15,13 @@ use nalgebra::DMatrix;
 /// `y_block` (NaN = missing) at once, sharing the work on `x_block`. A column that
 /// cannot be fitted gets zero PIPs and effects, with a warning.
 ///
-/// Each effect's prior variance is estimated, starting from `prior_var`.
 pub fn fit_block_cavi(
     x_block: &DMatrix<f32>,
     y_block: &DMatrix<f32>,
-    num_components: usize,
-    max_iter: usize,
-    tol: f64,
-    prior_var: f32,
+    params: &CaviSusieParams,
 ) -> Result<BlockFitResult> {
-    let params = CaviSusieParams {
-        num_components,
-        max_iter,
-        tol,
-        prior_variance: f64::from(prior_var),
-        ..CaviSusieParams::default()
-    };
     let x = x_block.to_tensor(&Device::Cpu)?;
-    let fits = fit_susie_cavi_traits(&x, &y_block.map(f64::from), &params)?;
+    let fits = fit_susie_cavi_traits(&x, &y_block.map(f64::from), params)?;
     Ok(cavi_block_result(fits, x_block).0)
 }
 

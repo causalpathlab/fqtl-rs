@@ -116,14 +116,19 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
     let per_block = &assigned.per_block;
 
     // ── fit ─────────────────────────────────────────────────────────────
-    let prior_var = args
-        .model
-        .prior_var
-        .unwrap_or(CaviSusieParams::default().prior_variance as f32);
+    let mut params = CaviSusieParams {
+        num_components: args.model.num_components,
+        max_iter: args.num_iterations,
+        tol: args.tol,
+        ..CaviSusieParams::default()
+    };
+    if let Some(v) = args.model.prior_var {
+        params.prior_variance = v.into();
+    }
     let num_jobs = args.run.num_jobs();
     info!(
         "CAVI: L={}, prior_var={}, jobs: {}",
-        args.model.num_components, prior_var, num_jobs
+        params.num_components, params.prior_variance, num_jobs
     );
     // a skipped (under 10 variants) or failed block: zero results, but its
     // marginal z-scores are still reported
@@ -153,14 +158,7 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
             let x_block = block_genotypes(&geno, block);
             let y_block = subset_columns(&y, traits.iter().copied())?;
             let z = marginal_z(&x_block, &y_block)?;
-            let fit = fit_block_cavi(
-                &x_block,
-                &y_block,
-                args.model.num_components,
-                args.num_iterations,
-                args.tol,
-                prior_var,
-            )?;
+            let fit = fit_block_cavi(&x_block, &y_block, &params)?;
             Ok(BlockTraitFit::new(traits.clone(), fit, z))
         },
     )?;
@@ -175,7 +173,7 @@ pub fn run(args: &FitSusieArgs) -> Result<()> {
             "command": "fit-susie",
             "algorithm": "cavi",
             "num_components": args.model.num_components,
-            "prior_var": prior_var,
+            "prior_var": params.prior_variance,
             "num_iterations": args.num_iterations,
             "tol": args.tol,
             "num_individuals": n,

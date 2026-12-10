@@ -134,13 +134,12 @@ pub struct RssParams {
     pub ldsc_intercept: bool,
 }
 
-/// Prior variance of one effect: `h2 / num_components`, at least 1e-4, where
-/// `h2` is the heritability of one LD block (each block has its own effects).
-///
-/// When `n` is provided (RSS mode), it is scaled by `n` to convert from
-/// per-SD variance to z-score-scale variance.
-pub fn adaptive_prior_var(h2: f32, num_components: usize, n: Option<u64>) -> f32 {
-    (h2 / num_components as f32).max(1e-4) * n.unwrap_or(1) as f32
+/// Prior variance of one effect: `h2 / num_components`, where `h2` is the
+/// heritability of one LD block (each block has its own effects), at least 1e-4
+/// so that a zero h² estimate leaves the effects a prior. `scale` is n on the
+/// z-score scale, 1 on the phenotype scale.
+fn adaptive_prior_var(h2: f32, num_components: usize, scale: f32) -> f32 {
+    (h2 / num_components as f32).max(1e-4) * scale
 }
 
 // ── Settings ────────────────────────────────────────────────────────────────
@@ -406,7 +405,7 @@ impl RssRunParams {
 ///
 /// Uses the nalgebra-based RSS SVD (`RssSvd`) for h² estimation. The value is
 /// on the z-score scale with `z_scale`, else on the phenotype scale (for
-/// fits to predicted phenotypes); see [`adaptive_prior_var`].
+/// fits to predicted phenotypes).
 pub fn estimate_adaptive_prior_var(
     input: &SumstatInput,
     num_components: usize,
@@ -459,8 +458,8 @@ pub fn estimate_adaptive_prior_var(
         cells,
     );
 
-    let n = z_scale.then_some(input.median_n);
-    adaptive_prior_var(h2_block, num_components, n)
+    let scale = if z_scale { input.median_n as f32 } else { 1.0 };
+    adaptive_prior_var(h2_block, num_components, scale)
 }
 
 /// Fit every LD block with `fit` and return `(block index, result)` in block order.
@@ -817,42 +816,20 @@ mod tests {
     #[test]
     fn adaptive_prior_var_is_h2_per_effect() {
         // h² / L, on the z-score scale times n, floored at 1e-4 per effect
-        assert!((adaptive_prior_var(0.3, 10, None) - 0.03).abs() < 1e-7);
-        assert!((adaptive_prior_var(0.3, 10, Some(1000)) - 30.0).abs() < 1e-4);
-        assert!((adaptive_prior_var(1e-6, 10, None) - 1e-4).abs() < 1e-9);
+        assert!((adaptive_prior_var(0.3, 10, 1.0) - 0.03).abs() < 1e-7);
+        assert!((adaptive_prior_var(0.3, 10, 1000.0) - 30.0).abs() < 1e-4);
+        assert!((adaptive_prior_var(1e-6, 10, 1.0) - 1e-4).abs() < 1e-9);
     }
 
     /// A summary-statistics input with `copies` identical blocks of `g`, each
     /// with the z-scores `z` (variants × traits).
     fn sumstat_input(g: &DMatrix<f32>, z: &DMatrix<f32>, copies: usize) -> SumstatInput {
         let (n, m) = g.shape();
-        let blocks = (0..copies)
-            .map(|c| LdBlock {
-                block_idx: c,
-                snp_start: c * m,
-                snp_end: (c + 1) * m,
-                chr: "1".into(),
-                bp_start: (c * m) as u64,
-                bp_end: ((c + 1) * m) as u64,
-            })
-            .collect();
-        let stack = |a: &DMatrix<f32>, by_rows: bool| {
-            let parts = vec![a.clone(); copies];
-            if by_rows {
-                DMatrix::from_fn(a.nrows() * copies, a.ncols(), |i, j| {
-                    parts[i / a.nrows()][(i % a.nrows(), j)]
-                })
-            } else {
-                DMatrix::from_fn(a.nrows(), a.ncols() * copies, |i, j| {
-                    parts[j / a.ncols()][(i, j % a.ncols())]
-                })
-            }
-        };
         SumstatInput {
-            geno: geno(stack(g, false)),
-            zscores: stack(z, true),
+            geno: geno(DMatrix::from_fn(n, m * copies, |i, j| g[(i, j % m)])),
+            zscores: DMatrix::from_fn(m * copies, z.ncols(), |j, t| z[(j % m, t)]),
             trait_names: (0..z.ncols()).map(|t| format!("t{t}").into()).collect(),
-            blocks,
+            blocks: (0..copies).map(|c| block_at(c, m)).collect(),
             median_n: n as u64,
             max_rank: n,
         }
@@ -877,8 +854,7 @@ mod tests {
             "two blocks {two}, one block {one}"
         );
         // a trait with no z-scores (e.g. not assigned by --genes) is left out
-        let mut z3 = z.clone().insert_column(2, f32::NAN);
-        z3.column_mut(2).fill(f32::NAN);
+        let z3 = z.clone().insert_column(2, f32::NAN);
         let skip = estimate_adaptive_prior_var(&sumstat_input(&g, &z3, 1), 1, None, false);
         assert!(
             (skip - one).abs() < 1e-5 * one,
@@ -899,15 +875,20 @@ mod tests {
         }
     }
 
-    fn block(m: usize) -> LdBlock {
+    /// Block `c` of `m` variants, after `c` blocks of the same size.
+    fn block_at(c: usize, m: usize) -> LdBlock {
         LdBlock {
-            block_idx: 0,
-            snp_start: 0,
-            snp_end: m,
+            block_idx: c,
+            snp_start: c * m,
+            snp_end: (c + 1) * m,
             chr: "1".into(),
-            bp_start: 0,
-            bp_end: m as u64,
+            bp_start: (c * m) as u64,
+            bp_end: ((c + 1) * m) as u64,
         }
+    }
+
+    fn block(m: usize) -> LdBlock {
+        block_at(0, m)
     }
 
     #[test]

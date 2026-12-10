@@ -226,12 +226,14 @@ pub fn run(args: &FitSusieRssArgs) -> Result<()> {
     let prior_var = args.model.prior_var.unwrap_or_else(|| {
         estimate_adaptive_prior_var(&input, run.num_components, run.lambda, !args.prs)
     });
+    info!("prior_var: {prior_var:.4}");
 
     let (results, mut extra_params) = match (algo, args.prs) {
         (RssAlgorithm::Mcmc, _) => fit_mcmc(args, &input, &run, prior_var)?,
         (_, true) => fit_prs(args, &input, &run, prior_var)?,
         (RssAlgorithm::Cavi, false) => fit_cavi(args, &input, &run, prior_var)?,
     };
+    extra_params["prior_var"] = prior_var.into();
     extra_params["skipped_traits"] = skipped_json(&input.trait_names, &skipped);
 
     write_sumstat_output(
@@ -278,6 +280,21 @@ fn assign_traits_to_blocks(
     Ok(assigned.skipped)
 }
 
+/// CAVI settings, starting each effect's prior variance at `prior_var`.
+fn cavi_params(args: &FitSusieRssArgs, run: &RssRunParams, prior_var: f32) -> CaviSusieParams {
+    info!(
+        "CAVI: L={}, num_iterations={}, tol={}",
+        run.num_components, args.num_iterations, args.tol
+    );
+    CaviSusieParams {
+        num_components: run.num_components,
+        max_iter: args.num_iterations,
+        tol: args.tol,
+        prior_variance: prior_var.into(),
+        ..CaviSusieParams::default()
+    }
+}
+
 /// CAVI on the RSS likelihood.
 fn fit_cavi(
     args: &FitSusieRssArgs,
@@ -285,24 +302,13 @@ fn fit_cavi(
     run: &RssRunParams,
     prior_var: f32,
 ) -> Result<(BlockResults, serde_json::Value)> {
-    info!(
-        "CAVI: L={}, prior_var={:.4}, num_iterations={}, tol={}",
-        run.num_components, prior_var, args.num_iterations, args.tol
-    );
     let fitter = CaviRss {
-        params: CaviSusieParams {
-            num_components: run.num_components,
-            max_iter: args.num_iterations,
-            tol: args.tol,
-            prior_variance: f64::from(prior_var),
-            ..CaviSusieParams::default()
-        },
+        params: cavi_params(args, run, prior_var),
     };
     let results = run_blocks(input, &fitter, run)?;
     let extra_params = serde_json::json!({
         "command": "fit-susie-rss",
         "algorithm": "cavi",
-        "prior_var": prior_var,
         "num_iterations": args.num_iterations,
         "tol": args.tol,
     });
@@ -316,8 +322,6 @@ fn fit_mcmc(
     run: &RssRunParams,
     prior_var: f32,
 ) -> Result<(BlockResults, serde_json::Value)> {
-    info!("MCMC prior_var: {:.4}", prior_var);
-
     info!(
         "MCMC: L={}, logit_var={}, num_mcmc_samples={}, warmup={}, thin={}",
         run.num_components, args.logit_var, args.num_mcmc_samples, args.warmup, args.thin,
@@ -338,7 +342,6 @@ fn fit_mcmc(
     let extra_params = serde_json::json!({
         "command": "fit-susie-rss",
         "algorithm": "mcmc",
-        "prior_var": prior_var,
         "logit_var": args.logit_var,
         "num_mcmc_samples": args.num_mcmc_samples,
         "warmup": args.warmup,
@@ -370,7 +373,7 @@ fn fit_prs(
         yhat.ncols(),
         args.ridge_lambda,
     );
-    info!("CAVI: L={}, prior_var={:.4}", run.num_components, prior_var,);
+    let params = cavi_params(args, run, prior_var);
     info!(
         "Fitting individual-level SuSiE for {} blocks ({} jobs)",
         input.blocks.len(),
@@ -382,14 +385,7 @@ fn fit_prs(
         let traits = observed_traits(&input.zscores.rows(block.snp_start, block.num_snps()));
         let y = subset_columns(&yhat, traits.iter().copied())?;
         let x_block = block_genotypes(&input.geno, block);
-        let mut fit = fit_block_cavi(
-            &x_block,
-            &y,
-            run.num_components,
-            args.num_iterations,
-            args.tol,
-            prior_var,
-        )?;
+        let mut fit = fit_block_cavi(&x_block, &y, &params)?;
         // back to every trait's column; the others stay zero
         let mut full = BlockFitResult::zeros(block.num_snps(), t, fit.avg_elbo);
         for (c, &k) in traits.iter().enumerate() {
@@ -409,7 +405,6 @@ fn fit_prs(
         "algorithm": "cavi",
         "prs": true,
         "ridge_lambda": args.ridge_lambda,
-        "prior_var": prior_var,
     });
     Ok((results, extra_params))
 }
