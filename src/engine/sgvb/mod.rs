@@ -29,6 +29,7 @@ pub use variational_susie::SusieVar;
 
 /// Starting log-SD of every variational coefficient: SD 0.05. Started at 1,
 /// the sampled linear predictor's variance is about p, exp(η) of a count
-/// likelihood swamps the gradient, and the fit stops far from the posterior;
-/// started small, each SD grows to its posterior SD in a few hundred steps.
+/// likelihood swamps the gradient, and a fit of a few hundred steps stops
+/// with SDs several times too wide. Posterior SDs of fitted coefficients are
+/// usually well below 1, so the optimum is closer from a small start.
 pub const INIT_LN_STD: f64 = -3.0;
