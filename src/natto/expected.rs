@@ -4,10 +4,11 @@
 //! The features depend on `X` only, so one [`Features`] serves every fit on
 //! the same inputs: the shared expected outcome of a round and the per-arm
 //! ones of its credible set. A [`KernelRidge`] holds each fold's
-//! eigen-decomposed Gram matrix on the samples it is fitted to, which depend on
-//! `X` and those samples only; predicting a new `Y` then costs O(n D) and the
-//! ridge penalty is chosen per fold by generalized cross-validation (GCV) from
-//! the eigenvalues. Sample `i` is predicted by the fit on the folds without it.
+//! eigen-decomposed Gram matrix on the samples it is fitted to; the ridge
+//! penalty is chosen per fold by generalized cross-validation (GCV) from the
+//! eigenvalues. Sample `i` is predicted by the fit on the folds without it.
+//! Feature rows are computed in blocks when used, so a fit holds
+//! O(BLOCK D + K D^2) values, never n D.
 
 use super::logistic::Folds;
 use nalgebra::{DMatrix, DVector, SymmetricEigen};
@@ -22,32 +23,22 @@ pub const NUM_FEATURES: usize = 300;
 const TAUS: [f64; 7] = [1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0];
 /// Samples used for the median-distance bandwidth.
 const BANDWIDTH_SAMPLES: usize = 512;
+/// Rows of features computed at a time.
+const BLOCK: usize = 256;
 
-/// Random Fourier features of standardized inputs, Gaussian kernel with the
-/// median pairwise distance as bandwidth. Feature rows are computed when
-/// used, in blocks, so a fit holds O(BLOCK D + D^2) values, not n D.
+/// Random Fourier features of a Gaussian kernel on inputs already on a
+/// common scale, with the median pairwise distance as bandwidth.
 pub struct Features {
-    /// Standardized inputs (n × d; a constant column is all zero).
+    /// Inputs (n × d).
     z: DMatrix<f64>,
     /// Frequencies (d × D) and phases (D); D = 0 when there are no inputs.
     omega: DMatrix<f64>,
     phase: DVector<f64>,
 }
 
-/// Rows of features computed at a time.
-const BLOCK: usize = 1024;
-
 impl Features {
-    /// Features of every row of `x` (n × d).
-    pub fn new(x: &DMatrix<f64>, seed: u64) -> Self {
-        let (n, d) = x.shape();
-        let mut z = x.clone();
-        for mut col in z.column_iter_mut() {
-            let mean = col.mean();
-            let sd = (col.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
-            let scale = if sd > 0.0 { 1.0 / sd } else { 0.0 };
-            col.iter_mut().for_each(|v| *v = (*v - mean) * scale);
-        }
+    pub fn new(z: DMatrix<f64>, seed: u64) -> Self {
+        let (n, d) = z.shape();
         let dim = if d == 0 || n == 0 { 0 } else { NUM_FEATURES };
         let bandwidth = median_distance(&z);
         let mut rng = StdRng::seed_from_u64(seed);
@@ -59,10 +50,10 @@ impl Features {
         Self { z, omega, phase }
     }
 
-    /// Number of input columns.
+    /// The inputs.
     #[cfg(test)]
-    pub(crate) fn num_inputs(&self) -> usize {
-        self.z.ncols()
+    pub(crate) fn inputs(&self) -> &DMatrix<f64> {
+        &self.z
     }
 
     fn dim(&self) -> usize {
@@ -108,13 +99,25 @@ fn median_distance(z: &DMatrix<f64>) -> f64 {
     }
 }
 
+/// The fewest training samples among `rows` of any fold.
+pub fn min_train(rows: &[usize], folds: &Folds) -> usize {
+    let n = folds.test.iter().map(Vec::len).sum();
+    let mut fold_of = vec![0; n];
+    for (k, test) in folds.test.iter().enumerate() {
+        test.iter().for_each(|&i| fold_of[i] = k);
+    }
+    let mut held = vec![0; folds.test.len()];
+    rows.iter().for_each(|&i| held[fold_of[i]] += 1);
+    held.iter().map(|h| rows.len() - h).min().unwrap_or(0)
+}
+
 /// One fold's centered Gram matrix on its training samples, eigen-decomposed.
-struct FoldFit {
+struct FoldFit<'a> {
     /// The fold's held-out samples that are fitted (ascending): the training
     /// samples of the other folds.
     held: Vec<usize>,
     /// Every held-out sample: the ones the fold predicts.
-    test: Vec<usize>,
+    test: &'a [usize],
     /// Training samples.
     m: usize,
     /// Training mean of the features.
@@ -123,51 +126,131 @@ struct FoldFit {
     vals: DVector<f64>,
 }
 
+/// One fold's fitted held-out samples, with their Gram, feature sums and
+/// (given an outcome) outcome sums.
+struct FoldPart {
+    held: Vec<usize>,
+    gram: DMatrix<f64>,
+    sum: DVector<f64>,
+    sums: Option<OutcomeSums>,
+}
+
+/// One fold's sums over its fitted held-out samples: `Phi' (y - shift)`,
+/// `sum (y - shift)` and `sum (y - shift)^2`.
+struct OutcomeSums {
+    c: DVector<f64>,
+    sy: f64,
+    syy: f64,
+}
+
 /// Cross-fitted kernel ridge regressions on `rows`, ready to predict any `Y`.
 pub struct KernelRidge<'a> {
     features: &'a Features,
-    folds: Vec<FoldFit>,
+    folds: Vec<FoldFit<'a>>,
 }
 
 impl<'a> KernelRidge<'a> {
     /// Fits on the samples `rows` (ascending): fold `k` trains on its
     /// training samples among `rows` and predicts every sample of its
     /// held-out fold, in `rows` or not.
-    pub fn new(features: &'a Features, rows: &[usize], folds: &Folds) -> Self {
-        let n = features.z.nrows();
+    pub fn new(features: &'a Features, rows: &[usize], folds: &'a Folds) -> Self {
+        Self::build(features, rows, folds, None).0
+    }
+
+    /// [`KernelRidge::new`] then [`KernelRidge::predict`] of `y`, in one pass
+    /// over the features.
+    pub fn fit_predict(
+        features: &'a Features,
+        rows: &[usize],
+        folds: &'a Folds,
+        y: &[f64],
+    ) -> Vec<f64> {
+        let shift = mean_at(y, rows);
+        let (fit, sums) = Self::build(features, rows, folds, Some((y, shift)));
+        fit.predict_from(sums, shift)
+    }
+
+    /// Out-of-fold predictions of `y` (n values, read at the fitted rows only)
+    /// for every sample; NaN for a fold with no training sample.
+    pub fn predict(&self, y: &[f64]) -> Vec<f64> {
+        let held: Vec<usize> = self
+            .folds
+            .iter()
+            .flat_map(|f| f.held.iter().copied())
+            .collect();
+        let shift = mean_at(y, &held);
+        let sums = self
+            .folds
+            .par_iter()
+            .map(|f| {
+                let mut s = OutcomeSums::zeros(self.features.dim());
+                for chunk in f.held.chunks(BLOCK) {
+                    s.add(&self.features.rows(chunk), chunk, y, shift);
+                }
+                s
+            })
+            .collect();
+        self.predict_from(sums, shift)
+    }
+
+    /// The fit and, with `(y, shift)`, each fold's outcome sums, from one
+    /// pass over the fitted samples' features (no sums without `y`).
+    fn build(
+        features: &'a Features,
+        rows: &[usize],
+        folds: &'a Folds,
+        y: Option<(&[f64], f64)>,
+    ) -> (Self, Vec<OutcomeSums>) {
         let d = features.dim();
-        let mut fitted = vec![false; n];
+        let mut fitted = vec![false; features.z.nrows()];
         rows.iter().for_each(|&i| fitted[i] = true);
-        // Gram and feature sums of each fold's fitted held-out samples; a
-        // fold's training part is the total minus its own
-        let parts: Vec<(Vec<usize>, DMatrix<f64>, DVector<f64>)> = folds
+        // per fold, over its fitted held-out samples: Gram, feature sums and
+        // outcome sums; a fold's training part is the total minus its own
+        let parts: Vec<FoldPart> = folds
             .test
             .par_iter()
             .map(|test| {
                 let held: Vec<usize> = test.iter().copied().filter(|&i| fitted[i]).collect();
                 let mut gram = DMatrix::zeros(d, d);
                 let mut sum = DVector::zeros(d);
+                let mut sums = y.map(|_| OutcomeSums::zeros(d));
                 for chunk in held.chunks(BLOCK) {
                     let phi = features.rows(chunk);
                     gram.gemm_tr(1.0, &phi, &phi, 1.0);
                     sum += phi.row_sum().transpose();
+                    if let (Some(s), Some((y, shift))) = (sums.as_mut(), y) {
+                        s.add(&phi, chunk, y, shift);
+                    }
                 }
-                (held, gram, sum)
+                FoldPart {
+                    held,
+                    gram,
+                    sum,
+                    sums,
+                }
             })
             .collect();
         let mut gram = DMatrix::zeros(d, d);
         let mut sum = DVector::zeros(d);
-        for (_, g, s) in &parts {
-            gram += g;
-            sum += s;
+        for part in &parts {
+            gram += &part.gram;
+            sum += &part.sum;
         }
-        let folds = parts
+        let (fits, sums): (Vec<FoldFit>, Vec<Option<OutcomeSums>>) = parts
             .into_par_iter()
             .zip(&folds.test)
-            .map(|((held, g, s), test)| {
+            .map(|(part, test)| {
+                let FoldPart {
+                    held,
+                    gram: mut gc,
+                    sum: s,
+                    sums,
+                } = part;
                 let m = rows.len() - held.len();
                 let mean = (&sum - s) / m.max(1) as f64;
-                let mut gc = &gram - g;
+                // training Gram, centered: total - own - m mean mean'
+                gc.neg_mut();
+                gc += &gram;
                 gc.ger(-(m as f64), &mean, &mean, 1.0);
                 let (vecs, vals) = if d == 0 {
                     (DMatrix::zeros(0, 0), DVector::zeros(0))
@@ -175,38 +258,38 @@ impl<'a> KernelRidge<'a> {
                     let eig = SymmetricEigen::new(gc);
                     (eig.eigenvectors, eig.eigenvalues.map(|v| v.max(0.0)))
                 };
-                FoldFit {
+                let fit = FoldFit {
                     held,
-                    test: test.clone(),
+                    test,
                     m,
                     mean,
                     vecs,
                     vals,
-                }
+                };
+                (fit, sums)
             })
-            .collect();
-        Self { features, folds }
+            .unzip();
+        let fit = Self {
+            features,
+            folds: fits,
+        };
+        (fit, sums.into_iter().flatten().collect())
     }
 
-    /// The fewest training samples of any fold.
-    pub fn min_train(&self) -> usize {
-        self.folds.iter().map(|f| f.m).min().unwrap_or(0)
-    }
-
-    /// Out-of-fold predictions of `y` (n values, read at the fitted rows only)
-    /// for every sample; NaN for a fold with no training sample.
-    pub fn predict(&self, y: &[f64]) -> Vec<f64> {
+    /// Predictions for every sample from each fold's outcome sums (shifted by
+    /// `shift`, against cancellation).
+    fn predict_from(&self, sums: Vec<OutcomeSums>, shift: f64) -> Vec<f64> {
         let mut out = vec![f64::NAN; self.features.z.nrows()];
         let fits: Vec<(&[usize], DVector<f64>)> = self
-            .folds
-            .par_iter()
-            .zip(self.projections(y))
-            .filter_map(|(fold, proj)| {
+            .projections(sums, shift)
+            .into_par_iter()
+            .zip(&self.folds)
+            .filter_map(|(proj, fold)| {
                 let proj = proj?;
                 let lambda = TAUS
                     .iter()
                     .map(|tau| tau * fold.m as f64)
-                    .min_by(|&a, &b| proj.gcv(&fold.vals, a).total_cmp(&proj.gcv(&fold.vals, b)))
+                    .min_by(|&a, &b| proj.gcv(fold, a).total_cmp(&proj.gcv(fold, b)))
                     .expect("penalties");
                 let coef = proj.coef(fold, lambda);
                 let offset = proj.ybar - fold.mean.dot(&coef);
@@ -221,7 +304,7 @@ impl<'a> KernelRidge<'a> {
                         .zip(f.iter())
                         .for_each(|(o, v)| *o = offset + v);
                 }
-                Some((&fold.test[..], fit))
+                Some((fold.test, fit))
             })
             .collect();
         for (test, fit) in fits {
@@ -233,59 +316,31 @@ impl<'a> KernelRidge<'a> {
     }
 
     /// Each fold's centered training outcome projected on the eigenvectors of
-    /// its Gram; `None` for a fold with no training sample. One pass over the
-    /// fitted samples: a fold's training sums are the totals minus its own.
-    fn projections(&self, y: &[f64]) -> Vec<Option<Projection>> {
-        let d = self.features.dim();
-        // shifted by the mean of every fitted value, against cancellation
-        let count: usize = self.folds.iter().map(|f| f.held.len()).sum();
-        let shift = self
-            .folds
-            .iter()
-            .flat_map(|f| f.held.iter().map(|&i| y[i]))
-            .sum::<f64>()
-            / count.max(1) as f64;
-        // per fold: (sum phi (y - shift), sum (y - shift), sum (y - shift)^2)
-        let parts: Vec<(DVector<f64>, f64, f64)> = self
-            .folds
-            .par_iter()
-            .map(|f| {
-                let mut c = DVector::zeros(d);
-                let (mut sy, mut syy) = (0.0, 0.0);
-                for chunk in f.held.chunks(BLOCK) {
-                    let v =
-                        DVector::from_iterator(chunk.len(), chunk.iter().map(|&i| y[i] - shift));
-                    c.gemv_tr(1.0, &self.features.rows(chunk), &v, 1.0);
-                    sy += v.sum();
-                    syy += v.norm_squared();
-                }
-                (c, sy, syy)
-            })
-            .collect();
-        let mut c_all = DVector::zeros(d);
-        let (mut sy_all, mut syy_all) = (0.0, 0.0);
-        for (c, sy, syy) in &parts {
-            c_all += c;
-            sy_all += sy;
-            syy_all += syy;
+    /// its Gram, from the folds' outcome sums; `None` for a fold with no
+    /// training sample.
+    fn projections(&self, sums: Vec<OutcomeSums>, shift: f64) -> Vec<Option<Projection>> {
+        let mut all = OutcomeSums::zeros(self.features.dim());
+        for s in &sums {
+            all.c += &s.c;
+            all.sy += s.sy;
+            all.syy += s.syy;
         }
         self.folds
             .iter()
-            .zip(parts)
-            .map(|(fold, (c, sy, syy))| {
+            .zip(sums)
+            .map(|(fold, s)| {
                 if fold.m == 0 {
                     return None;
                 }
                 let m = fold.m as f64;
-                let mean = (sy_all - sy) / m;
+                let mean = (all.sy - s.sy) / m;
                 // sum (phi_i - phibar)(y_i - ybar) = sum phi_i (y_i - shift) - m phibar mean
-                let mut cc = &c_all - c;
-                cc.axpy(-m * mean, &fold.mean, 1.0);
+                let mut c = &all.c - s.c;
+                c.axpy(-m * mean, &fold.mean, 1.0);
                 Some(Projection {
                     ybar: shift + mean,
-                    yy: ((syy_all - syy) - m * mean * mean).max(0.0),
-                    z: fold.vecs.tr_mul(&cc),
-                    m,
+                    yy: ((all.syy - s.syy) - m * mean * mean).max(0.0),
+                    z: fold.vecs.tr_mul(&c),
                 })
             })
             .collect()
@@ -295,13 +350,53 @@ impl<'a> KernelRidge<'a> {
     /// `lambda`, and their GCV score.
     #[cfg(test)]
     fn fold_path(&self, k: usize, y: &[f64], lambda: f64) -> (DVector<f64>, f64) {
+        let held: Vec<usize> = self
+            .folds
+            .iter()
+            .flat_map(|f| f.held.iter().copied())
+            .collect();
+        let shift = mean_at(y, &held);
+        let sums = self
+            .folds
+            .iter()
+            .map(|f| {
+                let mut s = OutcomeSums::zeros(self.features.dim());
+                for chunk in f.held.chunks(BLOCK) {
+                    s.add(&self.features.rows(chunk), chunk, y, shift);
+                }
+                s
+            })
+            .collect();
         let proj = self
-            .projections(y)
+            .projections(sums, shift)
             .swap_remove(k)
             .expect("training samples");
         let fold = &self.folds[k];
-        (proj.coef(fold, lambda), proj.gcv(&fold.vals, lambda))
+        (proj.coef(fold, lambda), proj.gcv(fold, lambda))
     }
+}
+
+impl OutcomeSums {
+    fn zeros(d: usize) -> Self {
+        Self {
+            c: DVector::zeros(d),
+            sy: 0.0,
+            syy: 0.0,
+        }
+    }
+
+    /// Adds the samples `rows`, with feature rows `phi`.
+    fn add(&mut self, phi: &DMatrix<f64>, rows: &[usize], y: &[f64], shift: f64) {
+        let v = DVector::from_iterator(rows.len(), rows.iter().map(|&i| y[i] - shift));
+        self.c.gemv_tr(1.0, phi, &v, 1.0);
+        self.sy += v.sum();
+        self.syy += v.norm_squared();
+    }
+}
+
+/// Mean of `y` at `rows` (0 if none).
+fn mean_at(y: &[f64], rows: &[usize]) -> f64 {
+    rows.iter().map(|&i| y[i]).sum::<f64>() / rows.len().max(1) as f64
 }
 
 /// A fold's outcome in the eigenbasis of its centered Gram `V S V'`.
@@ -311,8 +406,6 @@ struct Projection {
     yy: f64,
     /// `V' Phc' (y - ybar)`.
     z: DVector<f64>,
-    /// Training samples.
-    m: f64,
 }
 
 impl Projection {
@@ -324,14 +417,14 @@ impl Projection {
 
     /// GCV: residual sum of squares over `(1 - df/m)^2`, with the intercept
     /// counted in `df`; infinite when `df >= m`.
-    fn gcv(&self, vals: &DVector<f64>, lambda: f64) -> f64 {
+    fn gcv(&self, fold: &FoldFit, lambda: f64) -> f64 {
         let (mut fit, mut df) = (0.0, 1.0);
-        for (z, s) in self.z.iter().zip(vals) {
+        for (z, s) in self.z.iter().zip(&fold.vals) {
             let r = 1.0 / (s + lambda);
             fit += z * z * (2.0 * r - s * r * r);
             df += s * r;
         }
-        let denom = 1.0 - df / self.m;
+        let denom = 1.0 - df / fold.m as f64;
         if denom > 0.0 {
             (self.yy - fit).max(0.0) / (denom * denom)
         } else {
@@ -387,7 +480,7 @@ mod tests {
                 v + 0.5 * e
             })
             .collect();
-        let feats = Features::new(&x, 3);
+        let feats = Features::new(x.clone(), 3);
         let rows: Vec<usize> = (0..n).collect();
         let pred = KernelRidge::new(&feats, &rows, &folds(n, 5)).predict(&y);
         let r = corr(&pred, &f);
@@ -402,7 +495,7 @@ mod tests {
         let n = 300;
         let x = inputs(n, 2, 4);
         let y = truth(&x);
-        let feats = Features::new(&x, 5);
+        let feats = Features::new(x.clone(), 5);
         let fo = folds(n, 3);
         // fitted on the even samples only
         let rows: Vec<usize> = (0..n).step_by(2).collect();
@@ -435,7 +528,7 @@ mod tests {
         let n = 40;
         let x = DMatrix::zeros(n, 0);
         let y: Vec<f64> = (0..n).map(|i| i as f64).collect();
-        let feats = Features::new(&x, 1);
+        let feats = Features::new(x.clone(), 1);
         let fo = folds(n, 2);
         let rows: Vec<usize> = (0..n).collect();
         let pred = KernelRidge::new(&feats, &rows, &fo).predict(&y);
@@ -449,11 +542,30 @@ mod tests {
     }
 
     #[test]
+    fn one_pass_fit_predict_equals_fit_then_predict() {
+        let n = 300;
+        let x = inputs(n, 2, 8);
+        let y = truth(&x);
+        let feats = Features::new(x, 9);
+        let fo = folds(n, 3);
+        let rows: Vec<usize> = (0..n).filter(|i| i % 4 != 0).collect();
+        let a = KernelRidge::new(&feats, &rows, &fo).predict(&y);
+        let b = KernelRidge::fit_predict(&feats, &rows, &fo, &y);
+        for (u, v) in a.iter().zip(&b) {
+            assert!((u - v).abs() < 1e-12, "{u} vs {v}");
+        }
+        assert_eq!(
+            min_train(&rows, &fo),
+            rows.len() - rows.iter().filter(|&&i| i % 3 == 0).count()
+        );
+    }
+
+    #[test]
     fn eigen_path_matches_a_direct_ridge_solve_and_gcv() {
         let n = 200;
         let x = inputs(n, 3, 6);
         let y = truth(&x);
-        let feats = Features::new(&x, 7);
+        let feats = Features::new(x.clone(), 7);
         let fo = folds(n, 4);
         let rows: Vec<usize> = (0..n).collect();
         let fit = KernelRidge::new(&feats, &rows, &fo);

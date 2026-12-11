@@ -19,10 +19,12 @@
 //! [`Estimator::Hajek`] the expected outcome is a constant: the Hájek contrast.
 
 use super::abf::{aggregate, Aggregate};
-use super::expected::{Features, KernelRidge};
+use super::expected::{min_train, Features, KernelRidge};
 use super::ipw::{estimate_aipw, z_score, Contrast};
 use super::logistic::{crossfit_propensities, round6, CrossFit, FoldDesigns, Folds, LogitParams};
 use crate::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
+use crate::linalg::rand::mix_seed;
+use crate::linalg::traits::MatOps;
 use crate::stats::{credible_set, mean_sd, mixture_mean_se, normalize_log_weights, pip};
 use anyhow::{ensure, Result};
 use log::{debug, info};
@@ -33,7 +35,7 @@ use rand::SeedableRng;
 use rayon::prelude::*;
 use statrs::distribution::{ContinuousCDF, Normal};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Number of cut points of a 0/1/2 dosage.
 pub const NUM_CUTS: usize = 2;
@@ -42,6 +44,10 @@ pub const NUM_CUTS: usize = 2;
 /// inputs when its largest value, `2 |alpha_j theta_j|`, is at most this
 /// fraction of `sd(eta)`; otherwise the variant gets its own fit.
 const OWN_TERM_TOL: f64 = 1e-3;
+
+/// Salt of the expected outcome's random features' seed (apart from the
+/// folds').
+const RFF_SALT: u64 = 0x0052_4646;
 
 /// How each cut's contrast adjusts for the outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -282,8 +288,9 @@ struct Shared<'a> {
     missing: Vec<Vec<usize>>,
     /// The folds' `[1, W]` designs, whose dense blocks every later design shares.
     base: FoldDesigns,
-    /// Measured confounders, the expected outcome's inputs with the etas.
-    w: &'a DMatrix<f64>,
+    /// Measured confounders, standardized: the expected outcome's inputs with
+    /// the etas.
+    w_std: DMatrix<f64>,
     cut_ok: Vec<[bool; NUM_CUTS]>,
     cutoff: f64,
     params: &'a NattoParams,
@@ -292,7 +299,7 @@ struct Shared<'a> {
 
 impl<'a> Shared<'a> {
     /// `g` NaN where a call is missing.
-    fn new(g: &'a DMatrix<f64>, w: &'a DMatrix<f64>, params: &'a NattoParams) -> Self {
+    fn new(g: &'a DMatrix<f64>, w: &DMatrix<f64>, params: &'a NattoParams) -> Self {
         let (n, p) = g.shape();
         let cutoff = params.cutoff.unwrap_or_else(|| bonferroni_cutoff(p));
         let mut label: Vec<usize> = (0..n).map(|i| i % params.num_folds).collect();
@@ -318,7 +325,7 @@ impl<'a> Shared<'a> {
             g,
             missing,
             base: FoldDesigns::new(w, Arc::new(folds)),
-            w,
+            w_std: w.scale_columns(),
             cut_ok,
             cutoff,
             params,
@@ -358,17 +365,20 @@ impl<'a> Shared<'a> {
         self.base.with_etas(etas, self.params.max_eta_levels)
     }
 
-    /// The expected outcome's features on `[W, etas]`.
-    fn features(&self, etas: &[Vec<f64>]) -> Features {
-        let (n, q) = self.w.shape();
-        let x = DMatrix::from_fn(n, q + etas.len(), |i, k| {
-            if k < q {
-                self.w[(i, k)]
-            } else {
-                etas[k - q][i]
+    /// The expected outcome's features on the standardized `W` and the
+    /// `etas`, each centered and divided by `scale` (its full prediction's
+    /// sd), so that an eta that is a small part of its prediction stays small.
+    fn features(&self, etas: &[Vec<f64>], scale: &[f64]) -> Features {
+        let (n, q) = self.w_std.shape();
+        let mut z = self.w_std.clone().resize_horizontally(q + etas.len(), 0.0);
+        for (k, (eta, &sd)) in etas.iter().zip(scale).enumerate() {
+            let (mean, _) = mean_sd(eta);
+            let inv = if sd > 0.0 { 1.0 / sd } else { 0.0 };
+            for i in 0..n {
+                z[(i, q + k)] = (eta[i] - mean) * inv;
             }
-        });
-        Features::new(&x, self.params.seed)
+        }
+        Features::new(z, mix_seed(self.params.seed, RFF_SALT))
     }
 
     /// The samples left out of variant `j`'s fits (ascending): its missing
@@ -437,34 +447,15 @@ fn dosages(g: &DMatrix<f64>, j: usize) -> &[f64] {
     &g.as_slice()[j * n..(j + 1) * n]
 }
 
-/// The expected outcome of each arm, per sample, that a cut's contrast uses.
-#[derive(Clone, Copy)]
-enum Mu<'a> {
-    /// A constant: the Hájek contrast.
-    Constant,
-    /// One for both arms and both cuts.
-    Shared(&'a [f64]),
-    /// `(mu_1, mu_0)` per cut.
-    PerArm(&'a [Option<(Vec<f64>, Vec<f64>)>; NUM_CUTS]),
-}
-
-impl<'a> Mu<'a> {
-    fn cut(self, c: usize) -> Option<(&'a [f64], &'a [f64])> {
-        match self {
-            Mu::Constant => None,
-            Mu::Shared(m) => Some((m, m)),
-            Mu::PerArm(mu) => mu[c].as_ref().map(|(m1, m0)| (&m1[..], &m0[..])),
-        }
-    }
-}
+/// Per cut, the expected outcomes `(mu_1, mu_0)` per sample that its
+/// contrast uses; `None`: a constant (the Hájek contrast).
+type ArmMeans<'a> = [Option<(&'a [f64], &'a [f64])>; NUM_CUTS];
 
 /// One trait's outcome on its observed samples.
 struct Outcome {
-    /// Observed values, in sample order.
-    y: Vec<f64>,
     /// Indices of the observed samples; `None` when every sample is observed.
     obs: Option<Vec<usize>>,
-    /// Every sample's value, NaN where missing: what the expected outcome reads.
+    /// Every sample's value, NaN where missing.
     y_all: Vec<f64>,
     /// ABF prior variance.
     w0: f64,
@@ -487,7 +478,6 @@ impl Outcome {
         ensure!(y_obs.iter().any(|&v| v != y_obs[0]), "outcome is constant");
         let (_, ysd) = mean_sd(&y_obs);
         Ok(Self {
-            y: y_obs,
             y_all: (0..n)
                 .map(|i| {
                     if y.mask[(i, t)] > 0.0 {
@@ -516,12 +506,6 @@ impl Outcome {
         }
     }
 
-    /// Cross-fitted expected outcome on `features`, fitted to the observed
-    /// `rows`, for every sample.
-    fn expected(&self, features: &Features, rows: &[usize], folds: &Folds) -> Vec<f64> {
-        KernelRidge::new(features, rows, folds).predict(&self.y_all)
-    }
-
     /// Both cut contrasts of one variant on the observed samples, and their
     /// aggregate. A cut usable on all samples is left out when either arm has
     /// fewer than `min_arm` observed samples.
@@ -532,41 +516,19 @@ impl Outcome {
         arms: &[Option<Vec<bool>>; NUM_CUTS],
         props: &[Option<Vec<f64>>; NUM_CUTS],
         left_out: &[usize],
-        mu: Mu,
+        mu: &ArmMeans,
     ) -> VariantFit {
-        // the trait's observed samples without the left-out ones
-        let subset: Option<(Vec<usize>, Vec<f64>)> = (!left_out.is_empty()).then(|| {
-            // both ascending: one merge pass
-            let mut skip = left_out.iter().peekable();
-            let mut kept = |i: usize| {
-                while skip.next_if(|&&s| s < i).is_some() {}
-                skip.peek() != Some(&&i)
-            };
-            match &self.obs {
-                Some(obs) => obs
-                    .iter()
-                    .zip(&self.y)
-                    .filter(|(&i, _)| kept(i))
-                    .map(|(&i, &v)| (i, v))
-                    .unzip(),
-                None => self
-                    .y
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, _)| kept(i))
-                    .map(|(i, &v)| (i, v))
-                    .unzip(),
-            }
-        });
-        let (obs, y) = match &subset {
-            Some((obs, y)) => (Some(obs), y),
-            None => (self.obs.as_ref(), &self.y),
+        // the trait's observed samples without the left-out ones; `None`:
+        // every sample
+        let obs = (self.obs.is_some() || !left_out.is_empty()).then(|| self.rows_without(left_out));
+        let y: Cow<[f64]> = match &obs {
+            Some(obs) => Cow::Owned(obs.iter().map(|&i| self.y_all[i]).collect()),
+            None => Cow::Borrowed(&self.y_all),
         };
         let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
             let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
-            let mu = mu.cut(c);
-            Some(match obs {
-                None => estimate_aipw(y, a, e, mu),
+            Some(match &obs {
+                None => estimate_aipw(&y, a, e, mu[c]),
                 Some(obs) => {
                     let a: Vec<bool> = obs.iter().map(|&i| a[i]).collect();
                     let exposed = a.iter().filter(|&&x| x).count();
@@ -574,9 +536,9 @@ impl Outcome {
                         return None;
                     }
                     let at = |v: &[f64]| -> Vec<f64> { obs.iter().map(|&i| v[i]).collect() };
-                    let mu = mu.map(|(m1, m0)| (at(m1), at(m0)));
+                    let mu = mu[c].map(|(m1, m0)| (at(m1), at(m0)));
                     estimate_aipw(
-                        y,
+                        &y,
                         &a,
                         &at(e),
                         mu.as_ref().map(|(m1, m0)| (&m1[..], &m0[..])),
@@ -619,25 +581,30 @@ impl Ctx<'_> {
     /// own term is negligible ([`OWN_TERM_TOL`]) share one expected outcome.
     fn round(&self, inp: &RoundInputs, prior: &[f64]) -> RoundStats {
         let p = self.shared.g.ncols();
-        let shared_mu = self.shared_expected(inp, None);
-        if shared_mu.is_some() {
+        // AIPW: the observed samples whose eta is known, and their shared
+        // expected outcome
+        let shared_mu = (self.shared.params.estimator == Estimator::Aipw).then(|| {
+            let rows = self.out.rows_without(&inp.undetermined);
+            let m = self.shared_expected(inp, &rows, None);
             let own = (0..p).filter(|&j| !inp.own_term_negligible(j)).count();
             debug!("{own} of {p} variants fit their own expected outcome");
-        }
+            (rows, m)
+        });
         let fits: Vec<VariantFit> = (0..p)
             .into_par_iter()
             .map(|j| {
                 let ex = self.exposures(inp, j);
                 let own;
-                let mu = match &shared_mu {
-                    None => Mu::Constant,
-                    Some(m) if inp.own_term_negligible(j) => Mu::Shared(m),
-                    Some(_) => {
-                        own = self.shared_expected(inp, Some(j)).expect("AIPW");
-                        Mu::Shared(&own)
+                let m: Option<&[f64]> = match &shared_mu {
+                    None => None,
+                    Some((_, m)) if inp.own_term_negligible(j) => Some(m),
+                    Some((rows, _)) => {
+                        own = self.shared_expected(inp, rows, Some(j));
+                        Some(&own)
                     }
                 };
-                self.out.fit(&ex.arms, &ex.props, &ex.left_out, mu)
+                let mu = [m.map(|m| (m, m)); NUM_CUTS];
+                self.out.fit(&ex.arms, &ex.props, &ex.left_out, &mu)
             })
             .collect();
         round_stats(&fits, prior)
@@ -674,16 +641,11 @@ impl Ctx<'_> {
     }
 
     /// The expected outcome shared by both arms, on `W` and the etas (without
-    /// variant `j`'s own term, if given), fitted to the observed samples whose
-    /// eta is known; `None` for [`Estimator::Hajek`].
-    fn shared_expected(&self, inp: &RoundInputs, j: Option<usize>) -> Option<Vec<f64>> {
+    /// variant `j`'s own term, if given), fitted to the samples `rows`.
+    fn shared_expected(&self, inp: &RoundInputs, rows: &[usize], j: Option<usize>) -> Vec<f64> {
         let sh = self.shared;
-        if sh.params.estimator == Estimator::Hajek {
-            return None;
-        }
         let features = inp.features(sh, j);
-        let rows = self.out.rows_without(&inp.undetermined);
-        Some(self.out.expected(&features, &rows, sh.base.folds()))
+        KernelRidge::fit_predict(&features, rows, sh.base.folds(), &self.out.y_all)
     }
 
     /// Variant `j`'s fit with per-arm expected outcomes `mu_a = E[Y | A = a,
@@ -703,21 +665,22 @@ impl Ctx<'_> {
             arm_rows.push(rows1);
             arm_rows.push(rows0);
         }
-        let fits: Option<Vec<Vec<f64>>> = arm_rows
+        if arm_rows
+            .iter()
+            .any(|r| min_train(r, folds) < self.out.min_arm)
+        {
+            return None;
+        }
+        let fits: Vec<Vec<f64>> = arm_rows
             .par_iter()
-            .map(|r| {
-                let fit = KernelRidge::new(&features, r, folds);
-                (fit.min_train() >= self.out.min_arm).then(|| fit.predict(&self.out.y_all))
-            })
+            .map(|r| KernelRidge::fit_predict(&features, r, folds, &self.out.y_all))
             .collect();
-        let mut fits = fits?.into_iter();
-        let mu: [Option<(Vec<f64>, Vec<f64>)>; NUM_CUTS] = std::array::from_fn(|c| {
+        let mut fits = fits.iter();
+        let mu: ArmMeans = std::array::from_fn(|c| {
             ex.arms[c].as_ref()?;
-            Some((fits.next()?, fits.next()?))
+            Some((&fits.next()?[..], &fits.next()?[..]))
         });
-        let fit = self
-            .out
-            .fit(&ex.arms, &ex.props, &ex.left_out, Mu::PerArm(&mu));
+        let fit = self.out.fit(&ex.arms, &ex.props, &ex.left_out, &mu);
         (fit.agg.theta.is_finite() && fit.agg.var.is_finite()).then_some(fit)
     }
 
@@ -826,20 +789,10 @@ impl<'a> RoundInputs<'a> {
     }
 
     /// The expected outcome's features on `W` and the etas of variant `j` (or
-    /// the full predictions). An eta whose sd is negligible next to its full
-    /// prediction's ([`OWN_TERM_TOL`]), such as a selected variant's own once
-    /// its term is left out, is left out: standardized, it would be a proxy of
-    /// that variant's genotype.
+    /// the full predictions).
     fn features(&self, sh: &Shared, j: Option<usize>) -> Features {
         let g_j = j.map_or(&[][..], |j| sh.col(j));
-        let etas: Vec<Vec<f64>> = self
-            .etas(j, g_j)
-            .into_iter()
-            .zip(&self.total_sd)
-            .filter(|(eta, &sd)| mean_sd(eta).1 > OWN_TERM_TOL * sd)
-            .map(|(eta, _)| eta)
-            .collect();
-        sh.features(&etas)
+        sh.features(&self.etas(j, g_j), &self.total_sd)
     }
 }
 
@@ -851,18 +804,20 @@ impl<'a> RoundInputs<'a> {
 fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<Starts>) {
     let p = shared.g.ncols();
     let mus: Vec<Option<Vec<f64>>> = if shared.params.estimator == Estimator::Aipw {
-        let features = shared.features(&[]);
+        let features = shared.features(&[], &[]);
         let folds = shared.base.folds();
-        let all: Vec<usize> = (0..shared.g.nrows()).collect();
-        let complete = outs
-            .iter()
-            .any(|o| o.obs.is_none())
-            .then(|| KernelRidge::new(&features, &all, folds));
+        // one fit for every fully observed trait
+        let complete = OnceLock::new();
         outs.par_iter()
             .map(|o| {
-                Some(match (&o.obs, &complete) {
-                    (None, Some(fit)) => fit.predict(&o.y_all),
-                    _ => o.expected(&features, &o.rows_without(&[]), folds),
+                Some(match &o.obs {
+                    None => complete
+                        .get_or_init(|| {
+                            let all: Vec<usize> = (0..shared.g.nrows()).collect();
+                            KernelRidge::new(&features, &all, folds)
+                        })
+                        .predict(&o.y_all),
+                    Some(obs) => KernelRidge::fit_predict(&features, obs, folds, &o.y_all),
                 })
             })
             .collect()
@@ -885,9 +840,9 @@ fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<Sta
             (
                 outs.iter()
                     .zip(&mus)
-                    .map(|(o, mu)| {
-                        let mu = mu.as_deref().map_or(Mu::Constant, Mu::Shared);
-                        o.fit(&arms, &props, &shared.missing[j], mu)
+                    .map(|(o, m)| {
+                        let mu = [m.as_deref().map(|m| (m, m)); NUM_CUTS];
+                        o.fit(&arms, &props, &shared.missing[j], &mu)
                     })
                     .collect(),
                 coefs,
@@ -1354,7 +1309,7 @@ mod tests {
         let shared = Shared::new(g, w, &prm);
         let arms = shared.arms(j, &[]);
         let props = shared.propensities(&arms, None, &shared.base, &[]);
-        let features = Features::new(w, prm.seed);
+        let features = Features::new(w.scale_columns(), mix_seed(prm.seed, RFF_SALT));
         let folds = shared.base.folds();
         let n = y.len();
         let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
@@ -1380,8 +1335,7 @@ mod tests {
         let prm = params();
         let shared = Shared::new(&g, &w, &prm);
         let all: Vec<usize> = (0..y0.len()).collect();
-        let m =
-            KernelRidge::new(&Features::new(&w, prm.seed), &all, shared.base.folds()).predict(&y0);
+        let m = KernelRidge::new(&rff_on_w(&w), &all, shared.base.folds()).predict(&y0);
         for j in [0, 3, 7] {
             let arms = shared.arms(j, &[]);
             let props = shared.propensities(&arms, None, &shared.base, &[]);
@@ -1432,8 +1386,7 @@ mod tests {
         let shared = Shared::new(&g, &w, &prm);
         let y_all: Vec<f64> = y.column(2).iter().copied().collect();
         let obs: Vec<usize> = (0..y_all.len()).filter(|&i| !y_all[i].is_nan()).collect();
-        let m = KernelRidge::new(&Features::new(&w, prm.seed), &obs, shared.base.folds())
-            .predict(&y_all);
+        let m = KernelRidge::fit_predict(&rff_on_w(&w), &obs, shared.base.folds(), &y_all);
         let at = |v: &[f64]| -> Vec<f64> { obs.iter().map(|&i| v[i]).collect() };
         let (y_obs, m_obs) = (at(&y_all), at(&m));
         for j in [0, 3] {
@@ -1476,24 +1429,46 @@ mod tests {
         assert!(ctx.per_arm_fit(&inp, 3).is_some());
     }
 
+    /// The expected outcome's features on `W` alone, written out.
+    fn rff_on_w(w: &DMatrix<f64>) -> Features {
+        Features::new(w.scale_columns(), mix_seed(params().seed, RFF_SALT))
+    }
+
     #[test]
-    fn a_negligible_eta_is_left_out_of_the_expected_outcome() {
+    fn an_eta_enters_the_expected_outcome_on_its_full_predictions_scale() {
         let (_, g, w) = three_traits(200, 20);
         let prm = params();
         let shared = Shared::new(&g, &w, &prm);
-        // a selected effect on variant 0 alone: variant 0's own eta is 0
+        // a selected effect mostly on variant 0, a little on variant 1
         let mut coef = vec![0.0; 20];
         coef[0] = 0.5;
+        coef[1] = 1e-4;
+        let total: Vec<f64> = (0..g.nrows())
+            .map(|i| 0.5 * g[(i, 0)] + 1e-4 * g[(i, 1)])
+            .collect();
         let pred = Prediction {
-            total: shared.col(0).iter().map(|g| 0.5 * g).collect(),
+            total: total.clone(),
             coef,
             undetermined: vec![],
         };
         let preds = [&pred];
         let inp = RoundInputs::new(&shared, &preds, false);
-        assert_eq!(inp.features(&shared, Some(0)).num_inputs(), w.ncols());
-        assert_eq!(inp.features(&shared, Some(1)).num_inputs(), w.ncols() + 1);
-        assert_eq!(inp.features(&shared, None).num_inputs(), w.ncols() + 1);
+        let q = w.ncols();
+        let eta_col = |j: Option<usize>| -> Vec<f64> {
+            let f = inp.features(&shared, j);
+            f.inputs().column(q).iter().copied().collect()
+        };
+        // variant 0's own eta is 1e-4 G_1: it stays that small, not a
+        // unit-variance proxy of variant 1
+        let (_, sd0) = mean_sd(&eta_col(Some(0)));
+        assert!(sd0 < 1e-3, "sd {sd0}");
+        // the full prediction is standardized
+        let (_, sd) = mean_sd(&eta_col(None));
+        assert!((sd - 1.0).abs() < 1e-12, "sd {sd}");
+        // and W is standardized
+        let f = inp.features(&shared, None);
+        let (_, sd_w) = mean_sd(&f.inputs().column(0).iter().copied().collect::<Vec<_>>());
+        assert!((sd_w - 1.0).abs() < 1e-12);
     }
 
     #[test]
@@ -1663,8 +1638,8 @@ mod tests {
                 .map(|fit| fit.map(|fit| fit.e))
         };
         let (want, kept_all) = (
-            out.fit(&arms, &props(&s), &s, Mu::Constant),
-            out.fit(&arms, &props(&[]), &[], Mu::Constant),
+            out.fit(&arms, &props(&s), &s, &[None; NUM_CUTS]),
+            out.fit(&arms, &props(&[]), &[], &[None; NUM_CUTS]),
         );
         let mut estimated = 0;
         for c in 0..NUM_CUTS {
