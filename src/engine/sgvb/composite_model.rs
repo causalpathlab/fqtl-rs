@@ -69,7 +69,7 @@ pub fn samples_local_reparam_loss<L>(
     kl_weight: f64,
 ) -> Result<Tensor>
 where
-    L: BlackBoxLikelihood,
+    L: BlackBoxLikelihood + ?Sized,
 {
     let etas: Vec<&Tensor> = samples.iter().map(|s| &s.eta).collect();
     let llik = likelihood.log_likelihood(&etas)?;

@@ -6,16 +6,10 @@ use log::info;
 use serde::Serialize;
 
 use super::common::{at_least, positive, DeviceArgs, RunArgs};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
-
-use fqtl_rs::engine::sgvb::VariationalOutput;
+use fqtl_rs::io::results::output_path;
+use fqtl_rs::io::text::read_lines;
 use fqtl_rs::regression::{fit_regression, CoefPrior, Likelihood, RegressionParams};
-
-//
-// Helper functions
-//
+use std::path::{Path, PathBuf};
 
 fn get_format_ext(path: &Path) -> String {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -72,27 +66,18 @@ fn load_tensor(path: &Path, device: &Device, with_row_names: bool) -> Result<Loa
     Ok(LoadedTensor { tensor, col_names })
 }
 
+/// Names, one per line, from `path` (plain or gzipped).
 fn load_names(path: &Option<PathBuf>) -> Result<Option<Vec<Box<str>>>> {
-    match path {
-        Some(p) => {
-            let file = File::open(p)?;
-            let reader = BufReader::new(file);
-            let names: Vec<Box<str>> = reader
-                .lines()
-                .map(|l| l.map(|s| s.into_boxed_str()))
-                .collect::<std::io::Result<_>>()?;
-            info!("Loaded {} names from {:?}", names.len(), p);
-            Ok(Some(names))
-        }
-        None => Ok(None),
-    }
+    let Some(p) = path else { return Ok(None) };
+    let p_str = p
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Invalid path {p:?}"))?;
+    let names = read_lines(p_str)?;
+    info!("Loaded {} names from {:?}", names.len(), p);
+    Ok(Some(names))
 }
 
-//
-// CLI types
-//
-
-#[derive(Clone, Debug, ValueEnum, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LikelihoodType {
     /// Gaussian: y ~ N(X*β, exp(X_var*γ))
@@ -104,7 +89,7 @@ pub enum LikelihoodType {
 }
 
 /// Variational family for the coefficients.
-#[derive(Clone, Debug, ValueEnum, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VariationalType {
     /// Mean-field Gaussian
@@ -135,7 +120,7 @@ pub struct FitRegressionArgs {
     #[arg(
         long,
         help_heading = "Input",
-        help = "Design matrix for the variance model (default: intercept only)"
+        help = "Design matrix for the scale model, the variance (gaussian) or dispersion (negbin); default: intercept only"
     )]
     pub x_var: Option<PathBuf>,
 
@@ -223,8 +208,8 @@ pub struct FitRegressionArgs {
     pub run: RunArgs,
 }
 
-impl From<&LikelihoodType> for Likelihood {
-    fn from(l: &LikelihoodType) -> Self {
+impl From<LikelihoodType> for Likelihood {
+    fn from(l: LikelihoodType) -> Self {
         match l {
             LikelihoodType::Gaussian => Likelihood::Gaussian,
             LikelihoodType::Poisson => Likelihood::Poisson,
@@ -236,7 +221,7 @@ impl From<&LikelihoodType> for Likelihood {
 impl FitRegressionArgs {
     fn params(&self) -> RegressionParams {
         RegressionParams {
-            likelihood: (&self.likelihood).into(),
+            likelihood: self.likelihood.into(),
             coef_prior: match self.model {
                 VariationalType::Gaussian => CoefPrior::Gaussian,
                 VariationalType::Susie => CoefPrior::Susie {
@@ -250,18 +235,13 @@ impl FitRegressionArgs {
     }
 }
 
-//
-// Main entry point
-//
-
 /// Fit and write the outputs; returns the run summary for the parameters file.
 pub fn run(args: &FitRegressionArgs) -> Result<serde_json::Value> {
-    // Validate argument combinations
-    if matches!(args.model, VariationalType::Susie) && args.num_components == 0 {
+    // flag errors before any file is read
+    if args.model == VariationalType::Susie && args.num_components == 0 {
         anyhow::bail!("--num-components must be greater than 0 with --model susie");
     }
-
-    if matches!(args.likelihood, LikelihoodType::Poisson) && args.x_var.is_some() {
+    if args.likelihood == LikelihoodType::Poisson && args.x_var.is_some() {
         anyhow::bail!("--x-var is not used with Poisson likelihood (only Gaussian and Negbin)");
     }
 
@@ -277,18 +257,11 @@ pub fn run(args: &FitRegressionArgs) -> Result<serde_json::Value> {
     let y_loaded = load_tensor(&args.y, &device, args.with_row_names)?;
     info!("  Y shape: {:?}", y_loaded.tensor.dims());
 
-    if y_loaded.tensor.dim(0)? != x_loaded.tensor.dim(0)? {
-        anyhow::bail!("X and Y must have same number of rows");
-    }
-
     let x_var = match &args.x_var {
         Some(path) => {
             info!("Loading X_var from {:?}", path);
             let loaded = load_tensor(path, &device, args.with_row_names)?;
             info!("  X_var shape: {:?}", loaded.tensor.dims());
-            if loaded.tensor.dim(0)? != x_loaded.tensor.dim(0)? {
-                anyhow::bail!("X_var must have same number of rows as X");
-            }
             Some(loaded.tensor)
         }
         None => None,
@@ -310,22 +283,17 @@ pub fn run(args: &FitRegressionArgs) -> Result<serde_json::Value> {
         "Likelihood: {:?}, coefficients: {:?}",
         args.likelihood, args.model
     );
-    let params = args.params();
-    let fit = fit_regression(x, y, x_var, &params)?;
+    let fit = fit_regression(x, y, x_var, &args.params())?;
 
-    let out = &args.run.output;
-    let path = format!("{out}.mean.parquet");
+    let output_names = output_names.as_deref();
+    let path = output_path(&args.run.output, "mean.parquet");
     fit.mean
-        .write_parquet(&path, feature_names.as_deref(), output_names.as_deref())?;
+        .write_parquet(&path, feature_names.as_deref(), output_names)?;
     info!("Saved mean to {path}");
-    if let (Some(scale), Some(name)) = (&fit.scale, params.likelihood.scale_name()) {
-        let path = format!("{out}.{name}.parquet");
-        scale.variational.to_melted_parquet(
-            &path,
-            (None, None),
-            (output_names.as_deref(), None),
-        )?;
-        info!("Saved {name} to {path}");
+    if let Some(scale) = &fit.scale {
+        let path = output_path(&args.run.output, &format!("{}.parquet", scale.name));
+        scale.model.write_parquet(&path, None, output_names)?;
+        info!("Saved {} to {path}", scale.name);
     }
     Ok(summary)
 }

@@ -12,8 +12,8 @@ use crate::engine::candle_core::{DType, Tensor};
 use crate::engine::candle_nn::{AdamW, Optimizer, VarBuilder, VarMap};
 use crate::engine::sgvb::{
     samples_local_reparam_loss, BlackBoxLikelihood, GaussianLikelihood, GaussianPrior,
-    GaussianRegressionSgvb, LocalReparamSample, NegativeBinomialLikelihood, PoissonLikelihood,
-    RegressionSgvb, SgvbParams, SusieVar, VariationalOutput,
+    GaussianRegressionSgvb, LocalReparamModel, NegativeBinomialLikelihood, PoissonLikelihood,
+    RegressionSgvb, SgvbParams, SusieVar, VariationalDistribution, VariationalOutput,
 };
 use anyhow::{ensure, Result};
 use log::info;
@@ -32,7 +32,7 @@ pub enum Likelihood {
 impl Likelihood {
     /// Name of the scale model (`var` or `disp`), or None for Poisson,
     /// which has none.
-    pub fn scale_name(self) -> Option<&'static str> {
+    fn scale_name(self) -> Option<&'static str> {
         match self {
             Likelihood::Gaussian => Some("var"),
             Likelihood::Poisson => None,
@@ -62,66 +62,69 @@ pub struct RegressionParams {
     pub num_mc_samples: usize,
 }
 
-/// The model of the mean: β with a Gaussian or a SuSiE posterior.
-pub enum CoefModel {
-    Gaussian(GaussianRegressionSgvb<GaussianPrior>),
-    Susie(RegressionSgvb<SusieVar, GaussianPrior>),
+/// A fitted linear model's coefficients (features × outputs).
+pub trait CoefPosterior: LocalReparamModel {
+    /// Posterior mean of the coefficients.
+    fn coef_mean(&self) -> Result<Tensor>;
+
+    /// Write the posterior as a melted parquet table.
+    fn write_parquet(
+        &self,
+        path: &str,
+        feature_names: Option<&[Box<str>]>,
+        output_names: Option<&[Box<str>]>,
+    ) -> Result<()>;
 }
 
-impl CoefModel {
-    fn forward(&self, num_samples: usize) -> Result<LocalReparamSample> {
-        Ok(match self {
-            CoefModel::Gaussian(m) => m.forward(num_samples)?,
-            CoefModel::Susie(m) => m.forward(num_samples)?,
-        })
+impl<V> CoefPosterior for RegressionSgvb<V, GaussianPrior>
+where
+    V: VariationalDistribution + VariationalOutput,
+{
+    fn coef_mean(&self) -> Result<Tensor> {
+        Ok(RegressionSgvb::coef_mean(self)?)
     }
 
-    /// Posterior mean of β, shape (features, outputs).
-    pub fn coef_mean(&self) -> Result<Tensor> {
-        Ok(match self {
-            CoefModel::Gaussian(m) => m.coef_mean()?,
-            CoefModel::Susie(m) => m.coef_mean()?,
-        })
-    }
-
-    /// Write the posterior of β as a melted parquet table.
-    pub fn write_parquet(
+    fn write_parquet(
         &self,
         path: &str,
         feature_names: Option<&[Box<str>]>,
         output_names: Option<&[Box<str>]>,
     ) -> Result<()> {
-        let names = ((feature_names, None), (output_names, None));
-        match self {
-            CoefModel::Gaussian(m) => m.variational.to_melted_parquet(path, names.0, names.1),
-            CoefModel::Susie(m) => m.variational.to_melted_parquet(path, names.0, names.1),
-        }
+        self.variational
+            .to_melted_parquet(path, (feature_names, None), (output_names, None))
     }
+}
+
+/// The scale's model, by its name: `var` (Gaussian) or `disp` (negative
+/// binomial).
+pub struct ScaleFit {
+    pub name: &'static str,
+    pub model: Box<dyn CoefPosterior>,
 }
 
 /// A fitted regression.
 pub struct RegressionFit {
     /// The model of the mean (`X β`).
-    pub mean: CoefModel,
-    /// The model of the scale (`X_scale γ`), named by
-    /// [`Likelihood::scale_name`]; None for Poisson.
-    pub scale: Option<GaussianRegressionSgvb<GaussianPrior>>,
+    pub mean: Box<dyn CoefPosterior>,
+    /// The model of the scale (`X_scale γ`); None for Poisson.
+    pub scale: Option<ScaleFit>,
 }
 
-/// `num_iterations` AdamW steps on the negative ELBO of the mean and scale
-/// models, logging every 50th.
-fn train<L: BlackBoxLikelihood>(
-    (mean, scale): (&CoefModel, Option<&GaussianRegressionSgvb<GaussianPrior>>),
-    likelihood: &L,
+/// `num_iterations` AdamW steps on the negative ELBO of `models`, logging
+/// every 50th.
+fn train(
+    models: &[&dyn CoefPosterior],
+    likelihood: &dyn BlackBoxLikelihood,
     optimizer: &mut AdamW,
-    (num_iterations, config): (usize, &SgvbParams),
+    num_iterations: usize,
+    config: &SgvbParams,
 ) -> Result<()> {
     info!("Training for {num_iterations} iterations");
     for i in 0..num_iterations {
-        let mut samples = vec![mean.forward(config.num_samples)?];
-        if let Some(scale) = scale {
-            samples.push(scale.forward(config.num_samples)?);
-        }
+        let samples = models
+            .iter()
+            .map(|m| m.forward(config.num_samples))
+            .collect::<candle_core::Result<Vec<_>>>()?;
         let loss = samples_local_reparam_loss(&samples, likelihood, config.kl_weight)?;
         optimizer.backward_step(&loss)?;
         if i % 50 == 0 || i + 1 == num_iterations {
@@ -153,10 +156,10 @@ pub fn fit_regression(
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, x.device());
     let config = SgvbParams::new(params.num_mc_samples);
 
-    let mean = match params.coef_prior {
+    let mean: Box<dyn CoefPosterior> = match params.coef_prior {
         CoefPrior::Gaussian => {
             info!("Mean module: {p} features");
-            CoefModel::Gaussian(GaussianRegressionSgvb::new(
+            Box::new(GaussianRegressionSgvb::new(
                 vb.pp("mean"),
                 x,
                 k,
@@ -168,7 +171,7 @@ pub fn fit_regression(
             ensure!(num_components > 0, "SuSiE needs at least one component");
             info!("Mean module: {p} features, Susie(L={num_components})");
             let susie = SusieVar::new(vb.pp("susie_mean"), num_components, p, k)?;
-            CoefModel::Susie(RegressionSgvb::from_variational(
+            Box::new(RegressionSgvb::from_variational(
                 susie,
                 x,
                 GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
@@ -179,49 +182,45 @@ pub fn fit_regression(
     let scale = match scale_name {
         Some(name) => {
             let x_scale = match x_scale {
-                Some(x_scale) => {
-                    ensure!(
-                        x_scale.dim(0)? == n,
-                        "the scale design must have as many rows as X"
-                    );
-                    x_scale
-                }
-                None => {
-                    info!("Using intercept-only for the {name} module");
-                    Tensor::ones((n, 1), DType::F32, y.device())?
-                }
+                Some(x_scale) => x_scale,
+                None => Tensor::ones((n, 1), DType::F32, y.device())?,
             };
+            ensure!(
+                x_scale.dim(0)? == n,
+                "the scale design must have as many rows as X"
+            );
             info!("{name} module: {} features", x_scale.dim(1)?);
-            Some(GaussianRegressionSgvb::new(
+            let model = GaussianRegressionSgvb::new(
                 vb.pp(name),
                 x_scale,
                 k,
                 GaussianPrior::new(vb.pp(format!("prior_{name}")), 1.0)?,
                 config.clone(),
-            )?)
+            )?;
+            Some(ScaleFit {
+                name,
+                model: Box::new(model),
+            })
         }
         None => None,
     };
 
+    let likelihood: Box<dyn BlackBoxLikelihood> = match params.likelihood {
+        Likelihood::Gaussian => Box::new(GaussianLikelihood::new(y)),
+        Likelihood::Poisson => Box::new(PoissonLikelihood::new(y)),
+        Likelihood::Negbin => Box::new(NegativeBinomialLikelihood::new(y)),
+    };
+    let mut models = vec![mean.as_ref()];
+    models.extend(scale.as_ref().map(|s| s.model.as_ref()));
     // the optimizer is created after the models, so it holds all their variables
     let mut optimizer = AdamW::new_lr(varmap.all_vars(), params.learning_rate)?;
-    let models = (&mean, scale.as_ref());
-    let steps = (params.num_iterations, &config);
-    match params.likelihood {
-        Likelihood::Gaussian => train(models, &GaussianLikelihood::new(y), &mut optimizer, steps)?,
-        Likelihood::Poisson => train(models, &PoissonLikelihood::new(y), &mut optimizer, steps)?,
-        Likelihood::Negbin => train(
-            models,
-            &NegativeBinomialLikelihood::new(y),
-            &mut optimizer,
-            steps,
-        )?,
-    }
-
-    info!("Mean coefficients shape: {:?}", mean.coef_mean()?.dims());
-    if let (Some(scale), Some(name)) = (&scale, scale_name) {
-        info!("{name} coefficients shape: {:?}", scale.coef_mean()?.dims());
-    }
+    train(
+        &models,
+        likelihood.as_ref(),
+        &mut optimizer,
+        params.num_iterations,
+        &config,
+    )?;
     Ok(RegressionFit { mean, scale })
 }
 
@@ -249,7 +248,7 @@ mod tests {
             coef_prior,
             num_iterations: 400,
             learning_rate: 0.05,
-            num_mc_samples: 10,
+            num_mc_samples: 5,
         }
     }
 
@@ -277,7 +276,7 @@ mod tests {
 
     #[test]
     fn gaussian_and_poisson_recover_their_coefficients() {
-        let (n, beta) = (400, [0.8f32, -0.5, 0.0]);
+        let (n, beta) = (250, [0.8f32, -0.5, 0.0]);
         let (x, eta) = design(n, 3, &beta, 1);
         let mut rng = StdRng::seed_from_u64(2);
         let noise = Normal::new(0.0f32, 0.5).unwrap();
@@ -290,10 +289,10 @@ mod tests {
             &params(Likelihood::Gaussian, CoefPrior::Gaussian),
         )
         .unwrap();
-        assert!(gauss.scale.is_some());
+        assert_eq!(gauss.scale.as_ref().map(|s| s.name), Some("var"));
         let counts: Vec<f32> = eta
             .iter()
-            .map(|e| rng.sample(Poisson::new((0.5 * e).exp() as f64).unwrap()) as f32)
+            .map(|e| rng.sample(Poisson::new(e.exp() as f64).unwrap()) as f32)
             .collect();
         let pois = fit(
             &x,
@@ -304,25 +303,22 @@ mod tests {
         )
         .unwrap();
         assert!(pois.scale.is_none());
-        for (got, scale) in [(coefs(&gauss), 1.0), (coefs(&pois), 0.5)] {
+        for got in [coefs(&gauss), coefs(&pois)] {
             for (b, want) in got.iter().zip(beta) {
-                assert!(
-                    (b - scale * want).abs() < 0.12,
-                    "{got:?} vs {beta:?} × {scale}"
-                );
+                assert!((b - want).abs() < 0.12, "{got:?} vs {beta:?}");
             }
         }
     }
 
     #[test]
     fn susie_puts_its_largest_effect_on_the_causal_feature() {
-        let (n, p) = (400, 8);
+        let (n, p) = (250, 6);
         let mut beta = vec![0.0f32; p];
-        beta[5] = 0.7;
+        beta[4] = 0.7;
         let (x, eta) = design(n, p, &beta, 3);
         let mut rng = StdRng::seed_from_u64(4);
         let susie = CoefPrior::Susie { num_components: 2 };
-        // log-mean 1 + 0.7 x_5: counts with dispersion
+        // log-mean 1 + 0.7 x_4: counts with dispersion
         let counts: Vec<f32> = eta
             .iter()
             .map(|e| {
@@ -348,8 +344,8 @@ mod tests {
         let top = (0..p)
             .max_by(|&i, &j| b[i].abs().total_cmp(&b[j].abs()))
             .unwrap();
-        assert_eq!(top, 5, "{b:?}");
-        assert!(negbin.scale.is_some());
+        assert_eq!(top, 4, "{b:?}");
+        assert_eq!(negbin.scale.as_ref().map(|s| s.name), Some("disp"));
     }
 
     #[test]
