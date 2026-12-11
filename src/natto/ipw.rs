@@ -24,6 +24,24 @@ impl Contrast {
     pub fn ij_var(&self) -> f64 {
         ij_var(&self.psi)
     }
+
+    /// The contrast of a subset of `n` samples, at `positions` (ascending),
+    /// carried on all `n`: `psi` scaled by `n / m` there and 0 elsewhere, so
+    /// that its IJ variance, and its covariance with another contrast on the
+    /// same `n` samples, are the subset's.
+    pub fn spread(mut self, positions: &[usize], n: usize) -> Self {
+        let m = positions.len();
+        if m == n {
+            return self;
+        }
+        let scale = n as f64 / m as f64;
+        let mut psi = vec![0.0; n];
+        for (&k, &v) in positions.iter().zip(&self.psi) {
+            psi[k] = scale * v;
+        }
+        self.psi = psi;
+        self
+    }
 }
 
 /// Infinitesimal-jackknife variance of an estimate with influence function

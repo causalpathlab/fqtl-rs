@@ -54,27 +54,10 @@ struct Fit {
 
 /// Per variant, its largest squared correlation with a causal variant.
 fn r2_causal(g: &DMatrix<f64>, causal: &[usize]) -> Vec<f64> {
-    let n = g.nrows() as f64;
-    let std: Vec<Vec<f64>> = (0..g.ncols())
-        .map(|j| {
-            let c = g.column(j);
-            let m = c.mean();
-            let sd = (c.iter().map(|v| (v - m).powi(2)).sum::<f64>() / n).sqrt();
-            c.iter()
-                .map(|v| if sd > 0.0 { (v - m) / sd } else { 0.0 })
-                .collect()
-        })
-        .collect();
-    (0..g.ncols())
-        .map(|j| {
-            causal
-                .iter()
-                .map(|&k| {
-                    let r: f64 = std[j].iter().zip(&std[k]).map(|(a, b)| a * b).sum::<f64>() / n;
-                    r * r
-                })
-                .fold(0.0, f64::max)
-        })
+    let z = g.scale_columns();
+    let r = z.tr_mul(&z.select_columns(causal)) / g.nrows() as f64;
+    r.row_iter()
+        .map(|row| row.iter().map(|v| v * v).fold(0.0, f64::max))
         .collect()
 }
 
@@ -250,13 +233,16 @@ fn main() {
                     ),
                 ]
             };
-            for (m, fit) in methods {
-                let Fit {
+            for (
+                m,
+                Fit {
                     pip,
                     z1,
                     zlast,
                     effect,
-                } = fit;
+                },
+            ) in methods
+            {
                 for (j, v) in pip.iter().enumerate().take(p) {
                     let c = sim.causal.iter().position(|&k| k == j);
                     writeln!(
