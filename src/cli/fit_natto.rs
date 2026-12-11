@@ -2,11 +2,9 @@ use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::finemap::output::write_fine_mapping;
 use fqtl_rs::finemap::result::{BlockFitResult, BlockTraitFit};
-use fqtl_rs::io::genotype::{
-    filter_individuals, read_genotypes, GenotypeInputParams, GenotypeMatrix, GenotypeReader,
-};
+use fqtl_rs::io::genotype::{filter_individuals, GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::parquet::{write_table_by_block, Column};
-use fqtl_rs::io::plink::BedReader;
+use fqtl_rs::io::plink::{read_genotypes, BedReader, GenotypeInputParams};
 use fqtl_rs::io::results::{output_path, HISTORY_FILE};
 use fqtl_rs::linalg::dmatrix::subset_columns;
 use fqtl_rs::natto::logistic::LogitParams;

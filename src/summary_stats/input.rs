@@ -1,7 +1,8 @@
 //! Summary-statistics input for fine-mapping: z-scores matched to an LD
 //! reference panel, its LD blocks and any cached LD bases.
 
-use crate::io::genotype::{read_genotypes, GenotypeInputParams, GenotypeMatrix};
+use crate::io::genotype::GenotypeMatrix;
+use crate::io::plink::{read_genotypes, GenotypeInputParams};
 use crate::summary_stats::ld_svd::{read_ld_svd, LdSvdBlocks};
 use crate::summary_stats::rss::RssEigenBasis;
 use crate::summary_stats::{
