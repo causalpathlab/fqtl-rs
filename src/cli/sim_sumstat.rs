@@ -69,17 +69,14 @@ pub struct SimSumstatArgs {
         help = "Genetic factors linking traits (0 = uncorrelated effects)",
         long_help = "Number of latent genetic factors shared across traits.\n\
                      \n\
-                     At 0, shared causal variants get effect sizes drawn\n\
-                     independently for each trait. They share loci but not\n\
-                     effects, so the genetic correlation is zero in expectation.\n\
+                     At 0, shared causal variants get effect sizes drawn independently for each trait.\n\
+                     They share loci but not effects, so the genetic correlation is zero in expectation.\n\
                      \n\
-                     Above 0, shared effects follow beta_j = Lambda f_j with a\n\
-                     genome-wide Lambda, giving Cov_g = Lambda F F' Lambda'.\n\
-                     This is what produces a nonzero genetic correlation, and\n\
-                     what any multi-trait method needs in order to be tested.\n\
+                     Above 0, shared effects follow beta_j = Lambda f_j with a genome-wide Lambda, giving Cov_g = Lambda F F' Lambda'.\n\
+                     This is what produces a nonzero genetic correlation, and what any multi-trait method needs in order to be tested.\n\
                      \n\
-                     Fewer factors than traits means low-rank pleiotropy; set\n\
-                     it to 1 for a single shared axis."
+                     Fewer factors than traits means low-rank pleiotropy.\n\
+                     Set it to 1 for a single shared axis."
     )]
     pub num_genetic_factors: usize,
 
@@ -130,8 +127,8 @@ pub struct SimSumstatArgs {
     #[arg(
         long,
         help = "External LD block file (BED: chr, start, end)",
-        long_help = "External LD block file in BED format (chr, start, end). If omitted,\n\
-                     blocks are estimated from the genotype data via Nystrom + rSVD."
+        long_help = "External LD block file in BED format (chr, start, end).\n\
+                     If omitted, blocks are estimated from the genotype data via Nystrom + rSVD."
     )]
     pub ld_block_file: Option<Box<str>>,
 

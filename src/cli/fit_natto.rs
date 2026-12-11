@@ -131,9 +131,9 @@ pub struct FitNattoArgs {
         value_parser = positive::<f64>(),
         help_heading = "NATTO",
         help = "Stopping cutoff on |z| (default: Bonferroni, qnorm(1 - 0.05/(2p)))",
-        long_help = "Stopping cutoff on |z|. Default: Bonferroni, qnorm(1 - 0.05/(2p)), where p\n\
-                     is the number of variants each trait is tested at: all variants, or with\n\
-                     --genes the variants of the trait's block."
+        long_help = "Stopping cutoff on |z|.\n\
+                     Default: Bonferroni, qnorm(1 - 0.05/(2p)).\n\
+                     Here p is the number of variants each trait is tested at: all variants, or with --genes the variants of the trait's block."
     )]
     pub cutoff: Option<f64>,
 

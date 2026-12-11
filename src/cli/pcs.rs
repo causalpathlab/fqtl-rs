@@ -27,9 +27,9 @@ pub struct PcsArgs {
         long,
         help_heading = "Input",
         help = "PLINK BED prefix: ancestry PCs of its variants",
-        long_help = "PLINK BED prefix: ancestry PCs of its standardized variants (a missing\n\
-                     call at the variant's mean), over every individual in it. Every variant\n\
-                     is used: give an LD-pruned set, as is usual for ancestry PCs.\n\
+        long_help = "PLINK BED prefix: ancestry PCs of its standardized variants, over every individual in it.\n\
+                     A missing call is set at the variant's mean.\n\
+                     Every variant is used: give an LD-pruned set, as is usual for ancestry PCs.\n\
                      (fit-natto --pc-bed computes them over the fit's own individuals.)"
     )]
     pub bed_prefix: Option<Box<str>>,
@@ -39,10 +39,10 @@ pub struct PcsArgs {
         requires = "bed_prefix",
         help_heading = "Input",
         help = "One set of PCs per chromosome, each leaving that chromosome out",
-        long_help = "One set of PCs per chromosome of --bed-prefix, each from the variants of\n\
-                     every other chromosome, so the variants being fine-mapped never enter\n\
-                     their own PCs. Writes {output}.loco-{chr}.pcs.tsv.gz; a fit picks its\n\
-                     chromosome's set with --covar {output}.loco-{chr}.pcs.tsv.gz."
+        long_help = "One set of PCs per chromosome of --bed-prefix, each from the variants of every other chromosome.\n\
+                     So the variants being fine-mapped never enter their own PCs.\n\
+                     Writes {output}.loco-{chr}.pcs.tsv.gz.\n\
+                     A fit picks its chromosome's set with --covar {output}.loco-{chr}.pcs.tsv.gz."
     )]
     pub loco: bool,
 
@@ -50,10 +50,10 @@ pub struct PcsArgs {
         long,
         help_heading = "Input",
         help = "Phenotype table (header, first column = individual id): expression PCs",
-        long_help = "Phenotype table (header, first column = individual id): PCs of its\n\
-                     columns, each standardized on its observed values, a missing value (NA\n\
-                     or a non-numeric cell) at its column's mean. Each gene's own expression\n\
-                     enters these PCs."
+        long_help = "Phenotype table (header, first column = individual id): PCs of its columns.\n\
+                     Each column is standardized on its observed values.\n\
+                     A missing value (NA or a non-numeric cell) is set at its column's mean.\n\
+                     Each gene's own expression enters these PCs."
     )]
     pub pheno: Option<Box<str>>,
 
