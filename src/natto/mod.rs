@@ -3,7 +3,9 @@
 //! See [`rounds::fit_natto`] for the algorithm.
 
 pub mod abf;
+pub mod dosages;
 pub mod expected;
+pub mod history;
 pub mod ipw;
 pub mod logistic;
 pub mod pcs;

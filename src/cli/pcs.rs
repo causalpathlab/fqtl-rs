@@ -14,7 +14,8 @@ use log::info;
 use nalgebra::DMatrix;
 use serde::Serialize;
 
-use super::common::{at_least, read_id_table, write_id_table, RunArgs};
+use super::common::{at_least, RunArgs};
+use fqtl_rs::io::text::{read_id_table, write_id_table};
 
 /// The PC table's file name after the output prefix.
 pub const PCS_FILE: &str = "pcs.tsv.gz";

@@ -28,7 +28,7 @@ impl GeneAnnotations {
     pub fn cis_region(&self, gene_idx: usize) -> (u64, u64) {
         let gene = &self.genes[gene_idx];
         let start = gene.tss.saturating_sub(self.cis_window);
-        let end = gene.tss + self.cis_window;
+        let end = gene.tss.saturating_add(self.cis_window);
         (start, end)
     }
 
@@ -44,9 +44,10 @@ impl GeneAnnotations {
 
         snp_positions
             .iter()
+            .zip(snp_chromosomes)
             .enumerate()
-            .filter(|(idx, &pos)| {
-                chr_eq(&snp_chromosomes[*idx], &gene.chromosome) && pos >= start && pos <= end
+            .filter(|(_, (&pos, chr))| {
+                chr_eq(chr, &gene.chromosome) && (start..=end).contains(&pos)
             })
             .map(|(idx, _)| idx)
             .collect()
@@ -317,10 +318,7 @@ pub fn parse_gff(words: Vec<Box<str>>) -> Option<GffRecord> {
 
 /// Convert GffRecord to Gene (calculate TSS from start/end based on strand)
 fn gff_record_to_gene(rec: &GffRecord) -> Gene {
-    let tss = match rec.strand {
-        Strand::Forward => rec.start as u64,
-        Strand::Backward => rec.stop as u64,
-    };
+    let tss = rec.strand.tss(rec.start as u64, rec.stop as u64);
 
     let gene_name = match &rec.gene_name {
         GeneSymbol::Symbol(s) => Some(s.clone()),
@@ -369,10 +367,7 @@ pub fn read_gtf(
         }
 
         // Calculate TSS
-        let tss = match rec.strand {
-            Strand::Forward => rec.start as u64,
-            Strand::Backward => rec.stop as u64,
-        };
+        let tss = rec.strand.tss(rec.start as u64, rec.stop as u64);
 
         // Apply position filters
         if let Some(start_pos) = start_filter {
@@ -475,10 +470,7 @@ pub fn read_bed_annotations(
             Strand::Forward
         };
 
-        let tss = match strand {
-            Strand::Forward => start,
-            Strand::Backward => end,
-        };
+        let tss = strand.tss(start, end);
 
         genes.push(Gene {
             gene_id: GeneId::Ensembl(gene_id_str.clone()),
@@ -497,6 +489,23 @@ pub fn read_bed_annotations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cis_window_saturates_and_keeps_to_the_genes_chromosome() {
+        let genes = GeneAnnotations {
+            genes: vec![Gene {
+                gene_id: GeneId::Missing,
+                gene_name: None,
+                chromosome: "chr2".into(),
+                tss: 1_000,
+                strand: Strand::Forward,
+            }],
+            cis_window: u64::MAX - 10,
+        };
+        assert_eq!(genes.cis_region(0), (0, u64::MAX));
+        let chromosomes: Vec<Box<str>> = vec!["1".into(), "2".into(), "2".into()];
+        assert_eq!(genes.cis_snp_indices(0, &[5, 6, 7], &chromosomes), [1, 2]);
+    }
 
     /// A real GENCODE v46 CDS attribute column, verbatim. `transcript_id` used
     /// to fall through the catch-all arm and be lost; every per-transcript

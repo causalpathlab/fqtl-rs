@@ -1,20 +1,21 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Args, ValueEnum};
 use fqtl_rs::finemap::output::write_fine_mapping;
 use fqtl_rs::finemap::result::{BlockFitResult, BlockTraitFit};
-use fqtl_rs::io::genotype::{filter_individuals, GenotypeMatrix, GenotypeReader};
-use fqtl_rs::io::parquet::{write_table_by_block, Column};
-use fqtl_rs::io::plink::{read_genotypes, BedReader, GenotypeInputParams};
+use fqtl_rs::io::genotype::filter_individuals;
+use fqtl_rs::io::plink::{read_genotypes, GenotypeInputParams};
 use fqtl_rs::io::results::{output_path, HISTORY_FILE};
 use fqtl_rs::linalg::dmatrix::subset_columns;
+use fqtl_rs::natto::dosages::block_dosages;
+use fqtl_rs::natto::history::{write_history, TraitFit};
 use fqtl_rs::natto::logistic::LogitParams;
-use fqtl_rs::natto::rounds::{bonferroni_cutoff, Estimator, NUM_CUTS};
-use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
+use fqtl_rs::natto::pcs::compute_ancestry_pcs;
+use fqtl_rs::natto::rounds::{bonferroni_cutoff, Estimator};
+use fqtl_rs::natto::{self, NattoParams, NattoResult};
 use fqtl_rs::stats::CredibleSet;
 use fqtl_rs::summary_stats::{select_ld_blocks, LdBlock};
 use log::{info, warn};
 use nalgebra::DMatrix;
-use rustc_hash::FxHashMap as HashMap;
 use serde::Serialize;
 
 use super::common::{
@@ -212,13 +213,6 @@ pub struct FitNattoArgs {
     pub shard: ShardArgs,
 }
 
-/// One trait's fit in one block.
-struct TraitFit {
-    block: usize,
-    trait_idx: usize,
-    res: NattoResult,
-}
-
 /// Fit and write the outputs; returns the run summary for the parameters file.
 pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     args.run.init()?;
@@ -249,7 +243,7 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     let w = pheno.w;
     let w = match &args.pc_bed {
         Some(prefix) => {
-            let pcs = ancestry_pcs(prefix, &geno, args.num_pcs)?;
+            let pcs = compute_ancestry_pcs(prefix, &geno, args.num_pcs)?;
             let mut wp = DMatrix::zeros(n, w.ncols() + pcs.ncols());
             wp.columns_mut(0, w.ncols()).copy_from(&w);
             wp.columns_mut(w.ncols(), pcs.ncols()).copy_from(&pcs);
@@ -310,7 +304,7 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
             block.num_snps(),
             traits.len()
         );
-        let (g_block, rounded) = dosage_matrix(&geno, block);
+        let (g_block, rounded) = block_dosages(&geno, block);
         n_rounded += rounded;
         let y_block = subset_columns(&pheno.y, traits.iter().copied())?;
         let results = natto::fit_natto_traits(&y_block, &g_block, &w, &params)?;
@@ -397,64 +391,6 @@ fn skipped_traits_json(
     list
 }
 
-/// Top `k` PCs of the genome-wide genotypes at `prefix`, for the kept
-/// individuals in order. Variants that are also being fine-mapped are dropped,
-/// since a PC built from them would reveal each one's own genotype.
-fn ancestry_pcs(prefix: &str, geno: &GenotypeMatrix, k: usize) -> Result<DMatrix<f64>> {
-    let gw = BedReader::new(prefix)?.read(None, None)?;
-    let row: HashMap<&str, usize> = gw
-        .individual_ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (id.as_ref(), i))
-        .collect();
-    let tested: rustc_hash::FxHashSet<&str> = geno.snp_ids.iter().map(|s| s.as_ref()).collect();
-    let cols: Vec<usize> = (0..gw.num_snps())
-        .filter(|&j| !tested.contains(gw.snp_ids[j].as_ref()))
-        .collect();
-    if cols.len() < gw.num_snps() {
-        info!(
-            "--pc-bed: dropped {} variants that are also tested",
-            gw.num_snps() - cols.len()
-        );
-    }
-    let rows = geno
-        .individual_ids
-        .iter()
-        .map(|id| {
-            row.get(id.as_ref())
-                .copied()
-                .with_context(|| format!("individual '{id}' missing from {prefix}"))
-        })
-        .collect::<Result<Vec<usize>>>()?;
-    let g = DMatrix::from_fn(rows.len(), cols.len(), |r, c| {
-        gw.genotypes[(rows[r], cols[c])] as f64
-    });
-    let pcs = compute_genotype_pcs(&g, k)?;
-    info!("--pc-bed: {k} PCs from {} variants", cols.len());
-    Ok(pcs)
-}
-
-/// A block's dosages as 0/1/2, NaN where a call is missing (NATTO leaves it
-/// out of that variant's fits). A fractional dosage is rounded to the nearest
-/// genotype, since the cuts need hard 0/1/2 values. Also returns the number of
-/// calls rounded.
-fn dosage_matrix(geno: &GenotypeMatrix, block: &LdBlock) -> (DMatrix<f64>, usize) {
-    let mut n_rounded = 0usize;
-    let g = DMatrix::from_fn(geno.num_individuals(), block.num_snps(), |i, j| {
-        let v = geno.genotypes[(i, block.snp_start + j)] as f64;
-        if !v.is_finite() {
-            return f64::NAN;
-        }
-        let h = v.round().clamp(0.0, 2.0);
-        if h != v {
-            n_rounded += 1;
-        }
-        h
-    });
-    (g, n_rounded)
-}
-
 /// The extra columns of NATTO's results: the final round's (unshrunk)
 /// adjusted effect and its IJ se.
 const EXTRA_COLUMNS: [&str; 2] = ["theta", "theta_se"];
@@ -498,85 +434,4 @@ fn block_results(fits: &[TraitFit], blocks: &[LdBlock]) -> Vec<(usize, BlockTrai
             (fs[0].block, fit)
         })
         .collect()
-}
-
-/// Long table: one row per trait × round × variant × {aggregate, cut 1, cut 2},
-/// in block order (`block`, as in the results). `z` is
-/// theta / se on every row (0 where the variance is degenerate). On aggregate
-/// rows it is that of the ABF-weighted effect, which is anti-conservative under
-/// the null (the weights favour the cut with the larger |z|): test with `z_wald`,
-/// the joint Wald z of the cuts used for selection, on aggregate rows only (NaN
-/// on cut rows).
-fn write_history(
-    path: &str,
-    fits: &[TraitFit],
-    blocks: &[LdBlock],
-    names: &[Box<str>],
-    geno: &GenotypeMatrix,
-) -> Result<()> {
-    let mut trait_name: Vec<Box<str>> = Vec::new();
-    let mut block = Vec::new();
-    let mut round = Vec::new();
-    let mut snp_id: Vec<Box<str>> = Vec::new();
-    let mut cut = Vec::new();
-    let mut theta = Vec::new();
-    let mut se = Vec::new();
-    let mut z = Vec::new();
-    let mut z_wald = Vec::new();
-    let mut weight = Vec::new();
-    let mut alpha = Vec::new();
-    let mut selectable = Vec::new();
-    for f in fits {
-        let (res, offset) = (&f.res, blocks[f.block].snp_start);
-        for (l, st) in res.history.iter().enumerate() {
-            let a = res.alpha.get(l);
-            for j in 0..st.theta.len() {
-                let aggregate = (0, st.theta[j], st.se[j], st.z[j], st.z_wald[j], 1.0);
-                let cuts = (0..NUM_CUTS).map(|c| {
-                    (
-                        c as i32 + 1,
-                        st.theta_cut[c][j],
-                        st.se_cut[c][j],
-                        st.z_cut[c][j],
-                        f64::NAN,
-                        st.w_cut[c][j],
-                    )
-                });
-                for (c, t, s, zz, zw, wt) in std::iter::once(aggregate).chain(cuts) {
-                    trait_name.push(names[f.trait_idx].clone());
-                    block.push(f.block as i32);
-                    round.push(l as i32 + 1);
-                    snp_id.push(geno.snp_ids[offset + j].clone());
-                    cut.push(c);
-                    theta.push(t as f32);
-                    se.push(s as f32);
-                    z.push(zz as f32);
-                    z_wald.push(zw as f32);
-                    weight.push(wt as f32);
-                    alpha.push(a.map_or(f32::NAN, |a| a[j] as f32));
-                    selectable.push(st.selectable[j] as i32);
-                }
-            }
-        }
-    }
-    write_table_by_block(
-        path,
-        &[
-            ("trait", Column::Str(&trait_name)),
-            ("block", Column::I32(&block)),
-            ("round", Column::I32(&round)),
-            ("snp_id", Column::Str(&snp_id)),
-            ("cut", Column::I32(&cut)),
-            ("theta", Column::F32(&theta)),
-            ("se", Column::F32(&se)),
-            ("z", Column::F32(&z)),
-            ("z_wald", Column::F32(&z_wald)),
-            ("w_abf", Column::F32(&weight)),
-            ("alpha", Column::F32(&alpha)),
-            ("selectable", Column::I32(&selectable)),
-        ],
-        &["trait", "snp_id"],
-    )?;
-    info!("wrote {path}");
-    Ok(())
 }

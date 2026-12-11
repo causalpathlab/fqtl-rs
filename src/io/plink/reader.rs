@@ -17,8 +17,9 @@ use crate::genomics::coordinates::canonical_chr;
 use crate::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
 use crate::linalg::masked::fill_missing_with_means;
 
-const BED_FILE_MAGIC1: u8 = 0x6C; // 0b01101100 or 'l'
-const BED_FILE_MAGIC2: u8 = 0x1B; // 0b00011011 or <esc>
+/// A BED file's first bytes: the magic `0x6C 0x1B` ('l', <esc>), then `0x01`
+/// for SNP-major order.
+pub(crate) const BED_MAGIC: [u8; 3] = [0x6C, 0x1B, 0x01];
 const CB_HEADER_U64: u64 = 3;
 const CB_HEADER_USIZE: usize = 3;
 
@@ -34,7 +35,7 @@ fn open_and_check(path: &Path) -> Result<(BufReader<File>, [u8; CB_HEADER_USIZE]
     buf_reader
         .read_exact(&mut bytes_array)
         .with_context(|| format!("BED file too short: {}", path.display()))?;
-    if BED_FILE_MAGIC1 != bytes_array[0] || BED_FILE_MAGIC2 != bytes_array[1] {
+    if bytes_array[..2] != BED_MAGIC[..2] {
         bail!("Invalid BED magic bytes in {}", path.display());
     }
     Ok((buf_reader, bytes_array))
@@ -324,16 +325,24 @@ impl PlinkBed {
 
     /// Read genotype data as a nalgebra `DMatrix<f32>` (individuals × SNPs).
     ///
-    /// Optionally subset individuals with `iid_range` (e.g. `Some(0..100)`).
-    /// Missing genotypes are `f32::NAN`.
-    pub fn read_f32(&self, iid_range: Option<std::ops::Range<usize>>) -> Result<DMatrix<f32>> {
+    /// Optionally subset individuals with `iid_range` (e.g. `Some(0..100)`)
+    /// and variants with `sid_index`, in the order given; only those variants
+    /// are decoded. Missing genotypes are `f32::NAN`.
+    pub fn read_f32(
+        &self,
+        iid_range: Option<std::ops::Range<usize>>,
+        sid_index: Option<&[usize]>,
+    ) -> Result<DMatrix<f32>> {
         let (buf_reader, _header) = open_and_check(&self.bed_path)?;
 
         let iid_index: Vec<isize> = match iid_range {
             Some(range) => (range.start as isize..range.end as isize).collect(),
             None => (0..self.iid_count as isize).collect(),
         };
-        let sid_index: Vec<isize> = (0..self.sid_count as isize).collect();
+        let sid_index: Vec<isize> = match sid_index {
+            Some(index) => index.iter().map(|&j| j as isize).collect(),
+            None => (0..self.sid_count as isize).collect(),
+        };
 
         let out_iid_count = iid_index.len();
         let out_sid_count = sid_index.len();
@@ -406,7 +415,7 @@ impl GenotypeReader for BedReader {
             self.bed.bed_path.display()
         );
 
-        // Filter SNPs by genomic region if specified
+        // the variants to read: those in the region, or all
         let snp_indices: Option<Vec<usize>> = if let Some(ref r) = region {
             info!(
                 "Filtering SNPs: chr={:?}, left={:?}, right={:?}",
@@ -448,19 +457,8 @@ impl GenotypeReader for BedReader {
         } else {
             None
         };
-        let val = self.bed.read_f32(iid_range)?;
-
-        // Filter columns if needed
-        let genotypes = if let Some(ref indices) = snp_indices {
-            let n = val.nrows();
-            let m = indices.len();
-            DMatrix::from_fn(n, m, |i, j| val[(i, indices[j])])
-        } else {
-            val
-        };
-
+        let mut genotypes = self.bed.read_f32(iid_range, snp_indices.as_deref())?;
         let (n, m) = (genotypes.nrows(), genotypes.ncols());
-        let mut genotypes = genotypes;
         if self.fill_missing_by_mean {
             let filled = fill_missing_with_means(&mut genotypes);
             if filled > 0 {
@@ -482,57 +480,18 @@ impl GenotypeReader for BedReader {
             .map(|id| Box::from(id.as_str()))
             .collect();
 
-        let (snp_ids, chromosomes, positions, allele1, allele2) =
-            if let Some(ref indices) = snp_indices {
-                let snp_ids = indices
-                    .iter()
-                    .map(|&i| Box::from(self.bed.sid[i].as_str()))
-                    .collect();
-                let chromosomes = indices
-                    .iter()
-                    .map(|&i| Box::from(self.bed.chromosome[i].as_str()))
-                    .collect();
-                let positions = indices
-                    .iter()
-                    .map(|&i| self.bed.bp_position[i] as u64)
-                    .collect();
-                let allele1 = indices
-                    .iter()
-                    .map(|&i| Box::from(self.bed.allele1[i].as_str()))
-                    .collect();
-                let allele2 = indices
-                    .iter()
-                    .map(|&i| Box::from(self.bed.allele2[i].as_str()))
-                    .collect();
-                (snp_ids, chromosomes, positions, allele1, allele2)
-            } else {
-                let snp_ids = self
-                    .bed
-                    .sid
-                    .iter()
-                    .map(|id| Box::from(id.as_str()))
-                    .collect();
-                let chromosomes = self
-                    .bed
-                    .chromosome
-                    .iter()
-                    .map(|chr| Box::from(chr.as_str()))
-                    .collect();
-                let positions = self.bed.bp_position.iter().map(|&pos| pos as u64).collect();
-                let allele1 = self
-                    .bed
-                    .allele1
-                    .iter()
-                    .map(|a| Box::from(a.as_str()))
-                    .collect();
-                let allele2 = self
-                    .bed
-                    .allele2
-                    .iter()
-                    .map(|a| Box::from(a.as_str()))
-                    .collect();
-                (snp_ids, chromosomes, positions, allele1, allele2)
-            };
+        let cols = snp_indices.unwrap_or_else(|| (0..total_snps).collect());
+        let names = |of: &[String]| -> Vec<Box<str>> {
+            cols.iter().map(|&j| Box::from(of[j].as_str())).collect()
+        };
+        let snp_ids = names(&self.bed.sid);
+        let chromosomes = names(&self.bed.chromosome);
+        let allele1 = names(&self.bed.allele1);
+        let allele2 = names(&self.bed.allele2);
+        let positions = cols
+            .iter()
+            .map(|&j| self.bed.bp_position[j] as u64)
+            .collect();
 
         info!("Successfully loaded: {} individuals × {} SNPs", n, m);
 
@@ -581,8 +540,7 @@ mod tests {
 
         // .bed
         let mut bed = File::create(format!("{}.bed", prefix_str)).unwrap();
-        bed.write_all(&[BED_FILE_MAGIC1, BED_FILE_MAGIC2, 0x01])
-            .unwrap();
+        bed.write_all(&BED_MAGIC).unwrap();
         bed.write_all(&[0x38]).unwrap(); // SNP0
         bed.write_all(&[0x07]).unwrap(); // SNP1
 
@@ -595,7 +553,7 @@ mod tests {
         assert_eq!(plink.chromosome, vec!["1", "X"]);
         assert_eq!(plink.bp_position, vec![100, 200]);
 
-        let val = plink.read_f32(None).unwrap();
+        let val = plink.read_f32(None, None).unwrap();
         assert_eq!((val.nrows(), val.ncols()), (3, 2));
 
         // ind0: [2.0, 0.0]
@@ -609,7 +567,7 @@ mod tests {
         assert_eq!(val[(2, 1)], 2.0);
 
         // Test subset reading
-        let val_sub = plink.read_f32(Some(0..2)).unwrap();
+        let val_sub = plink.read_f32(Some(0..2), None).unwrap();
         assert_eq!((val_sub.nrows(), val_sub.ncols()), (2, 2));
         assert_eq!(val_sub[(0, 0)], 2.0);
         assert_eq!(val_sub[(1, 0)], 1.0);
@@ -624,6 +582,19 @@ mod tests {
         assert_eq!(kept[(0, 1)], 0.0);
         // reading no individuals is an error, not a panic
         assert!(reader.read(Some(0), None).is_err());
+
+        // a region decodes only its own variants, with their metadata
+        let only = plink.read_f32(None, Some(&[1])).unwrap();
+        assert_eq!((only.nrows(), only.ncols()), (3, 1));
+        assert!(only[(1, 0)].is_nan() && only[(2, 0)] == 2.0);
+        let x = reader
+            .read(None, Some(GenomicRegion::new(Some("X".into()), None, None)))
+            .unwrap();
+        assert_eq!(x.snp_ids, vec![Box::from("snp2")]);
+        assert_eq!(x.positions, vec![200]);
+        assert_eq!((x.allele1[0].as_ref(), x.allele2[0].as_ref()), ("C", "G"));
+        assert_eq!(x.genotypes.column(0).len(), 3);
+        assert!(x.genotypes[(1, 0)].is_nan() && x.genotypes[(2, 0)] == 2.0);
     }
 
     #[test]
