@@ -1,5 +1,5 @@
 use super::*;
-use crate::io::test_support::write_gz_members;
+use crate::io::test_support::{write_gz_members, write_parquet, PqColumn, PqValues};
 
 ////////////////////////////////////
 // First-line header detection     //
@@ -111,10 +111,9 @@ fn assert_same_id_table(got: &IdTable, path: &str) {
 /// A parquet table as pandas writes it: every column OPTIONAL, ids as UTF-8,
 /// doubles and int64 with nulls, plus pandas' own index column.
 fn write_pandas_parquet(path: &std::path::Path) {
-    use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, FloatType, Int64Type};
-    use parquet::file::writer::SerializedFileWriter;
-    use parquet::schema::parser::parse_message_type;
-    let schema = parse_message_type(
+    let all: &[i16] = &[1, 1, 1];
+    write_parquet(
+        path,
         "message schema {
             optional binary iid (STRING);
             optional int64 age;
@@ -122,41 +121,15 @@ fn write_pandas_parquet(path: &std::path::Path) {
             optional float x;
             optional int64 __index_level_0__;
         }",
-    )
-    .unwrap();
-    let props = std::sync::Arc::new(parquet::file::properties::WriterProperties::builder().build());
-    let file = File::create(path).unwrap();
-    let mut w = SerializedFileWriter::new(file, std::sync::Arc::new(schema), props).unwrap();
-    let mut g = w.next_row_group().unwrap();
-    let all = [1i16, 1, 1];
-    let mut c = g.next_column().unwrap().unwrap();
-    let ids: Vec<ByteArray> = ["a", "b", "c"].iter().map(|s| (*s).into()).collect();
-    c.typed::<ByteArrayType>()
-        .write_batch(&ids, Some(&all), None)
-        .unwrap();
-    c.close().unwrap();
-    let mut c = g.next_column().unwrap().unwrap();
-    c.typed::<Int64Type>()
-        .write_batch(&[30, 41], Some(&[1, 1, 0]), None)
-        .unwrap();
-    c.close().unwrap();
-    let mut c = g.next_column().unwrap().unwrap();
-    c.typed::<DoubleType>()
-        .write_batch(&[0.5, -1.5], Some(&[1, 0, 1]), None)
-        .unwrap();
-    c.close().unwrap();
-    let mut c = g.next_column().unwrap().unwrap();
-    c.typed::<FloatType>()
-        .write_batch(&[1.25, -2.0, 0.0], Some(&all), None)
-        .unwrap();
-    c.close().unwrap();
-    let mut c = g.next_column().unwrap().unwrap();
-    c.typed::<Int64Type>()
-        .write_batch(&[10, 11, 12], Some(&all), None)
-        .unwrap();
-    c.close().unwrap();
-    g.close().unwrap();
-    w.close().unwrap();
+        &[],
+        &[
+            (PqValues::Str(&["a", "b", "c"]), Some(all), None),
+            (PqValues::I64(&[30, 41]), Some(&[1, 1, 0]), None),
+            (PqValues::F64(&[0.5, -1.5]), Some(&[1, 0, 1]), None),
+            (PqValues::F32(&[1.25, -2.0, 0.0]), Some(all), None),
+            (PqValues::I64(&[10, 11, 12]), Some(all), None),
+        ],
+    );
 }
 
 #[test]
@@ -189,34 +162,160 @@ fn an_id_table_reads_the_same_from_tsv_csv_and_parquet() {
     }
 }
 
-#[test]
-fn a_parquet_id_table_with_a_text_data_column_is_refused() {
-    use parquet::data_type::{ByteArray, ByteArrayType};
-    use parquet::file::writer::SerializedFileWriter;
-    use parquet::schema::parser::parse_message_type;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("t.parquet");
-    let schema = parse_message_type(
-        "message schema { required binary iid (STRING); required binary sex (STRING); }",
-    )
-    .unwrap();
-    let props = std::sync::Arc::new(parquet::file::properties::WriterProperties::builder().build());
-    let file = File::create(&path).unwrap();
-    let mut w = SerializedFileWriter::new(file, std::sync::Arc::new(schema), props).unwrap();
-    let mut g = w.next_row_group().unwrap();
-    for vals in [["a", "b"], ["F", "M"]] {
-        let mut c = g.next_column().unwrap().unwrap();
-        let v: Vec<ByteArray> = vals.iter().map(|s| (*s).into()).collect();
-        c.typed::<ByteArrayType>()
-            .write_batch(&v, None, None)
-            .unwrap();
-        c.close().unwrap();
-    }
-    g.close().unwrap();
-    w.close().unwrap();
-    let err = read_id_table(path.to_str().unwrap())
+/// Read `path` and return the error message.
+fn id_table_error(path: &std::path::Path) -> String {
+    read_id_table(path.to_str().unwrap())
         .err()
         .unwrap()
-        .to_string();
+        .to_string()
+}
+
+#[test]
+fn a_parquet_id_table_with_a_text_data_column_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    write_parquet(
+        &path,
+        "message schema { required binary iid (STRING); required binary sex (STRING); }",
+        &[],
+        &[
+            (PqValues::Str(&["a", "b"]), None, None),
+            (PqValues::Str(&["F", "M"]), None, None),
+        ],
+    );
+    let err = id_table_error(&path);
     assert!(err.contains("sex"), "{err}");
+}
+
+/// `df.set_index("iid").to_parquet()` stores the index as the last column and
+/// names it in the `pandas` metadata.
+#[test]
+fn a_pandas_named_index_is_the_id_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    let all: &[i16] = &[1, 1, 1];
+    write_parquet(
+        &path,
+        "message schema {
+            optional int64 age;
+            optional double pc1;
+            optional float x;
+            optional binary iid (STRING);
+        }",
+        &[("pandas", r#"{"index_columns": ["iid"], "columns": []}"#)],
+        &[
+            (PqValues::I64(&[30, 41]), Some(&[1, 1, 0]), None),
+            (PqValues::F64(&[0.5, -1.5]), Some(&[1, 0, 1]), None),
+            (PqValues::F32(&[1.25, -2.0, 0.0]), Some(all), None),
+            (PqValues::Str(&["a", "b", "c"]), Some(all), None),
+        ],
+    );
+    assert_same_id_table(
+        &read_id_table(path.to_str().unwrap()).unwrap(),
+        "pandas index",
+    );
+}
+
+#[test]
+fn parquet_booleans_and_unsigned_integers_read_as_their_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    write_parquet(
+        &path,
+        "message schema {
+            required int32 iid (INTEGER(32, false));
+            required boolean male;
+            required int64 count (INTEGER(64, false));
+        }",
+        &[],
+        &[
+            (PqValues::I32(&[3_000_000_000_u32 as i32, 7]), None, None),
+            (PqValues::Bool(&[true, false]), None, None),
+            (PqValues::I64(&[-1, 2]), None, None),
+        ],
+    );
+    let t = read_id_table(path.to_str().unwrap()).unwrap();
+    let ids: Vec<&str> = t.ids.iter().map(|s| s.as_ref()).collect();
+    assert_eq!(ids, ["3000000000", "7"]);
+    assert_eq!(t.rows["3000000000"], [1.0, u64::MAX as f64]);
+    assert_eq!(t.rows["7"], [0.0, 2.0]);
+}
+
+/// A decimal or timestamp is stored as an integer; reading the raw integer
+/// would give a wrong number, so it is refused, and so is a repeated column.
+#[test]
+fn parquet_decimals_timestamps_and_repeated_columns_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(&str, &str, PqColumn, &str); 3] = [
+        (
+            "decimal",
+            "required int32 bmi (DECIMAL(5, 2));",
+            (PqValues::I32(&[2345, 2010]), None, None),
+            "bmi",
+        ),
+        (
+            "timestamp",
+            "required int64 visit (TIMESTAMP(MILLIS, true));",
+            (PqValues::I64(&[1, 2]), None, None),
+            "visit",
+        ),
+        (
+            "repeated",
+            "repeated int64 dose;",
+            (PqValues::I64(&[1, 2]), Some(&[1, 1]), Some(&[0, 0])),
+            "repeated",
+        ),
+    ];
+    for (name, field, column, want) in cases {
+        let path = dir.path().join(format!("{name}.parquet"));
+        let schema = format!("message schema {{ required binary iid (STRING); {field} }}");
+        write_parquet(
+            &path,
+            &schema,
+            &[],
+            &[(PqValues::Str(&["a", "b"]), None, None), column],
+        );
+        let err = id_table_error(&path);
+        assert!(err.contains(want), "{name}: {err}");
+    }
+}
+
+/// R's `write.csv` and pandas' `to_csv` add a row-name column with an empty
+/// header; any case of the extension picks the format.
+#[test]
+fn a_csv_with_row_names_or_an_upper_case_extension_reads_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = ID_TABLE_TSV.replace('\t', ",");
+    let mut with_names = String::new();
+    for (i, line) in csv.lines().enumerate() {
+        let name = if i == 0 {
+            "\"\"".to_string()
+        } else {
+            format!("\"{i}\"")
+        };
+        with_names.push_str(&format!("{name},{line}\n"));
+    }
+    for (file, body) in [("r.csv", with_names), ("T.CSV", csv)] {
+        let p = dir.path().join(file);
+        std::fs::write(&p, body).unwrap();
+        let p = p.to_str().unwrap();
+        assert_same_id_table(&read_id_table(p).unwrap(), p);
+    }
+}
+
+#[test]
+fn a_table_format_follows_the_extension_in_any_case() {
+    use TableFormat::*;
+    for (path, want) in [
+        ("a.parquet", Parquet),
+        ("a.PQ", Parquet),
+        ("a.csv", Csv),
+        ("a.Csv.GZ", Csv),
+        ("a.csv.bgz", Csv),
+        ("a.tsv.gz", Text),
+        ("a.txt", Text),
+        ("csv", Text),
+    ] {
+        assert_eq!(TableFormat::from_path(path), want, "{path}");
+    }
 }

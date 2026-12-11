@@ -613,15 +613,7 @@ fn read_row_group(
                     ColumnData::I64(read_chunk(r, num_rows, levels).with_context(context)?)
                 }
                 (ColumnType::OptI32, R::Int32ColumnReader(r)) => {
-                    let mut values = read_chunk(r, num_rows, levels)
-                        .with_context(context)?
-                        .into_iter();
-                    ColumnData::OptI32(
-                        defined
-                            .iter()
-                            .map(|&d| if d > 0 { values.next() } else { None })
-                            .collect(),
-                    )
+                    ColumnData::OptI32(read_optional(r, num_rows, true).with_context(context)?)
                 }
                 (ty, _) => anyhow::bail!("{}: not a {ty:?} column", context()),
             };
@@ -643,99 +635,125 @@ pub struct NumericTable {
     pub columns: Vec<Vec<f64>>,
 }
 
-/// Read a table of numbers keyed by its first column, from any writer
-/// (pandas, polars, arrow, R): the id column is text or integer, and each
-/// other column is a float or integer, read as f64 with a null as NaN.
-/// pandas' index columns (`__index_level_*`) are skipped. A text data column
-/// is an error, since its values are not numbers.
+/// Read a table of numbers keyed by an id column, from any writer (pandas,
+/// polars, arrow, R).
+///
+/// The id column is the index pandas recorded in the file's metadata, if it
+/// named one (`df.set_index("iid")`), else the first column; its values are
+/// text or integers. pandas' unnamed index columns (`__index_level_*`) are
+/// skipped. Every other column must be a plain float, integer or boolean,
+/// read as f64 with a null as NaN; text, decimals, dates and timestamps are
+/// refused, since their values are not plain numbers.
 pub fn read_numeric_table(path: &str) -> anyhow::Result<NumericTable> {
     use anyhow::{bail, ensure, Context};
     use parquet::column::reader::ColumnReader as R;
     let reader = open_table(path)?;
     let meta = reader.metadata().file_metadata();
-    ensure!(
-        meta.schema().get_fields().iter().all(|f| f.is_primitive()),
-        "{path}: a nested column; only flat tables are read"
-    );
     let leaves = meta.schema_descr().columns();
-    let kept: Vec<usize> = (0..leaves.len())
-        .filter(|&k| !leaves[k].name().starts_with("__index_level_"))
-        .collect();
-    let Some((&id_col, data_cols)) = kept.split_first() else {
-        bail!("{path}: no columns");
+    ensure!(
+        meta.schema().get_fields().iter().all(|f| f.is_primitive())
+            && leaves.iter().all(|c| c.max_rep_level() == 0),
+        "{path}: a nested or repeated column; only flat tables are read"
+    );
+    let position = |name: &str| leaves.iter().position(|c| c.name() == name);
+    let id_col = match pandas_named_index(path, meta.key_value_metadata())? {
+        Some(name) => position(&name)
+            .with_context(|| format!("{path}: no column {name}, the pandas index"))?,
+        None => (0..leaves.len())
+            .find(|&k| !leaves[k].name().starts_with("__index_level_"))
+            .with_context(|| format!("{path}: no columns"))?,
     };
-    for &k in data_cols {
-        let c = &leaves[k];
-        match c.physical_type() {
-            ParquetType::FLOAT | ParquetType::DOUBLE | ParquetType::INT32 | ParquetType::INT64 => {}
-            t => bail!(
-                "{path}: column {} is {t}, not a number; every column after the id must be numeric",
-                c.name()
+    let data_cols: Vec<usize> = (0..leaves.len())
+        .filter(|&k| k != id_col && !leaves[k].name().starts_with("__index_level_"))
+        .collect();
+    let kind = |k: usize| leaf_kind(&leaves[k]);
+    let id_kind = kind(id_col);
+    ensure!(
+        matches!(id_kind, Some(LeafKind::Text | LeafKind::Int { .. })),
+        "{path}: id column {} is {}; ids must be text or integers",
+        leaves[id_col].name(),
+        type_name(&leaves[id_col])
+    );
+    let kinds: Vec<LeafKind> = data_cols
+        .iter()
+        .map(|&k| match kind(k) {
+            Some(kind) if kind != LeafKind::Text => Ok(kind),
+            _ => bail!(
+                "{path}: column {} is {}, not a number; every column but the id must be numeric",
+                leaves[k].name(),
+                type_name(&leaves[k])
             ),
-        }
-    }
+        })
+        .collect::<anyhow::Result<_>>()?;
+
     let mut ids: Vec<Box<str>> = Vec::new();
     let mut columns: Vec<Vec<f64>> = vec![Vec::new(); data_cols.len()];
     for g in 0..reader.num_row_groups() {
         let group = reader.get_row_group(g)?;
         let num_rows = usize::try_from(group.metadata().num_rows())?;
-        let read = |k: usize| -> anyhow::Result<Vec<Option<Cell>>> {
-            let context = || format!("{path}: row group {g}, column {}", leaves[k].name());
-            let nullable = leaves[k].max_def_level() > 0;
-            let column = group.get_column_reader(k).with_context(context)?;
-            let cells = match column {
-                R::ByteArrayColumnReader(r) => {
-                    let values = read_optional(r, num_rows, nullable).with_context(context)?;
-                    let text = |b: parquet::data_type::ByteArray| -> anyhow::Result<Cell> {
-                        Ok(Cell::Text(b.as_utf8()?.into()))
-                    };
-                    values
-                        .into_iter()
-                        .map(|v| v.map(text).transpose())
-                        .collect::<anyhow::Result<_>>()
-                        .with_context(context)?
-                }
-                R::FloatColumnReader(r) => read_optional(r, num_rows, nullable)
-                    .with_context(context)?
-                    .into_iter()
-                    .map(|v| v.map(|x| Cell::Number(x as f64)))
-                    .collect(),
-                R::DoubleColumnReader(r) => read_optional(r, num_rows, nullable)
-                    .with_context(context)?
-                    .into_iter()
-                    .map(|v| v.map(Cell::Number))
-                    .collect(),
-                R::Int32ColumnReader(r) => read_optional(r, num_rows, nullable)
-                    .with_context(context)?
-                    .into_iter()
-                    .map(|v| v.map(|x| Cell::Integer(x as i64)))
-                    .collect(),
-                R::Int64ColumnReader(r) => read_optional(r, num_rows, nullable)
-                    .with_context(context)?
-                    .into_iter()
-                    .map(|v| v.map(Cell::Integer))
-                    .collect(),
-                _ => bail!("{}: not a text or numeric column", context()),
-            };
-            Ok(cells)
+        let context = |k: usize| format!("{path}: row group {g}, column {}", leaves[k].name());
+        let column = |k: usize| group.get_column_reader(k).with_context(|| context(k));
+        let nullable = |k: usize| leaves[k].max_def_level() > 0;
+
+        let id_text = |v: Option<String>| -> anyhow::Result<Box<str>> {
+            v.map(Into::into)
+                .with_context(|| format!("{path}: a null in id column {}", leaves[id_col].name()))
         };
-        for cell in read(id_col)? {
-            ids.push(match cell {
-                Some(Cell::Text(s)) => s,
-                Some(Cell::Integer(i)) => i.to_string().into(),
-                Some(Cell::Number(_)) => bail!(
-                    "{path}: id column {} holds floats; ids must be text or integers",
-                    leaves[id_col].name()
-                ),
-                None => bail!("{path}: a null in id column {}", leaves[id_col].name()),
-            });
+        let unsigned = matches!(id_kind, Some(LeafKind::Int { unsigned: true }));
+        let (n, k) = (num_rows, id_col);
+        let group_ids: Vec<Option<String>> = match column(k)? {
+            R::ByteArrayColumnReader(r) => read_optional(r, n, nullable(k))?
+                .into_iter()
+                .map(|v| v.map(|b| b.as_utf8().map(str::to_string)).transpose())
+                .collect::<Result<_, _>>()
+                .with_context(|| context(k))?,
+            R::Int32ColumnReader(r) => read_optional(r, n, nullable(k))?
+                .into_iter()
+                .map(|v| {
+                    v.map(|x| {
+                        if unsigned {
+                            (x as u32).to_string()
+                        } else {
+                            x.to_string()
+                        }
+                    })
+                })
+                .collect(),
+            R::Int64ColumnReader(r) => read_optional(r, n, nullable(k))?
+                .into_iter()
+                .map(|v| {
+                    v.map(|x| {
+                        if unsigned {
+                            (x as u64).to_string()
+                        } else {
+                            x.to_string()
+                        }
+                    })
+                })
+                .collect(),
+            _ => bail!("{}: not a text or integer column", context(k)),
+        };
+        for v in group_ids {
+            ids.push(id_text(v)?);
         }
-        for (col, &k) in columns.iter_mut().zip(data_cols) {
-            col.extend(read(k)?.into_iter().map(|cell| match cell {
-                Some(Cell::Number(x)) => x,
-                Some(Cell::Integer(i)) => i as f64,
-                Some(Cell::Text(_)) | None => f64::NAN,
-            }));
+
+        for ((col, &k), &kind) in columns.iter_mut().zip(&data_cols).zip(&kinds) {
+            let unsigned = kind == LeafKind::Int { unsigned: true };
+            let values = match column(k)? {
+                R::FloatColumnReader(r) => read_f64(r, n, nullable(k), |x| x as f64),
+                R::DoubleColumnReader(r) => read_f64(r, n, nullable(k), |x| x),
+                R::Int32ColumnReader(r) if unsigned => {
+                    read_f64(r, n, nullable(k), |x| x as u32 as f64)
+                }
+                R::Int32ColumnReader(r) => read_f64(r, n, nullable(k), |x| x as f64),
+                R::Int64ColumnReader(r) if unsigned => {
+                    read_f64(r, n, nullable(k), |x| x as u64 as f64)
+                }
+                R::Int64ColumnReader(r) => read_f64(r, n, nullable(k), |x| x as f64),
+                R::BoolColumnReader(r) => read_f64(r, n, nullable(k), |x| f64::from(u8::from(x))),
+                _ => bail!("{}: not a numeric column", context(k)),
+            };
+            col.extend(values.with_context(|| context(k))?);
         }
     }
     Ok(NumericTable {
@@ -745,11 +763,106 @@ pub fn read_numeric_table(path: &str) -> anyhow::Result<NumericTable> {
     })
 }
 
-/// One value of [`read_numeric_table`]'s columns.
-enum Cell {
-    Text(Box<str>),
-    Number(f64),
-    Integer(i64),
+/// What [`read_numeric_table`] reads a column as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeafKind {
+    Text,
+    Float,
+    Int { unsigned: bool },
+    Bool,
+}
+
+/// A column's kind from its physical and logical (or legacy converted) type;
+/// `None` for anything else, such as a decimal, date or timestamp.
+fn leaf_kind(c: &parquet::schema::types::ColumnDescriptor) -> Option<LeafKind> {
+    use parquet::basic::LogicalType as L;
+    let physical = c.physical_type();
+    let int = matches!(physical, ParquetType::INT32 | ParquetType::INT64);
+    match (c.logical_type_ref(), c.converted_type()) {
+        (Some(L::Integer(i)), _) if int => Some(LeafKind::Int {
+            unsigned: !i.is_signed,
+        }),
+        (Some(L::String | L::Enum), _) if physical == ParquetType::BYTE_ARRAY => {
+            Some(LeafKind::Text)
+        }
+        (Some(_), _) => None,
+        (None, ConvertedType::NONE) => match physical {
+            ParquetType::BYTE_ARRAY => Some(LeafKind::Text),
+            ParquetType::FLOAT | ParquetType::DOUBLE => Some(LeafKind::Float),
+            ParquetType::INT32 | ParquetType::INT64 => Some(LeafKind::Int { unsigned: false }),
+            ParquetType::BOOLEAN => Some(LeafKind::Bool),
+            _ => None,
+        },
+        (None, ConvertedType::UTF8 | ConvertedType::ENUM)
+            if physical == ParquetType::BYTE_ARRAY =>
+        {
+            Some(LeafKind::Text)
+        }
+        (None, t) if int => match t {
+            ConvertedType::INT_8
+            | ConvertedType::INT_16
+            | ConvertedType::INT_32
+            | ConvertedType::INT_64 => Some(LeafKind::Int { unsigned: false }),
+            ConvertedType::UINT_8
+            | ConvertedType::UINT_16
+            | ConvertedType::UINT_32
+            | ConvertedType::UINT_64 => Some(LeafKind::Int { unsigned: true }),
+            _ => None,
+        },
+        (None, _) => None,
+    }
+}
+
+/// A column's type as an error message names it.
+fn type_name(c: &parquet::schema::types::ColumnDescriptor) -> String {
+    match (c.logical_type_ref(), c.converted_type()) {
+        (Some(l), _) => format!("{l:?}"),
+        (None, ConvertedType::NONE) => c.physical_type().to_string(),
+        (None, t) => t.to_string(),
+    }
+}
+
+/// The column pandas recorded as the table's named index, from the `pandas`
+/// key-value metadata; `None` if there is none (an unnamed or range index,
+/// or a table pandas did not write). Several named index levels are an error.
+fn pandas_named_index(path: &str, kv: Option<&Vec<KeyValue>>) -> anyhow::Result<Option<String>> {
+    let Some(json) = kv
+        .and_then(|kv| kv.iter().find(|k| k.key == "pandas"))
+        .and_then(|k| k.value.as_deref())
+    else {
+        return Ok(None);
+    };
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Ok(None);
+    };
+    let named: Vec<&str> = meta["index_columns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str())
+        .filter(|c| !c.starts_with("__index_level_"))
+        .collect();
+    match named[..] {
+        [] => Ok(None),
+        [name] => Ok(Some(name.to_string())),
+        _ => anyhow::bail!(
+            "{path}: a pandas index of several levels ({}); reset_index() and keep one id column first",
+            named.join(", ")
+        ),
+    }
+}
+
+/// A numeric column chunk's `num_rows` values as f64, NaN where null.
+fn read_f64<T: parquet::data_type::DataType>(
+    reader: parquet::column::reader::ColumnReaderImpl<T>,
+    num_rows: usize,
+    nullable: bool,
+    to_f64: impl Fn(T::T) -> f64,
+) -> anyhow::Result<Vec<f64>> {
+    Ok(read_optional(reader, num_rows, nullable)?
+        .into_iter()
+        .map(|v| v.map_or(f64::NAN, &to_f64))
+        .collect())
 }
 
 /// A column chunk's `num_rows` values, `None` where null.

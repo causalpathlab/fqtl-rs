@@ -14,7 +14,7 @@ use log::info;
 use nalgebra::DMatrix;
 use serde::Serialize;
 
-use super::common::{at_least, RunArgs};
+use super::common::{at_least, table_formats, RunArgs};
 use fqtl_rs::io::text::{read_id_table, write_id_table};
 
 /// The PC table's file name after the output prefix.
@@ -51,11 +51,13 @@ pub struct PcsArgs {
         long,
         help_heading = "Input",
         help = "Phenotype table (header, first column = individual id): expression PCs",
-        long_help = "Phenotype table (header, first column = individual id): PCs of its columns.\n\
-                     Formats by extension: parquet (.parquet), comma-separated (.csv, .csv.gz), otherwise tab- or whitespace-separated (gzipped or not).\n\
-                     Each column is standardized on its observed values.\n\
+        long_help = concat!(
+            "Phenotype table (header, first column = individual id): PCs of its columns.\n",
+            table_formats!(),
+            "\nEach column is standardized on its observed values.\n\
                      A missing value (NA or a non-numeric cell) is set at its column's mean.\n\
                      Each gene's own expression enters these PCs."
+        )
     )]
     pub pheno: Option<Box<str>>,
 
