@@ -42,6 +42,22 @@ cargo build --release --features cuda    # Linux + CUDA
 `--chromosome` (as genotypes name it: `chr1` is `1`), which picks each chromosome's
 leave-one-out PCs.
 
+### Missing genotype calls
+
+- **`impute`** — missing calls filled from LD, written as a PLINK BED (`{out}.bed/.bim/.fam`).
+  In each LD block, a variant with missing calls is regressed (ridge) on its most correlated
+  neighbours (`--num-neighbours`, default 20) over the individuals called at it.
+  A missing call becomes the predicted dosage's nearest genotype when the prediction is within
+  `--max-distance` (default 0.25) of it; otherwise it stays missing.
+  Only informed calls are made: the neighbours must explain at least `--min-r2` (default 0.5)
+  of the variant's variance, and the individual must be called at neighbours carrying at least
+  half of the regression's weight.
+- `fit-natto` and `fit-susie` take `--impute-missing none|ld`.
+  `none` (the default) leaves missing calls to the fit: `fit-natto` leaves each out of its
+  variant's fit, and `fit-susie` fills each with its variant's mean.
+  `ld` first fills them as `impute` does, among the fit's own individuals and in the blocks it
+  fits; the calls it cannot make go to the fit as missing.
+
 ### Fine-mapping and regression
 
 - **`fit-natto`** — NATTO: nuisance-adjusted causal selection of 0/1/2 variants (individual-level).

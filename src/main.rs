@@ -6,6 +6,7 @@ use cli::fit_natto::FitNattoArgs;
 use cli::fit_regression::FitRegressionArgs;
 use cli::fit_susie::FitSusieArgs;
 use cli::fit_susie_rss::FitSusieRssArgs;
+use cli::impute::ImputeArgs;
 use cli::ld_svd::LdSvdArgs;
 use cli::merge::MergeArgs;
 use cli::pcs::PcsArgs;
@@ -71,6 +72,8 @@ enum Commands {
     Pcs(PcsArgs),
     /// Each LD block's eigen basis of a reference panel, cached for fit-susie-rss --ld-svd
     LdSvd(LdSvdArgs),
+    /// Missing genotype calls filled from LD, block by block, written as a PLINK BED
+    Impute(ImputeArgs),
     /// NATTO: Nuisance-Adjusted Treatment-To-Outcome causal selection of 0/1/2 variants
     FitNatto(FitNattoArgs),
     /// SuSiE fine-mapping on individual-level genotypes and a phenotype (IBSS)
@@ -105,6 +108,7 @@ impl Commands {
             Commands::SimNatto(a) => a.output.to_string(),
             Commands::Pcs(a) => a.run.output.to_string(),
             Commands::LdSvd(a) => a.shard.output(&a.run.output),
+            Commands::Impute(a) => a.run.output.to_string(),
             Commands::FitNatto(a) => a.shard.output(&a.run.output),
             Commands::FitSusie(a) => a.shard.output(&a.run.output),
             Commands::FitSusieRss(a) => a.shard.output(&a.run.output),
@@ -123,6 +127,7 @@ impl Commands {
             Commands::SimNatto(a) => sim_natto(a),
             Commands::Pcs(a) => cli::pcs::run(a),
             Commands::LdSvd(a) => cli::ld_svd::run(a),
+            Commands::Impute(a) => cli::impute::run(a),
             Commands::FitNatto(a) => cli::fit_natto::run(a),
             Commands::FitSusie(a) => cli::fit_susie::run(a),
             Commands::FitSusieRss(a) => cli::fit_susie_rss::run(a),

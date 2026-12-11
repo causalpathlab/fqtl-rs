@@ -4,6 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::Device;
 use fqtl_rs::genomics::annotations::read_gene_annotations;
+use fqtl_rs::genomics::impute::{impute_ld_blocks, ImputeCounts, LdImputeParams};
 use fqtl_rs::io::genotype::GenotypeMatrix;
 use fqtl_rs::io::results::{resolve_chromosome_path, CHROMOSOME_PLACEHOLDER};
 use fqtl_rs::io::text::{open_buf_writer, read_lines_of_words, read_lines_of_words_delim};
@@ -355,6 +356,129 @@ impl LdBlockArgs {
                 seed,
             },
         }
+    }
+}
+
+// ── Missing genotype calls ───────────────────────────────────────────────────
+
+/// How a fit treats missing genotype calls.
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MissingCalls {
+    /// Leave them to the fit: fit-natto leaves each out of its variant's fit; fit-susie fills each with its variant's mean
+    #[default]
+    None,
+    /// Fill them from LD first, as `fqtl impute` does, among the fit's individuals; the calls it cannot make go to the fit as missing
+    Ld,
+}
+
+/// LD imputation of missing calls: `fqtl impute`, and the fits'
+/// `--impute-missing ld`.
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct LdImputeArgs {
+    #[arg(
+        value_parser = at_least(1),
+        long,
+        default_value_t = LdImputeParams::default().num_neighbours,
+        help_heading = "Imputation",
+        help = "Neighbours a variant's missing calls are predicted from: its most correlated in the LD block"
+    )]
+    pub num_neighbours: usize,
+
+    #[arg(
+        value_parser = positive::<f64>(),
+        long,
+        default_value_t = LdImputeParams::default().ridge,
+        help_heading = "Imputation",
+        help = "Ridge on the neighbours' standardized coefficients, per called individual"
+    )]
+    pub ridge: f64,
+
+    #[arg(
+        value_parser = within(0.0..0.5),
+        long,
+        default_value_t = LdImputeParams::default().max_distance,
+        help_heading = "Imputation",
+        help = "A predicted dosage within this of 0, 1 or 2 becomes that call; else the call stays missing"
+    )]
+    pub max_distance: f64,
+
+    #[arg(
+        value_parser = within(0.0..=1.0),
+        long,
+        default_value_t = LdImputeParams::default().min_r2,
+        help_heading = "Imputation",
+        help = "The share of a variant's variance its neighbours must explain (R² over its calls) for any of its missing calls to be filled"
+    )]
+    pub min_r2: f64,
+}
+
+impl LdImputeArgs {
+    fn params(&self) -> LdImputeParams {
+        LdImputeParams {
+            num_neighbours: self.num_neighbours,
+            ridge: self.ridge,
+            max_distance: self.max_distance,
+            min_r2: self.min_r2,
+        }
+    }
+
+    /// Fill the missing calls of `blocks` of `geno` from LD, logging how
+    /// many of their missing calls were filled.
+    pub fn impute<'a>(
+        &self,
+        geno: &mut GenotypeMatrix,
+        blocks: impl IntoIterator<Item = &'a LdBlock>,
+    ) -> Result<ImputeCounts> {
+        let ranges: Vec<_> = blocks.into_iter().map(|b| b.snp_start..b.snp_end).collect();
+        let counts = impute_ld_blocks(&mut geno.genotypes, &ranges, &self.params())?;
+        info!(
+            "LD imputation: {} of {} missing calls filled",
+            counts.filled, counts.missing
+        );
+        Ok(counts)
+    }
+}
+
+/// `--impute-missing`, with its LD settings, of a fit on genotypes.
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct MissingCallArgs {
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = MissingCalls::None,
+        help_heading = "Imputation",
+        help = "Missing genotype calls: left to the fit (none), or filled from LD first (ld)"
+    )]
+    pub impute_missing: MissingCalls,
+
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub ld: LdImputeArgs,
+}
+
+impl MissingCallArgs {
+    /// Fill the missing calls of `geno` from LD, with `--impute-missing ld`,
+    /// in the blocks a fit fits: those `selected` with traits in
+    /// `per_block`. The counts are logged, not summarized: they differ from
+    /// shard to shard.
+    pub fn apply(
+        &self,
+        geno: &mut GenotypeMatrix,
+        blocks: &[LdBlock],
+        per_block: &[Vec<usize>],
+        selected: &[usize],
+    ) -> Result<()> {
+        if self.impute_missing == MissingCalls::Ld {
+            let fitted = selected
+                .iter()
+                .filter(|&&b| !per_block[b].is_empty())
+                .map(|&b| &blocks[b]);
+            self.ld.impute(geno, fitted)?;
+        }
+        Ok(())
     }
 }
 

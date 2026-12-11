@@ -20,7 +20,7 @@ use fqtl_rs::susie::individual::{block_marginal_z, fit_block_susie, unusable_tra
 
 use super::common::{
     at_least, block_costs, non_negative, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs,
-    PhenotypeArgs, RunArgs, SeedArgs, ShardArgs, SusieModelArgs,
+    MissingCallArgs, PhenotypeArgs, RunArgs, SeedArgs, ShardArgs, SusieModelArgs,
 };
 
 #[derive(Args, Debug, Clone, Serialize)]
@@ -38,6 +38,10 @@ pub struct FitSusieArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub ld: LdBlockArgs,
+
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub missing: MissingCallArgs,
 
     #[command(flatten)]
     #[serde(flatten)]
@@ -83,7 +87,8 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
     args.run.init()?;
 
     // ── data ────────────────────────────────────────────────────────────
-    // missing calls stay missing: each block fills them with the variant's mean
+    // missing calls stay missing (unless --impute-missing): each block fills
+    // them with the variant's mean
     let mut geno = read_genotypes(&GenotypeInputParams {
         impute_missing: false,
         ..GenotypeInputParams::from(&args.genotypes)
@@ -126,6 +131,9 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
             .filter(|(t, _)| !is_skipped[*t]),
     );
     let per_block = &assigned.per_block;
+    let selected = args.shard.blocks(&block_costs(&blocks, per_block));
+    args.missing
+        .apply(&mut geno, &blocks, per_block, &selected)?;
 
     // ── fit ─────────────────────────────────────────────────────────────
     let mut params = IbssParams {
@@ -166,7 +174,7 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
 
     let results = fit_blocks_with(
         &blocks,
-        &args.shard.blocks(&block_costs(&blocks, per_block)),
+        &selected,
         num_jobs,
         zeros,
         |r| r.fit.avg_elbo,
