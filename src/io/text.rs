@@ -372,19 +372,58 @@ pub struct IdTable {
     pub rows: HashMap<Box<str>, Vec<f64>>,
 }
 
-/// Read a table with a header whose first column is the individual id. A
-/// tab-separated table keeps empty cells (missing values) in place; a table
-/// without tabs is split on whitespace. Every row must have one cell per column.
+/// Read a table with a header whose first column is the individual id.
+///
+/// The format follows the extension:
+/// - `.parquet`: a flat table, its data columns numeric, a null as missing
+///   ([`crate::io::parquet::read_numeric_table`]);
+/// - `.csv` (or `.csv.gz`): comma-separated;
+/// - otherwise tab-separated, or, without tabs, split on whitespace.
+///
+/// In a text table an empty cell, `NA` or any non-numeric cell is missing,
+/// and every row must have one cell per column.
 pub fn read_id_table(path: &str) -> Result<IdTable> {
-    let tab = read_lines_of_words_delim(path, &['\t'][..], 0)?;
-    let tab = if tab.header.len() > 1 {
-        tab
+    let (names, lines) = if path.ends_with(".parquet") {
+        let t = crate::io::parquet::read_numeric_table(path)?;
+        let lines = (t.ids.into_iter().enumerate())
+            .map(|(i, id)| (id, t.columns.iter().map(|c| c[i]).collect()))
+            .collect();
+        (t.names, lines)
     } else {
-        read_lines_of_words(path, 0)?
+        read_text_id_rows(path)?
+    };
+    let mut rows = HashMap::default();
+    let mut ids = Vec::with_capacity(lines.len());
+    for (id, vals) in lines {
+        if rows.insert(id.clone(), vals).is_some() {
+            bail!("duplicate id '{id}' in {path}");
+        }
+        ids.push(id);
+    }
+    info!("read {} rows from {path}", rows.len());
+    Ok(IdTable { names, ids, rows })
+}
+
+/// A text id table's data column names and its rows (id, values).
+type IdRows = (Vec<Box<str>>, Vec<(Box<str>, Vec<f64>)>);
+
+fn read_text_id_rows(path: &str) -> Result<IdRows> {
+    let uncompressed = [".gz", ".bgz", ".bgzf"]
+        .iter()
+        .find_map(|z| path.strip_suffix(z))
+        .unwrap_or(path);
+    let tab = if uncompressed.ends_with(".csv") {
+        read_lines_of_words_delim(path, &[','][..], 0)?
+    } else {
+        let tab = read_lines_of_words_delim(path, &['\t'][..], 0)?;
+        if tab.header.len() > 1 {
+            tab
+        } else {
+            read_lines_of_words(path, 0)?
+        }
     };
     let names: Vec<Box<str>> = tab.header.iter().skip(1).cloned().collect();
-    let mut rows = HashMap::default();
-    let mut ids = Vec::new();
+    let mut rows = Vec::with_capacity(tab.lines.len());
     let mut bad = 0usize;
     for line in tab.lines {
         if line.iter().all(|c| c.is_empty()) {
@@ -407,14 +446,10 @@ pub fn read_id_table(path: &str) -> Result<IdTable> {
                 })
             })
             .collect();
-        if rows.insert(line[0].clone(), vals).is_some() {
-            bail!("duplicate id '{}' in {}", line[0], path);
-        }
-        ids.push(line[0].clone());
+        rows.push((line[0].clone(), vals));
     }
     if bad > 0 {
         warn!("{path}: {bad} non-numeric cells read as missing");
     }
-    info!("read {} rows from {path}", rows.len());
-    Ok(IdTable { names, ids, rows })
+    Ok((names, rows))
 }

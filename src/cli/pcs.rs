@@ -52,6 +52,7 @@ pub struct PcsArgs {
         help_heading = "Input",
         help = "Phenotype table (header, first column = individual id): expression PCs",
         long_help = "Phenotype table (header, first column = individual id): PCs of its columns.\n\
+                     Formats by extension: parquet (.parquet), comma-separated (.csv, .csv.gz), otherwise tab- or whitespace-separated (gzipped or not).\n\
                      Each column is standardized on its observed values.\n\
                      A missing value (NA or a non-numeric cell) is set at its column's mean.\n\
                      Each gene's own expression enters these PCs."

@@ -632,6 +632,146 @@ fn read_row_group(
         .collect()
 }
 
+/// A numeric table keyed by its first column, as [`read_numeric_table`]
+/// returns it.
+pub struct NumericTable {
+    /// Data column names (the id column excluded).
+    pub names: Vec<Box<str>>,
+    /// Row ids, in the file's order.
+    pub ids: Vec<Box<str>>,
+    /// One vector per data column, one value per row; NaN where null.
+    pub columns: Vec<Vec<f64>>,
+}
+
+/// Read a table of numbers keyed by its first column, from any writer
+/// (pandas, polars, arrow, R): the id column is text or integer, and each
+/// other column is a float or integer, read as f64 with a null as NaN.
+/// pandas' index columns (`__index_level_*`) are skipped. A text data column
+/// is an error, since its values are not numbers.
+pub fn read_numeric_table(path: &str) -> anyhow::Result<NumericTable> {
+    use anyhow::{bail, ensure, Context};
+    use parquet::column::reader::ColumnReader as R;
+    let reader = open_table(path)?;
+    let meta = reader.metadata().file_metadata();
+    ensure!(
+        meta.schema().get_fields().iter().all(|f| f.is_primitive()),
+        "{path}: a nested column; only flat tables are read"
+    );
+    let leaves = meta.schema_descr().columns();
+    let kept: Vec<usize> = (0..leaves.len())
+        .filter(|&k| !leaves[k].name().starts_with("__index_level_"))
+        .collect();
+    let Some((&id_col, data_cols)) = kept.split_first() else {
+        bail!("{path}: no columns");
+    };
+    for &k in data_cols {
+        let c = &leaves[k];
+        match c.physical_type() {
+            ParquetType::FLOAT | ParquetType::DOUBLE | ParquetType::INT32 | ParquetType::INT64 => {}
+            t => bail!(
+                "{path}: column {} is {t}, not a number; every column after the id must be numeric",
+                c.name()
+            ),
+        }
+    }
+    let mut ids: Vec<Box<str>> = Vec::new();
+    let mut columns: Vec<Vec<f64>> = vec![Vec::new(); data_cols.len()];
+    for g in 0..reader.num_row_groups() {
+        let group = reader.get_row_group(g)?;
+        let num_rows = usize::try_from(group.metadata().num_rows())?;
+        let read = |k: usize| -> anyhow::Result<Vec<Option<Cell>>> {
+            let context = || format!("{path}: row group {g}, column {}", leaves[k].name());
+            let nullable = leaves[k].max_def_level() > 0;
+            let column = group.get_column_reader(k).with_context(context)?;
+            let cells = match column {
+                R::ByteArrayColumnReader(r) => {
+                    let values = read_optional(r, num_rows, nullable).with_context(context)?;
+                    let text = |b: parquet::data_type::ByteArray| -> anyhow::Result<Cell> {
+                        Ok(Cell::Text(b.as_utf8()?.into()))
+                    };
+                    values
+                        .into_iter()
+                        .map(|v| v.map(text).transpose())
+                        .collect::<anyhow::Result<_>>()
+                        .with_context(context)?
+                }
+                R::FloatColumnReader(r) => read_optional(r, num_rows, nullable)
+                    .with_context(context)?
+                    .into_iter()
+                    .map(|v| v.map(|x| Cell::Number(x as f64)))
+                    .collect(),
+                R::DoubleColumnReader(r) => read_optional(r, num_rows, nullable)
+                    .with_context(context)?
+                    .into_iter()
+                    .map(|v| v.map(Cell::Number))
+                    .collect(),
+                R::Int32ColumnReader(r) => read_optional(r, num_rows, nullable)
+                    .with_context(context)?
+                    .into_iter()
+                    .map(|v| v.map(|x| Cell::Integer(x as i64)))
+                    .collect(),
+                R::Int64ColumnReader(r) => read_optional(r, num_rows, nullable)
+                    .with_context(context)?
+                    .into_iter()
+                    .map(|v| v.map(Cell::Integer))
+                    .collect(),
+                _ => bail!("{}: not a text or numeric column", context()),
+            };
+            Ok(cells)
+        };
+        for cell in read(id_col)? {
+            ids.push(match cell {
+                Some(Cell::Text(s)) => s,
+                Some(Cell::Integer(i)) => i.to_string().into(),
+                Some(Cell::Number(_)) => bail!(
+                    "{path}: id column {} holds floats; ids must be text or integers",
+                    leaves[id_col].name()
+                ),
+                None => bail!("{path}: a null in id column {}", leaves[id_col].name()),
+            });
+        }
+        for (col, &k) in columns.iter_mut().zip(data_cols) {
+            col.extend(read(k)?.into_iter().map(|cell| match cell {
+                Some(Cell::Number(x)) => x,
+                Some(Cell::Integer(i)) => i as f64,
+                Some(Cell::Text(_)) | None => f64::NAN,
+            }));
+        }
+    }
+    Ok(NumericTable {
+        names: data_cols.iter().map(|&k| leaves[k].name().into()).collect(),
+        ids,
+        columns,
+    })
+}
+
+/// One value of [`read_numeric_table`]'s columns.
+enum Cell {
+    Text(Box<str>),
+    Number(f64),
+    Integer(i64),
+}
+
+/// A column chunk's `num_rows` values, `None` where null.
+fn read_optional<T: parquet::data_type::DataType>(
+    reader: parquet::column::reader::ColumnReaderImpl<T>,
+    num_rows: usize,
+    nullable: bool,
+) -> anyhow::Result<Vec<Option<T::T>>> {
+    if !nullable {
+        return Ok(read_chunk(reader, num_rows, None)?
+            .into_iter()
+            .map(Some)
+            .collect());
+    }
+    let mut defined = Vec::new();
+    let mut values = read_chunk(reader, num_rows, Some(&mut defined))?.into_iter();
+    Ok(defined
+        .iter()
+        .map(|&d| if d > 0 { values.next() } else { None })
+        .collect())
+}
+
 /// Read a whole table: each column's name and values, in order.
 pub fn read_table(path: &str) -> anyhow::Result<Table> {
     let reader = open_table(path)?;

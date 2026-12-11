@@ -78,3 +78,145 @@ fn bgzf_output_is_blocked_gzip_that_tabix_reads() {
         .unwrap();
     assert_eq!(text, line.repeat(20_000));
 }
+
+////////////////////////////////////
+// Id tables: tsv, csv, parquet     //
+////////////////////////////////////
+
+/// The table every format below holds: ids, then `age`, `pc1`, `x`; one
+/// missing `pc1` (row b) and one missing `age` (row c).
+const ID_TABLE_TSV: &str = "iid\tage\tpc1\tx\na\t30\t0.5\t1.25\nb\t41\t\t-2\nc\tNA\t-1.5\t0\n";
+
+fn assert_same_id_table(got: &IdTable, path: &str) {
+    let names: Vec<&str> = got.names.iter().map(|s| s.as_ref()).collect();
+    assert_eq!(names, ["age", "pc1", "x"], "{path}");
+    let ids: Vec<&str> = got.ids.iter().map(|s| s.as_ref()).collect();
+    assert_eq!(ids, ["a", "b", "c"], "{path}");
+    let want: [(&str, [f64; 3]); 3] = [
+        ("a", [30.0, 0.5, 1.25]),
+        ("b", [41.0, f64::NAN, -2.0]),
+        ("c", [f64::NAN, -1.5, 0.0]),
+    ];
+    for (id, w) in want {
+        let row = &got.rows[id];
+        for (g, w) in row.iter().zip(w) {
+            assert!(
+                g == &w || (g.is_nan() && w.is_nan()),
+                "{path} {id}: {row:?}"
+            );
+        }
+    }
+}
+
+/// A parquet table as pandas writes it: every column OPTIONAL, ids as UTF-8,
+/// doubles and int64 with nulls, plus pandas' own index column.
+fn write_pandas_parquet(path: &std::path::Path) {
+    use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, FloatType, Int64Type};
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    let schema = parse_message_type(
+        "message schema {
+            optional binary iid (STRING);
+            optional int64 age;
+            optional double pc1;
+            optional float x;
+            optional int64 __index_level_0__;
+        }",
+    )
+    .unwrap();
+    let props = std::sync::Arc::new(parquet::file::properties::WriterProperties::builder().build());
+    let file = File::create(path).unwrap();
+    let mut w = SerializedFileWriter::new(file, std::sync::Arc::new(schema), props).unwrap();
+    let mut g = w.next_row_group().unwrap();
+    let all = [1i16, 1, 1];
+    let mut c = g.next_column().unwrap().unwrap();
+    let ids: Vec<ByteArray> = ["a", "b", "c"].iter().map(|s| (*s).into()).collect();
+    c.typed::<ByteArrayType>()
+        .write_batch(&ids, Some(&all), None)
+        .unwrap();
+    c.close().unwrap();
+    let mut c = g.next_column().unwrap().unwrap();
+    c.typed::<Int64Type>()
+        .write_batch(&[30, 41], Some(&[1, 1, 0]), None)
+        .unwrap();
+    c.close().unwrap();
+    let mut c = g.next_column().unwrap().unwrap();
+    c.typed::<DoubleType>()
+        .write_batch(&[0.5, -1.5], Some(&[1, 0, 1]), None)
+        .unwrap();
+    c.close().unwrap();
+    let mut c = g.next_column().unwrap().unwrap();
+    c.typed::<FloatType>()
+        .write_batch(&[1.25, -2.0, 0.0], Some(&all), None)
+        .unwrap();
+    c.close().unwrap();
+    let mut c = g.next_column().unwrap().unwrap();
+    c.typed::<Int64Type>()
+        .write_batch(&[10, 11, 12], Some(&all), None)
+        .unwrap();
+    c.close().unwrap();
+    g.close().unwrap();
+    w.close().unwrap();
+}
+
+#[test]
+fn an_id_table_reads_the_same_from_tsv_csv_and_parquet() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = ID_TABLE_TSV.replace('\t', ",");
+    let files = [
+        ("t.tsv", ID_TABLE_TSV.to_string()),
+        ("t.csv", csv.clone()),
+        (
+            "t.txt",
+            ID_TABLE_TSV.replace('\t', " ").replace("  ", " NA "),
+        ),
+    ];
+    let mut paths = Vec::new();
+    for (name, body) in files {
+        let p = dir.path().join(name);
+        std::fs::write(&p, body).unwrap();
+        paths.push(p);
+    }
+    let gz = dir.path().join("t.csv.gz");
+    write_gz_members(&gz, &csv, 1, false);
+    paths.push(gz);
+    let pq = dir.path().join("t.parquet");
+    write_pandas_parquet(&pq);
+    paths.push(pq);
+    for p in paths {
+        let p = p.to_str().unwrap();
+        assert_same_id_table(&read_id_table(p).unwrap(), p);
+    }
+}
+
+#[test]
+fn a_parquet_id_table_with_a_text_data_column_is_refused() {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    let schema = parse_message_type(
+        "message schema { required binary iid (STRING); required binary sex (STRING); }",
+    )
+    .unwrap();
+    let props = std::sync::Arc::new(parquet::file::properties::WriterProperties::builder().build());
+    let file = File::create(&path).unwrap();
+    let mut w = SerializedFileWriter::new(file, std::sync::Arc::new(schema), props).unwrap();
+    let mut g = w.next_row_group().unwrap();
+    for vals in [["a", "b"], ["F", "M"]] {
+        let mut c = g.next_column().unwrap().unwrap();
+        let v: Vec<ByteArray> = vals.iter().map(|s| (*s).into()).collect();
+        c.typed::<ByteArrayType>()
+            .write_batch(&v, None, None)
+            .unwrap();
+        c.close().unwrap();
+    }
+    g.close().unwrap();
+    w.close().unwrap();
+    let err = read_id_table(path.to_str().unwrap())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("sex"), "{err}");
+}

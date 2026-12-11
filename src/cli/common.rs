@@ -657,7 +657,9 @@ pub struct PhenotypeArgs {
     #[arg(
         long,
         help_heading = "Phenotype",
-        help = "Phenotype table: header, first column = individual id"
+        help = "Phenotype table: header, first column = individual id",
+        long_help = "Phenotype table: a header, and the individual id in its first column.\n\
+                     Formats by extension: parquet (.parquet), comma-separated (.csv, .csv.gz), otherwise tab- or whitespace-separated (gzipped or not)."
     )]
     pub pheno: Box<str>,
 
@@ -678,6 +680,7 @@ pub struct PhenotypeArgs {
         help = "Covariate tables, comma-separated: header, first column = individual id",
         long_help = "Covariate tables, comma-separated (paths cannot contain commas).\n\
                      Each has a header and the individual id in its first column.\n\
+                     Formats by extension: parquet (.parquet), comma-separated (.csv, .csv.gz), otherwise tab- or whitespace-separated (gzipped or not).\n\
                      Their columns are joined by id: known covariates, `fqtl pcs` ancestry or expression PCs.\n\
                      {chr} in a path stands for --chromosome.\n\
                      For example, pcs.loco-{chr}.pcs.tsv.gz picks the PCs that leave the fitted chromosome out.\n\
