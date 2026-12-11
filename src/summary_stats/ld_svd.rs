@@ -10,8 +10,8 @@
 //! individuals it was computed on. A fit maps the file and decodes only the
 //! blocks it fits.
 
+use super::ld_block::block_genotypes;
 use super::ld_block::LdBlock;
-use super::pipeline::block_genotypes;
 use super::rss::RssEigenBasis;
 use crate::io::genotype::GenotypeMatrix;
 use crate::io::parquet::Staged;

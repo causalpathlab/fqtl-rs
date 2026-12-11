@@ -1,4 +1,5 @@
-use crate::linalg::masked::fill_missing_with_means;
+use crate::io::genotype::GenotypeMatrix;
+use crate::linalg::masked::{center_scale_observed, fill_missing_with_means};
 use crate::linalg::traits::{MatOps, RandomizedAlgs};
 use anyhow::Result;
 use log::info;
@@ -507,10 +508,73 @@ pub fn assign_traits(
     out
 }
 
+/// LD blocks: an external BED file, or estimation settings.
+#[derive(Debug, Clone)]
+pub struct LdBlockInputParams {
+    /// External LD block file (BED: chr, start, end); estimated when `None`.
+    pub file: Option<Box<str>>,
+    /// Settings for estimating blocks from genotypes.
+    pub estimate: LdBlockParams,
+}
+
+/// LD blocks for `geno`: read from `args.file`, else estimated from the
+/// genotypes (a single block when there are too few variants to split).
+pub fn select_ld_blocks(geno: &GenotypeMatrix, args: &LdBlockInputParams) -> Result<Vec<LdBlock>> {
+    let m = geno.num_snps();
+    let min_block_snps = args.estimate.min_block_snps.unwrap_or(0);
+    let blocks = if let Some(ref block_file) = args.file {
+        info!("Loading LD blocks from {}", block_file);
+        read_ld_blocks(block_file, &geno.positions, &geno.chromosomes)?
+    } else if m > min_block_snps * 2 {
+        info!("Estimating LD blocks via Nystrom + rSVD");
+        estimate_ld_blocks(
+            &geno.genotypes,
+            &geno.positions,
+            &geno.chromosomes,
+            &args.estimate,
+        )?
+    } else {
+        info!("Too few SNPs for block estimation, using single block");
+        compute_uniform_ld_blocks(m, m, &geno.positions, &geno.chromosomes)
+    };
+    Ok(blocks)
+}
+
+/// Standardized genotypes of one LD block, shape (n, block variants).
+pub fn block_genotypes(geno: &GenotypeMatrix, block: &LdBlock) -> DMatrix<f32> {
+    let mut x_block = geno
+        .genotypes
+        .columns(block.snp_start, block.num_snps())
+        .clone_owned();
+    if x_block.iter().any(|v| v.is_nan()) {
+        // missing calls (genotypes read without imputation): each column
+        // standardized on its observed rows, a missing call at the mean (0)
+        center_scale_observed(&mut x_block);
+    } else {
+        x_block.scale_columns_inplace();
+    }
+    x_block
+}
+
+/// Test block `c` on chromosome 1: `m` variants from variant `start`, at
+/// positions equal to their indices.
+#[cfg(test)]
+pub(crate) fn test_block(c: usize, start: usize, m: usize) -> LdBlock {
+    LdBlock {
+        block_idx: c,
+        snp_start: start,
+        snp_end: start + m,
+        chr: "1".into(),
+        bp_start: start as u64,
+        bp_end: (start + m) as u64,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::genomics::coordinates::Strand;
+    use crate::io::genotype::test_genotypes;
     use crate::linalg::masked::{Masked, MaskedMatOps};
     use crate::linalg::traits::SampleOps;
 
@@ -695,5 +759,31 @@ mod tests {
         for w in blocks.windows(2) {
             assert_eq!(w[0].snp_end, w[1].snp_start);
         }
+    }
+
+    #[test]
+    fn a_block_with_missing_calls_is_standardized_on_observed_rows() {
+        let mut g = DMatrix::<f32>::from_fn(9, 3, |i, j| ((i + 2 * j) % 3) as f32);
+        let complete = block_genotypes(&test_genotypes(g.clone()), &test_block(0, 0, 3));
+        assert_eq!(complete, g.scale_columns());
+        g[(4, 1)] = f32::NAN;
+        g[(7, 1)] = f32::NAN;
+        let x = block_genotypes(&test_genotypes(g.clone()), &test_block(0, 0, 3));
+        // column 1: centred and scaled on its 7 observed calls, 0 where missing
+        let obs: Vec<f32> = (0..9)
+            .filter(|&i| i != 4 && i != 7)
+            .map(|i| g[(i, 1)])
+            .collect();
+        let mu = obs.iter().sum::<f32>() / 7.0;
+        let sd = (obs.iter().map(|v| (v - mu).powi(2)).sum::<f32>() / 7.0).sqrt();
+        for i in 0..9 {
+            let want = if i == 4 || i == 7 {
+                0.0
+            } else {
+                (g[(i, 1)] - mu) / sd
+            };
+            assert!((x[(i, 1)] - want).abs() < 1e-6, "row {i}");
+        }
+        assert!((x.column(0) - complete.column(0)).amax() < 1e-6);
     }
 }

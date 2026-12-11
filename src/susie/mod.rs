@@ -4,7 +4,8 @@
 //! - `individual`: fit-susie's block fit: susieR's covariate recipe, then `ibss`.
 //! - `prs`: per-block IBSS fit on individual-level data (fit-susie and the
 //!   ridge-PRS route).
-//! - `rss`: IBSS fit on summary statistics, in the LD eigen-space.
+//! - `rss`: IBSS fit on summary statistics, in the LD eigen-space, and the
+//!   block runner every RSS fitter (IBSS, MCMC) shares.
 //! - `mcmc`: MCMC fit on summary statistics (`mcmc::gibbs`: SuSiE's Gibbs
 //!   sampler).
 pub mod ibss;
@@ -13,8 +14,6 @@ pub mod mcmc;
 pub mod prs;
 pub mod rss;
 
-// The per-block result and RSS settings these fitters take and return.
-pub use crate::summary_stats::pipeline::{BlockFitResult, RssParams};
 pub use mcmc::{McmcFitParams, McmcSampler};
 pub use prs::fit_block_ibss;
 pub use rss::IbssRss;
