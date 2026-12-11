@@ -67,6 +67,9 @@ pub trait CoefPosterior: LocalReparamModel {
     /// Posterior mean of the coefficients.
     fn coef_mean(&self) -> Result<Tensor>;
 
+    /// Posterior SD of the coefficients.
+    fn coef_sd(&self) -> Result<Tensor>;
+
     /// Write the posterior as a melted parquet table.
     fn write_parquet(
         &self,
@@ -82,6 +85,10 @@ where
 {
     fn coef_mean(&self) -> Result<Tensor> {
         Ok(RegressionSgvb::coef_mean(self)?)
+    }
+
+    fn coef_sd(&self) -> Result<Tensor> {
+        Ok(self.coef_var()?.sqrt()?)
     }
 
     fn write_parquet(
@@ -265,13 +272,15 @@ mod tests {
     }
 
     fn coefs(fit: &RegressionFit) -> Vec<f32> {
-        fit.mean
-            .coef_mean()
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1()
-            .unwrap()
+        to_vec(fit.mean.coef_mean())
+    }
+
+    fn coef_sds(fit: &RegressionFit) -> Vec<f32> {
+        to_vec(fit.mean.coef_sd())
+    }
+
+    fn to_vec(t: Result<Tensor>) -> Vec<f32> {
+        t.unwrap().flatten_all().unwrap().to_vec1().unwrap()
     }
 
     #[test]
@@ -310,64 +319,61 @@ mod tests {
         }
     }
 
-    /// The posterior SDs of a fit, read back from its table.
-    fn coef_sds(fit: &RegressionFit) -> Vec<f32> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mean.parquet");
-        let path = path.to_str().unwrap();
-        fit.mean.write_parquet(path, None, None).unwrap();
-        let table = crate::io::parquet::read_table(path).unwrap();
-        match table.into_iter().find(|(name, _)| name.as_ref() == "std") {
-            Some((_, crate::io::parquet::ColumnData::F32(sd))) => sd,
-            _ => panic!("no std column"),
-        }
-    }
-
     /// Poisson regression's maximum-likelihood fit by IRLS: coefficients and
     /// their standard errors.
     fn poisson_mle(x: &[f32], y: &[f32], n: usize, p: usize) -> (Vec<f64>, Vec<f64>) {
         use nalgebra::{DMatrix, DVector};
         let x = DMatrix::from_row_iterator(n, p, x.iter().map(|&v| v as f64));
         let y = DVector::from_iterator(n, y.iter().map(|&v| v as f64));
+        // the mean exp(X b), and the Fisher information X' diag(mean) X
+        let fisher = |b: &DVector<f64>| {
+            let mu = (&x * b).map(f64::exp);
+            let mut wx = x.clone();
+            for (mut row, m) in wx.row_iter_mut().zip(mu.iter()) {
+                row *= *m;
+            }
+            (mu, (x.transpose() * wx).cholesky().unwrap())
+        };
         let mut b = DVector::zeros(p);
-        let mut info = DMatrix::identity(p, p);
-        for _ in 0..50 {
-            let mu = (&x * &b).map(f64::exp);
-            info = x.transpose() * DMatrix::from_diagonal(&mu) * &x;
-            let score = x.transpose() * (&y - &mu);
-            b += info.clone().cholesky().unwrap().solve(&score);
+        loop {
+            let (mu, info) = fisher(&b);
+            let step = info.solve(&(x.transpose() * (&y - &mu)));
+            b += &step;
+            if step.amax() < 1e-10 {
+                break;
+            }
         }
-        let cov = info.cholesky().unwrap().inverse();
+        let cov = fisher(&b).1.inverse();
         let se = (0..p).map(|j| cov[(j, j)].sqrt()).collect();
         (b.iter().copied().collect(), se)
     }
 
-    /// At fit-regression's defaults (500 steps, learning rate 0.01, 50 draws),
-    /// a Poisson fit lands on the maximum-likelihood estimate and reports
+    /// At fit-regression's default steps and learning rate (500, 0.01), a
+    /// Poisson fit lands on the maximum-likelihood estimate and reports
     /// about its standard errors. With every variational SD starting at 1,
     /// the fit was still far from both when it stopped: coefficients off by
     /// up to 1 and SDs 30 times too wide.
     #[test]
-    fn poisson_at_the_cli_defaults_reaches_the_mle_and_its_standard_errors() {
+    fn poisson_at_the_default_steps_reaches_the_mle_and_its_standard_errors() {
         let (n, p) = (1000, 6);
         let beta = [0.5f32, 0.4, -0.3, 0.2, 0.0, 0.0];
         let (mut x, _) = design(n, p, &beta, 7);
-        for i in 0..n {
-            x[i * p] = 1.0; // intercept
-        }
+        x.chunks_mut(p).for_each(|row| row[0] = 1.0); // intercept
         let mut rng = StdRng::seed_from_u64(8);
-        let y: Vec<f32> = (0..n)
-            .map(|i| {
-                let eta: f32 = (0..p).map(|j| x[i * p + j] * beta[j]).sum();
+        let y: Vec<f32> = x
+            .chunks(p)
+            .map(|row| {
+                let eta: f32 = row.iter().zip(beta).map(|(x, b)| x * b).sum();
                 rng.sample(Poisson::new(eta.exp() as f64).unwrap()) as f32
             })
             .collect();
+        // fit-regression's default steps and learning rate
+        // (src/cli/fit_regression.rs); 10 draws, not 50, fail and pass the same
         let defaults = RegressionParams {
-            likelihood: Likelihood::Poisson,
-            coef_prior: CoefPrior::Gaussian,
             num_iterations: 500,
             learning_rate: 0.01,
-            num_mc_samples: 50,
+            num_mc_samples: 10,
+            ..params(Likelihood::Poisson, CoefPrior::Gaussian)
         };
         let got = fit(&x, &y, n, p, &defaults).unwrap();
         let (b, sd) = (coefs(&got), coef_sds(&got));
