@@ -1,5 +1,5 @@
-//! Ancestry principal components from genome-wide genotypes, to use as the
-//! measured confounders `W`.
+//! Principal components to use as measured confounders `W`, e.g. ancestry
+//! PCs of genome-wide genotypes or expression PCs of a phenotype table.
 //!
 //! The PCs must come from variants *outside* the region being fine-mapped: a
 //! PC computed from the tested variants is a weighted sum of them, so it would
@@ -10,26 +10,79 @@ use crate::linalg::traits::{MatOps, RandomizedAlgs};
 use anyhow::{ensure, Result};
 use nalgebra::DMatrix;
 
+/// Principal-component scores and the share of the total sum of squares each
+/// one explains.
+pub struct PcScores {
+    /// `U D`, n × k.
+    pub scores: DMatrix<f64>,
+    /// `d_k² / ||z||²_F` for each PC, in decreasing order.
+    pub variance_explained: Vec<f64>,
+}
+
+/// Top `k` principal-component scores (n × k, `U D`) of an already
+/// standardized matrix `z` (n × m), by randomized SVD.
+pub fn compute_pcs(z: &DMatrix<f64>, k: usize) -> Result<PcScores> {
+    ensure!(
+        k >= 1 && k < z.nrows().min(z.ncols()),
+        "need 1 <= num_pcs ({k}) < min(individuals {}, columns {})",
+        z.nrows(),
+        z.ncols()
+    );
+    // a NaN or infinity carries into the total (the SVD does not return on NaN)
+    let total = z.norm_squared();
+    ensure!(
+        total.is_finite() && total > 0.0,
+        "PCs of a matrix with a missing or infinite value, or no variation"
+    );
+    let (u, d, _) = z.rsvd(k)?;
+    let mut scores = u.columns(0, k).into_owned();
+    for (mut c, s) in scores.column_iter_mut().zip(d.iter()) {
+        c *= *s;
+    }
+    let variance_explained = d.iter().take(k).map(|s| s * s / total).collect();
+    Ok(PcScores {
+        scores,
+        variance_explained,
+    })
+}
+
 /// Top `k` principal-component scores (n × k, `U D`) of the standardized
 /// dosage matrix `g` (n × m), by randomized SVD.
 pub fn compute_genotype_pcs(g: &DMatrix<f64>, k: usize) -> Result<DMatrix<f64>> {
-    ensure!(
-        k >= 1 && k < g.nrows().min(g.ncols()),
-        "need 1 <= num_pcs ({k}) < min(individuals {}, variants {})",
-        g.nrows(),
-        g.ncols()
-    );
-    let (u, d, _) = g.scale_columns().rsvd(k)?;
-    let mut pcs = u.columns(0, k).into_owned();
-    for (mut c, s) in pcs.column_iter_mut().zip(d.iter()) {
-        c *= *s;
-    }
-    Ok(pcs)
+    Ok(compute_pcs(&g.scale_columns(), k)?.scores)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcs_explain_their_share_of_the_total_sum_of_squares() {
+        // rank 2: two PCs explain everything, the first more than the second
+        let a = DMatrix::from_fn(50, 1, |i, _| (i as f64 * 0.37).sin());
+        let b = DMatrix::from_fn(1, 8, |_, j| 1.0 + j as f64);
+        let c = DMatrix::from_fn(50, 1, |i, _| (i as f64 * 1.3).cos());
+        let d = DMatrix::from_fn(1, 8, |_, j| (j as f64 - 3.5).powi(2));
+        let z = &a * &b + &c * &d;
+        let pcs = compute_pcs(&z, 3).unwrap();
+        assert_eq!(pcs.scores.shape(), (50, 3));
+        let ve = &pcs.variance_explained;
+        assert!(ve[0] > ve[1] && ve[2] < 1e-12, "{ve:?}");
+        assert!((ve.iter().sum::<f64>() - 1.0).abs() < 1e-10, "{ve:?}");
+        // scores are U D: each column's squared norm is its share of ||z||^2
+        let total = z.norm_squared();
+        for (k, c) in pcs.scores.column_iter().enumerate() {
+            assert!((c.norm_squared() / total - ve[k]).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn too_many_pcs_or_a_nan_is_an_error() {
+        let mut z = DMatrix::from_fn(10, 4, |i, j| (i + j) as f64);
+        assert!(compute_pcs(&z, 4).is_err());
+        z[(2, 1)] = f64::NAN;
+        assert!(compute_pcs(&z, 2).is_err());
+    }
     use crate::simulation::dosage_confounded::{simulate_dosage_confounded, DosageSimParams};
 
     #[test]

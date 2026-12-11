@@ -88,7 +88,9 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
         impute_missing: false,
         ..GenotypeInputParams::from(&args.genotypes)
     })?;
-    let pheno = args.phenotype.read(&geno)?;
+    let pheno = args
+        .phenotype
+        .read(&geno, args.genotypes.chromosome.as_deref())?;
     filter_individuals(&mut geno, &pheno.keep);
     let n = geno.num_individuals();
     ensure!(n > 2, "fit-susie: only {n} individuals with complete data");

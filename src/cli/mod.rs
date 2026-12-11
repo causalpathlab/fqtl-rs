@@ -6,6 +6,7 @@ pub mod fit_regression;
 pub mod fit_susie;
 pub mod fit_susie_rss;
 pub mod merge;
+pub mod pcs;
 pub mod sim_geno;
 pub mod sim_mediation;
 pub mod sim_natto;

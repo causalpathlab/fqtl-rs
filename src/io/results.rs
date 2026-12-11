@@ -3,6 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use log::{info, warn};
 use std::path::Path;
 
+use crate::genomics::coordinates::canonical_chr;
 use crate::io::genotype::GenotypeMatrix;
 
 /// A run's parameters: `{out}.parameters.json`.
@@ -358,10 +359,15 @@ pub fn read_parameters(out: &str) -> Result<serde_json::Value> {
 /// run share it.
 const NOT_IN_RUN_KEY: [&str; 3] = ["output", "shard", "jobs"];
 
+/// Stands for the fitted chromosome (the `chromosome` argument) in an input
+/// path, e.g. a leave-one-chromosome-out covariate table.
+pub const CHROMOSOME_PLACEHOLDER: &str = "{chr}";
+
 /// A key naming what a run computes: a hash of the command, this version,
 /// its arguments (but for [`NOT_IN_RUN_KEY`]) and the size and modification
 /// time of each input file they name. A string argument names an input file
-/// if it is a file, or a PLINK prefix with `.bed`, `.bim` or `.fam` files.
+/// if it is a file, or a PLINK prefix with `.bed`, `.bim` or `.fam` files,
+/// once [`CHROMOSOME_PLACEHOLDER`] is replaced by the `chromosome` argument.
 /// Shards of one run on the same inputs share it.
 pub fn compute_run_key(command: &str, args: &serde_json::Value) -> String {
     let mut args = args.clone();
@@ -370,8 +376,9 @@ pub fn compute_run_key(command: &str, args: &serde_json::Value) -> String {
             map.remove(key);
         }
     }
+    let chromosome = args["chromosome"].as_str().map(str::to_owned);
     let mut inputs = Vec::new();
-    collect_input_files(&args, &mut inputs);
+    collect_input_files(&args, chromosome.as_deref(), &mut inputs);
     let key = serde_json::json!({
         "command": command,
         "version": env!("CARGO_PKG_VERSION"),
@@ -388,12 +395,23 @@ pub fn compute_run_key(command: &str, args: &serde_json::Value) -> String {
     format!("{hash:016x}")
 }
 
+/// `path` with [`CHROMOSOME_PLACEHOLDER`] replaced by the canonical name of
+/// `chromosome` (`chr1` → `1`, `23` → `X`), as genotypes name it.
+pub fn resolve_chromosome_path(path: &str, chromosome: &str) -> String {
+    path.replace(CHROMOSOME_PLACEHOLDER, canonical_chr(chromosome))
+}
+
 /// `[path, size, mtime seconds, mtime nanoseconds]` of every file the
 /// strings in `value` name (see [`compute_run_key`]).
-fn collect_input_files(value: &serde_json::Value, inputs: &mut Vec<serde_json::Value>) {
+fn collect_input_files(
+    value: &serde_json::Value,
+    chromosome: Option<&str>,
+    inputs: &mut Vec<serde_json::Value>,
+) {
     use serde_json::Value;
     match value {
         Value::String(s) => {
+            let s = chromosome.map_or_else(|| s.clone(), |c| resolve_chromosome_path(s, c));
             let names = [
                 s.clone(),
                 format!("{s}.bed"),
@@ -420,8 +438,12 @@ fn collect_input_files(value: &serde_json::Value, inputs: &mut Vec<serde_json::V
                 ]));
             }
         }
-        Value::Array(values) => values.iter().for_each(|v| collect_input_files(v, inputs)),
-        Value::Object(map) => map.values().for_each(|v| collect_input_files(v, inputs)),
+        Value::Array(values) => values
+            .iter()
+            .for_each(|v| collect_input_files(v, chromosome, inputs)),
+        Value::Object(map) => map
+            .values()
+            .for_each(|v| collect_input_files(v, chromosome, inputs)),
         _ => {}
     }
 }
@@ -499,6 +521,25 @@ mod tests {
             key(json!({"pheno": input, "seed": 1})),
             "the input changed"
         );
+    }
+
+    #[test]
+    fn a_chr_path_names_the_fitted_chromosomes_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |c: &str| dir.path().join(format!("pcs.loco-{c}.tsv"));
+        std::fs::write(path("22"), "a").unwrap();
+        let template = path("{chr}").to_str().unwrap().to_owned();
+        let key = || {
+            compute_run_key(
+                "fit-x",
+                &json!({"covar": [template], "chromosome": "chr22"}),
+            )
+        };
+        let before = key();
+        std::fs::write(path("21"), "ab").unwrap();
+        assert_eq!(before, key(), "another chromosome's file");
+        std::fs::write(path("22"), "ab").unwrap();
+        assert_ne!(before, key());
     }
 
     #[test]

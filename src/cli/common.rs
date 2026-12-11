@@ -5,7 +5,8 @@ use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::Device;
 use fqtl_rs::genomics::annotations::read_gene_annotations;
 use fqtl_rs::io::genotype::GenotypeMatrix;
-use fqtl_rs::io::text::{read_lines_of_words, read_lines_of_words_delim};
+use fqtl_rs::io::results::{resolve_chromosome_path, CHROMOSOME_PLACEHOLDER};
+use fqtl_rs::io::text::{open_buf_writer, read_lines_of_words, read_lines_of_words_delim};
 use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
 use fqtl_rs::summary_stats::pipeline::{
     compute_block_shards, GenotypeInputParams, LdBlockInputParams,
@@ -555,14 +556,19 @@ pub struct PhenotypeArgs {
 
     #[arg(
         long,
+        value_delimiter = ',',
         help_heading = "Phenotype",
-        help = "Covariate table: header, first column = individual id",
-        long_help = "Covariate table: header, first column = individual id.\n\
+        help = "Covariate tables, comma-separated: header, first column = individual id",
+        long_help = "Covariate tables, comma-separated: each has a header and the individual id\n\
+                     in its first column; their columns are joined by id (known covariates,\n\
+                     `fqtl pcs` ancestry or expression PCs). {chr} in a path stands for\n\
+                     --chromosome, e.g. pcs.loco-{chr}.pcs.tsv.gz picks the PCs that leave\n\
+                     the fitted chromosome out (paths cannot contain commas).\n\
                      A missing covariate (NA, a non-numeric cell, or no row for the individual)\n\
                      is filled with that covariate's observed mean, and a 0/1 indicator column\n\
                      per missing pattern joins the covariates, so no individual is dropped."
     )]
-    pub covar: Option<Box<str>>,
+    pub covar: Vec<Box<str>>,
 }
 
 /// Phenotypes and covariates of the individuals used.
@@ -581,8 +587,9 @@ impl PhenotypeArgs {
     /// Read the tables and keep the genotyped individuals with at least one
     /// observed phenotype. Other missing phenotypes stay NaN: each trait leaves
     /// them out of its own fit. Missing covariates are filled as
-    /// [`covariates_with_indicators`] does.
-    pub fn read(&self, geno: &GenotypeMatrix) -> Result<Phenotype> {
+    /// [`covariates_with_indicators`] does. `chromosome` fills `{chr}` in a
+    /// covariate path.
+    pub fn read(&self, geno: &GenotypeMatrix, chromosome: Option<&str>) -> Result<Phenotype> {
         let pheno = read_id_table(&self.pheno)?;
         if pheno.names.is_empty() {
             bail!("{} has no phenotype column after the id column", self.pheno);
@@ -601,7 +608,18 @@ impl PhenotypeArgs {
                 })
                 .collect::<Result<_>>()?
         };
-        let covar = self.covar.as_deref().map(read_id_table).transpose()?;
+        let paths = self
+            .covar
+            .iter()
+            .map(|path| covariate_path(path, chromosome))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(dup) = (1..paths.len()).find(|&i| paths[..i].contains(&paths[i])) {
+            bail!("--covar {} is given twice", paths[dup]);
+        }
+        let covar = paths
+            .into_iter()
+            .map(|path| Ok((read_id_table(&path)?, path)))
+            .collect::<Result<Vec<_>>>()?;
 
         let keep: Vec<usize> = (0..geno.num_individuals())
             .filter(|&i| {
@@ -630,31 +648,47 @@ impl PhenotypeArgs {
                 f64::NAN
             }
         });
-        let w = match &covar {
-            Some(t) => {
-                let w_rows: Vec<Option<&Vec<f64>>> = ids().map(|id| t.rows.get(id)).collect();
-                let no_row = w_rows.iter().filter(|r| r.is_none()).count();
-                ensure!(
-                    no_row < n,
-                    "no individual with a phenotype has a row in {}; do its ids match the \
-                     genotypes' individual ids?",
-                    self.covar.as_deref().unwrap_or_default()
-                );
-                if no_row > 0 {
-                    warn!(
-                        "{no_row} individuals have no covariate row; their covariates are missing"
-                    );
-                }
-                let raw = DMatrix::from_fn(n, t.names.len(), |r, c| {
-                    w_rows[r].map_or(f64::NAN, |row| row[c])
-                });
-                covariates_with_indicators(&raw, &t.names)?
+        // each table's columns, joined by id
+        let mut raw: Vec<DVector<f64>> = Vec::new();
+        let mut covar_names: Vec<Box<str>> = Vec::new();
+        for (t, path) in &covar {
+            let w_rows: Vec<Option<&Vec<f64>>> = ids().map(|id| t.rows.get(id)).collect();
+            let no_row = w_rows.iter().filter(|r| r.is_none()).count();
+            ensure!(
+                no_row < n,
+                "no individual with a phenotype has a row in {path}; do its ids match the \
+                 genotypes' individual ids?"
+            );
+            if no_row > 0 {
+                warn!("{no_row} individuals have no row in {path}; their covariates are missing");
             }
-            None => DMatrix::zeros(n, 0),
+            raw.extend((0..t.names.len()).map(|c| {
+                DVector::from_iterator(n, w_rows.iter().map(|r| r.map_or(f64::NAN, |row| row[c])))
+            }));
+            covar_names.extend(t.names.iter().cloned());
+        }
+        let w = if raw.is_empty() {
+            DMatrix::zeros(n, 0)
+        } else {
+            covariates_with_indicators(&DMatrix::from_columns(&raw), &covar_names)?
         };
         let names = cols.iter().map(|&c| pheno.names[c].clone()).collect();
         Ok(Phenotype { keep, y, names, w })
     }
+}
+
+/// A `--covar` path with `{chr}` replaced by the fitted chromosome's
+/// canonical name, as `fqtl pcs --loco` names its files.
+fn covariate_path(path: &str, chromosome: Option<&str>) -> Result<String> {
+    if !path.contains(CHROMOSOME_PLACEHOLDER) {
+        return Ok(path.to_owned());
+    }
+    let chr = chromosome.with_context(|| {
+        format!(
+            "--covar {path}: {CHROMOSOME_PLACEHOLDER} stands for --chromosome, which is not given"
+        )
+    })?;
+    Ok(resolve_chromosome_path(path, chr))
 }
 
 /// Covariates `w` (NaN = missing) with each missing value filled by its
@@ -703,17 +737,47 @@ fn covariates_with_indicators(w: &DMatrix<f64>, names: &[Box<str>]) -> Result<DM
     })
 }
 
+/// Write a table [`read_id_table`] reads: a header `iid` then `names`, and one
+/// row per id of `values` (ids × names) in full precision, so it reads back
+/// to the same numbers.
+pub fn write_id_table(
+    path: &str,
+    ids: &[Box<str>],
+    names: &[Box<str>],
+    values: &DMatrix<f64>,
+) -> Result<()> {
+    use std::io::Write;
+    let mut w = open_buf_writer(path)?;
+    write!(w, "iid")?;
+    for name in names {
+        write!(w, "\t{name}")?;
+    }
+    writeln!(w)?;
+    for (id, row) in ids.iter().zip(values.row_iter()) {
+        write!(w, "{id}")?;
+        for v in row.iter() {
+            write!(w, "\t{v}")?;
+        }
+        writeln!(w)?;
+    }
+    w.flush()?;
+    info!("wrote {path}");
+    Ok(())
+}
+
 /// A numeric table keyed by its first column (individual id).
-struct IdTable {
+pub struct IdTable {
     /// Data column names (the id column excluded).
-    names: Vec<Box<str>>,
-    rows: HashMap<Box<str>, Vec<f64>>,
+    pub names: Vec<Box<str>>,
+    /// Row ids, in the file's order.
+    pub ids: Vec<Box<str>>,
+    pub rows: HashMap<Box<str>, Vec<f64>>,
 }
 
 /// Read a table with a header whose first column is the individual id. A
 /// tab-separated table keeps empty cells (missing values) in place; a table
 /// without tabs is split on whitespace. Every row must have one cell per column.
-fn read_id_table(path: &str) -> Result<IdTable> {
+pub fn read_id_table(path: &str) -> Result<IdTable> {
     let tab = read_lines_of_words_delim(path, &['\t'][..], 0)?;
     let tab = if tab.header.len() > 1 {
         tab
@@ -722,6 +786,7 @@ fn read_id_table(path: &str) -> Result<IdTable> {
     };
     let names: Vec<Box<str>> = tab.header.iter().skip(1).cloned().collect();
     let mut rows = HashMap::default();
+    let mut ids = Vec::new();
     let mut bad = 0usize;
     for line in tab.lines {
         if line.iter().all(|c| c.is_empty()) {
@@ -747,12 +812,13 @@ fn read_id_table(path: &str) -> Result<IdTable> {
         if rows.insert(line[0].clone(), vals).is_some() {
             bail!("duplicate id '{}' in {}", line[0], path);
         }
+        ids.push(line[0].clone());
     }
     if bad > 0 {
         warn!("{path}: {bad} non-numeric cells read as missing");
     }
     info!("read {} rows from {path}", rows.len());
-    Ok(IdTable { names, rows })
+    Ok(IdTable { names, ids, rows })
 }
 
 #[cfg(test)]
@@ -886,13 +952,13 @@ mod tests {
         let args = PhenotypeArgs {
             pheno,
             pheno_cols: vec![],
-            covar: Some(covar),
+            covar: vec![covar],
         };
         // i5 has no phenotype row; i3 has no phenotype value; i4 lacks a
         // covariate, so it is kept with the covariate at its mean and a
         // missing indicator
         let got = args
-            .read(&geno(&["i6", "i1", "i2", "i3", "i4", "i5"]))
+            .read(&geno(&["i6", "i1", "i2", "i3", "i4", "i5"]), None)
             .unwrap();
         assert_eq!(got.keep, vec![0, 1, 2, 4]);
         assert_eq!(got.names, vec!["a".into(), "b".into()] as Vec<Box<str>>);
@@ -916,10 +982,65 @@ mod tests {
         let args = PhenotypeArgs {
             pheno,
             pheno_cols: vec![],
-            covar: Some(covar),
+            covar: vec![covar],
         };
-        let e = args.read(&geno(&["i1", "i2"])).err().unwrap().to_string();
+        let e = args
+            .read(&geno(&["i1", "i2"]), None)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(e.contains("no individual"), "{e}");
+    }
+
+    #[test]
+    fn covariate_tables_join_by_id_in_the_order_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let pheno = table(&dir, "p.tsv", "id\ty\ni1\t1\ni2\t2\ni3\t3\n");
+        let one = table(
+            &dir,
+            "all.tsv",
+            "id\tq\tPC1\tPC2\ni1\t0.1\t5\t-1\ni2\t0.2\t6\t0\ni3\t0.4\t8\t2\n",
+        );
+        let q = table(&dir, "q.tsv", "id\tq\ni3\t0.4\ni1\t0.1\ni2\t0.2\n");
+        let pcs = table(
+            &dir,
+            "pcs.tsv",
+            "iid\tPC1\tPC2\ni2\t6\t0\ni1\t5\t-1\ni3\t8\t2\n",
+        );
+        let read = |covar: Vec<Box<str>>| {
+            PhenotypeArgs {
+                pheno: pheno.clone(),
+                pheno_cols: vec![],
+                covar,
+            }
+            .read(&geno(&["i1", "i2", "i3"]), None)
+            .unwrap()
+            .w
+        };
+        assert_eq!(read(vec![q, pcs]), read(vec![one]));
+    }
+
+    #[test]
+    fn a_chr_in_a_covariate_path_is_the_fitted_chromosome() {
+        let dir = tempfile::tempdir().unwrap();
+        let pheno = table(&dir, "p.tsv", "id\ty\ni1\t1\ni2\t2\n");
+        table(&dir, "pcs.loco-22.tsv", "iid\tPC1\ni1\t22\ni2\t-22\n");
+        table(&dir, "pcs.loco-21.tsv", "iid\tPC1\ni1\t21\ni2\t-21\n");
+        let args = PhenotypeArgs {
+            pheno,
+            pheno_cols: vec![],
+            covar: vec![dir
+                .path()
+                .join("pcs.loco-{chr}.tsv")
+                .to_str()
+                .unwrap()
+                .into()],
+        };
+        let g = geno(&["i1", "i2"]);
+        assert_eq!(args.read(&g, Some("22")).unwrap().w[(0, 0)], 22.0);
+        assert_eq!(args.read(&g, Some("chr21")).unwrap().w[(0, 0)], 21.0);
+        let e = args.read(&g, None).err().unwrap().to_string();
+        assert!(e.contains("--chromosome"), "{e}");
     }
 
     #[test]
@@ -936,9 +1057,9 @@ mod tests {
         let args = PhenotypeArgs {
             pheno,
             pheno_cols: vec![],
-            covar: Some(covar),
+            covar: vec![covar],
         };
-        let got = args.read(&geno(&["i1", "i2", "i3", "i4"])).unwrap();
+        let got = args.read(&geno(&["i1", "i2", "i3", "i4"]), None).unwrap();
         assert_eq!(got.keep, vec![0, 1, 2, 3]);
         // q, r, t filled at their means (s dropped), then one indicator per
         // missing pattern
@@ -957,9 +1078,9 @@ mod tests {
         let args = PhenotypeArgs {
             pheno,
             pheno_cols: vec![],
-            covar: None,
+            covar: vec![],
         };
-        let got = args.read(&geno(&["i1", "i2"])).unwrap();
+        let got = args.read(&geno(&["i1", "i2"]), None).unwrap();
         assert!(got.y[(0, 0)].is_nan());
         assert_eq!(got.y[(0, 1)], 3.0);
     }
@@ -971,9 +1092,9 @@ mod tests {
         let args = PhenotypeArgs {
             pheno,
             pheno_cols: vec![],
-            covar: None,
+            covar: vec![],
         };
-        assert!(args.read(&geno(&["i1"])).is_err());
+        assert!(args.read(&geno(&["i1"]), None).is_err());
     }
 
     #[test]
@@ -983,9 +1104,9 @@ mod tests {
         let args = PhenotypeArgs {
             pheno: pheno.clone(),
             pheno_cols: vec!["c".into(), "b".into()],
-            covar: None,
+            covar: vec![],
         };
-        let got = args.read(&geno(&["i1", "i2"])).unwrap();
+        let got = args.read(&geno(&["i1", "i2"]), None).unwrap();
         assert_eq!(got.names, vec!["c".into(), "b".into()] as Vec<Box<str>>);
         assert_eq!(
             got.y.row(0).iter().copied().collect::<Vec<_>>(),
@@ -997,8 +1118,8 @@ mod tests {
         let bad = PhenotypeArgs {
             pheno,
             pheno_cols: vec!["z".into()],
-            covar: None,
+            covar: vec![],
         };
-        assert!(bad.read(&geno(&["i1"])).is_err());
+        assert!(bad.read(&geno(&["i1"]), None).is_err());
     }
 }
