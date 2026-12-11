@@ -268,14 +268,14 @@ impl ColumnData {
 /// `path` by [`Staged::commit`], so no reader sees it half written, and a
 /// run killed mid-write leaves nothing under its prefix; removed if dropped
 /// before.
-struct Staged {
+pub(crate) struct Staged {
     path: String,
     tmp: String,
     committed: bool,
 }
 
 impl Staged {
-    fn create(path: &str) -> anyhow::Result<(Self, File)> {
+    pub(crate) fn create(path: &str) -> anyhow::Result<(Self, File)> {
         use anyhow::Context;
         let p = std::path::Path::new(path);
         let name = p
@@ -295,7 +295,12 @@ impl Staged {
         Ok((staged, file))
     }
 
-    fn commit(mut self) -> anyhow::Result<()> {
+    /// The hidden file written in place of `path`.
+    pub(crate) fn tmp(&self) -> &str {
+        &self.tmp
+    }
+
+    pub(crate) fn commit(mut self) -> anyhow::Result<()> {
         use anyhow::Context;
         std::fs::rename(&self.tmp, &self.path)
             .with_context(|| format!("renaming {} to {}", self.tmp, self.path))?;

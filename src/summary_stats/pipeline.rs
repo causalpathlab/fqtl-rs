@@ -23,7 +23,8 @@ use crate::io::results::{
     CREDIBLE_SETS_FILE, RESULTS_FILE,
 };
 use crate::stats::{set_of_each_variable, CredibleSet};
-use crate::summary_stats::rss::RssSvd;
+use crate::summary_stats::ld_svd::{read_ld_svd, LdSvdBlocks};
+use crate::summary_stats::rss::{RssEigenBasis, RssSvd};
 use crate::summary_stats::{
     compute_uniform_ld_blocks, estimate_ld_blocks, read_ld_blocks, read_sumstat_zscores_with_n,
     LdBlock, LdBlockParams, SumstatZscores,
@@ -240,9 +241,20 @@ pub struct SumstatInputParams {
     pub max_rank: Option<usize>,
     /// Apply the PVE adjustment to z-scores.
     pub pve_adjust: bool,
+    /// Cached LD eigen bases (`fqtl ld-svd`), used instead of computing them.
+    pub ld_svd: Option<Box<str>>,
 }
 
 impl SumstatInput {
+    /// The cached LD basis of block `block_idx` (an index into `blocks`), if
+    /// a cache was given and has it.
+    pub fn cached_basis(&self, block_idx: usize) -> Result<Option<RssEigenBasis>> {
+        match &self.ld_svd {
+            Some(cache) => cache.load(block_idx),
+            None => Ok(None),
+        }
+    }
+
     /// [`report_top_hits`] for an RSS run's results over every trait.
     pub fn report_top_hits(&self, results: &[(usize, BlockFitResult)]) {
         report_top_hits(
@@ -308,12 +320,15 @@ pub trait RssBlockFitter: Sync {
     /// # Arguments
     /// * `x_block` - Standardized genotypes, shape (n, p_block).
     /// * `z_block` - Z-scores for this block, shape (p_block, T).
+    /// * `basis` - The block's cached LD eigen basis, if any: used for the
+    ///   traits observing every variant, instead of an SVD of `x_block`.
     /// * `rss_params` - RSS SVD parameters (max_rank, lambda, ldsc_intercept).
     /// * `seed` - Per-block RNG seed.
     fn fit_block(
         &self,
         x_block: &DMatrix<f32>,
         z_block: &DMatrix<f32>,
+        basis: Option<RssEigenBasis>,
         rss_params: &RssParams,
         seed: u64,
     ) -> Result<BlockFitResult>;
@@ -333,6 +348,8 @@ pub struct SumstatInput {
     pub blocks: Vec<LdBlock>,
     pub median_n: u64,
     pub max_rank: usize,
+    /// Cached LD eigen bases, matched to `blocks`.
+    pub ld_svd: Option<LdSvdBlocks>,
 }
 
 // ── Shared pipeline functions ───────────────────────────────────────────────
@@ -390,6 +407,24 @@ pub fn read_sumstat_input(args: &SumstatInputParams) -> Result<SumstatInput> {
 
     let blocks = select_ld_blocks(&geno, &args.ld_blocks)?;
     info!("Using {} LD blocks", blocks.len());
+    let ld_svd = match args.ld_svd.as_deref() {
+        Some(path) => {
+            let cache = read_ld_svd(path)?;
+            cache.check(&geno, max_rank)?;
+            Some(cache.match_blocks(&geno, &blocks))
+        }
+        None => None,
+    };
+    if let Some(cache) = &ld_svd {
+        let missing = cache.num_missing();
+        if missing > 0 {
+            log::warn!(
+                "the LD SVD has no basis for {missing} of {} blocks (other variants, or its SVD \
+                 failed): computing those",
+                blocks.len()
+            );
+        }
+    }
 
     Ok(SumstatInput {
         geno,
@@ -398,6 +433,7 @@ pub fn read_sumstat_input(args: &SumstatInputParams) -> Result<SumstatInput> {
         blocks,
         median_n,
         max_rank,
+        ld_svd,
     })
 }
 
@@ -629,7 +665,8 @@ pub fn run_blocks<F: RssBlockFitter>(
                 .rows(block.snp_start, block.num_snps())
                 .clone_owned();
             let seed = run.seed.wrapping_add(block_idx as u64);
-            fitter.fit_block(&x_block, &z_block, &rss_params, seed)
+            let basis = input.cached_basis(block_idx)?;
+            fitter.fit_block(&x_block, &z_block, basis, &rss_params, seed)
         },
     )?;
 
@@ -906,6 +943,7 @@ mod tests {
             blocks: lds,
             median_n: n as u64,
             max_rank: n,
+            ld_svd: None,
         }
     }
 

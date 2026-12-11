@@ -53,7 +53,13 @@ leave-one-out PCs.
   against susieR 0.14.2 in `tests/susier_reference.rs`)
 - **`fit-susie-rss`** — SuSiE from GWAS z-scores and an LD reference panel
   (`--algorithm ibss|mcmc`, IBSS as susieR's `susie_rss`; `--prs` predicts phenotypes by
-  ridge PRS, then fits SuSiE on them with IBSS)
+  ridge PRS, then fits SuSiE on them with IBSS). `--ld-svd FILE` reads each block's LD
+  eigen basis from `ld-svd` instead of computing it
+- **`ld-svd`** — each LD block's eigen basis of the reference panel (`D`, `V` of the
+  standardized genotypes, rank `--max-rank`), written once to `{out}.ld_svd.safetensors` for
+  `fit-susie-rss --ld-svd`. Give it the reference and LD-block arguments the fits use; a fit
+  refuses a file of other individuals, blocks or rank. Traits missing some of a block's
+  z-scores still get an SVD of their own variants
 - **`fit-regression`** — generic SGVB regression
   (`--likelihood gaussian|poisson|negbin` × `--model gaussian|susie`)
 
@@ -94,7 +100,7 @@ tables) and the simulators' outputs stay text.
 
 ### Splitting a run into shards
 
-`fit-natto`, `fit-susie` and `fit-susie-rss` take `--shard I/N` (I from 1 to N), to split
+`fit-natto`, `fit-susie`, `fit-susie-rss` and `ld-svd` take `--shard I/N` (I from 1 to N), to split
 one run into N jobs, e.g. on a cluster. Each shard fits a stretch of consecutive LD blocks
 (the N stretches of about equal expected cost) and writes to `{output}.shard-I-of-N.*`.
 `fqtl merge` joins them into the outputs the whole run would have written:

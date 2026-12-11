@@ -42,7 +42,8 @@ ones failed; `cluster_resubmit` reruns the unfinished ones (with more time or me
 they ran out); `cluster_cancel` stops the run. `results {output}` reads the merged output.
 
 A typical sequence: sim-natto (or your own data) -> pcs (ancestry or expression PCs, \
-given to the fits as --covar) -> fit-natto / fit-susie / fit-susie-rss -> job_wait -> results. Jobs of `run` end when this server ends; cluster runs do not.";
+given to the fits as --covar) and ld-svd (LD bases, given to fit-susie-rss as --ld-svd) -> \
+fit-natto / fit-susie / fit-susie-rss -> job_wait -> results. Jobs of `run` end when this server ends; cluster runs do not.";
 
 /// An MCP server writing its messages to `out`.
 pub struct Server {

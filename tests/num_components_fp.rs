@@ -176,7 +176,7 @@ fn test_rss_ibss_fp_vs_num_components() -> Result<()> {
                 ..IbssParams::default()
             },
         };
-        let fit = fitter.fit_block(&x, &z, &rss, 0)?;
+        let fit = fitter.fit_block(&x, &z, None, &rss, 0)?;
         Ok(fit.pip.column(0).iter().copied().collect())
     })
 }

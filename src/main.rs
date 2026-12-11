@@ -6,6 +6,7 @@ use cli::fit_natto::FitNattoArgs;
 use cli::fit_regression::FitRegressionArgs;
 use cli::fit_susie::FitSusieArgs;
 use cli::fit_susie_rss::FitSusieRssArgs;
+use cli::ld_svd::LdSvdArgs;
 use cli::merge::MergeArgs;
 use cli::pcs::PcsArgs;
 use cli::sim_geno::*;
@@ -68,6 +69,8 @@ enum Commands {
     SimNatto(SimNattoArgs),
     /// Principal components as a covariate table: ancestry PCs of a BED (--loco: per chromosome) or expression PCs
     Pcs(PcsArgs),
+    /// Each LD block's eigen basis of a reference panel, cached for fit-susie-rss --ld-svd
+    LdSvd(LdSvdArgs),
     /// NATTO: Nuisance-Adjusted Treatment-To-Outcome causal selection of 0/1/2 variants
     FitNatto(FitNattoArgs),
     /// SuSiE fine-mapping on individual-level genotypes and a phenotype (IBSS)
@@ -76,7 +79,7 @@ enum Commands {
     FitSusieRss(FitSusieRssArgs),
     /// Generic SGVB regression (Gaussian/NB/Poisson likelihoods × mean-field/SuSiE variational)
     FitRegression(FitRegressionArgs),
-    /// Join the shards of a fit run with --shard I/N into the outputs of the whole run
+    /// Join the shards of a fit or ld-svd run with --shard I/N into the outputs of the whole run
     Merge(MergeArgs),
     /// Serve these commands to an AI assistant as MCP tools (JSON-RPC on stdin/stdout)
     Mcp(McpArgs),
@@ -101,6 +104,7 @@ impl Commands {
             Commands::SimMediation(a) => a.output.to_string(),
             Commands::SimNatto(a) => a.output.to_string(),
             Commands::Pcs(a) => a.run.output.to_string(),
+            Commands::LdSvd(a) => a.shard.output(&a.run.output),
             Commands::FitNatto(a) => a.shard.output(&a.run.output),
             Commands::FitSusie(a) => a.shard.output(&a.run.output),
             Commands::FitSusieRss(a) => a.shard.output(&a.run.output),
@@ -118,6 +122,7 @@ impl Commands {
             Commands::SimMediation(a) => sim_mediation(a),
             Commands::SimNatto(a) => sim_natto(a),
             Commands::Pcs(a) => cli::pcs::run(a),
+            Commands::LdSvd(a) => cli::ld_svd::run(a),
             Commands::FitNatto(a) => cli::fit_natto::run(a),
             Commands::FitSusie(a) => cli::fit_susie::run(a),
             Commands::FitSusieRss(a) => cli::fit_susie_rss::run(a),

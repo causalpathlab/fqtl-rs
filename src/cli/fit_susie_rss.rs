@@ -85,6 +85,17 @@ pub struct FitSusieRssArgs {
 
     #[arg(
         long,
+        help_heading = "RSS Eigenspace",
+        help = "LD eigen bases from `fqtl ld-svd`, used instead of an SVD per block",
+        long_help = "LD eigen bases written by `fqtl ld-svd` ({output}.ld_svd.safetensors).\n\
+                     They are used instead of computing each block's randomized SVD.\n\
+                     They must be of the same reference individuals, LD blocks and --max-rank.\n\
+                     A trait missing some of a block's z-scores gets its own SVD of its variants."
+    )]
+    pub ld_svd: Option<Box<str>>,
+
+    #[arg(
+        long,
         help_heading = "Z-score Adjustments",
         help = "Disable PVE adjustment on z-scores"
     )]
@@ -201,7 +212,13 @@ impl FitSusieRssArgs {
             ld_blocks: self.ld.to_params(self.rng.seed),
             max_rank: self.max_rank,
             pve_adjust: !self.no_pve_adjust,
+            ld_svd: self.ld_svd.clone().filter(|_| self.takes_ld_svd()),
         }
+    }
+
+    /// Whether the fit takes an LD SVD: not --prs with a given prior variance.
+    fn takes_ld_svd(&self) -> bool {
+        !(self.prs && self.model.prior_var.is_some())
     }
 }
 
@@ -209,6 +226,9 @@ impl FitSusieRssArgs {
 pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
     args.run.init()?;
     let algo = args.algorithm()?;
+    if args.ld_svd.is_some() && !args.takes_ld_svd() {
+        log::warn!("--ld-svd is not used: --prs with --prior-var takes no LD SVD");
+    }
     let num_jobs = args.run.num_jobs();
     let run = RssRunParams {
         num_components: args.model.num_components,
@@ -373,46 +393,54 @@ fn fit_prs(
         run.num_jobs,
     );
 
-    let results = fit_blocks(&input.blocks, blocks, t, run.num_jobs, |_, block| {
-        // only the traits with z-scores in this block (all, without --genes)
-        let traits = observed_traits(&input.zscores.rows(block.snp_start, block.num_snps()));
-        let y = subset_columns(&yhat, traits.iter().copied())?;
-        let x_block = block_genotypes(&input.geno, block);
-        // on the phenotype scale: h²/L from this block's own LDSC h²
-        // the h² only sets where IBSS starts: a failed SVD leaves the floor
-        let prior_variance = match rss.prior_var {
-            Some(v) => v,
-            None => match RssSvd::from_genotypes(&x_block, rss.max_rank, rss.lambda) {
-                Ok(svd) => {
-                    // missing z-scores count as no association, as in the PRS
-                    let z = z0
-                        .rows(block.snp_start, block.num_snps())
-                        .select_columns(&traits);
-                    rss.start_prior_var(&svd, &z, x_block.nrows(), run.num_components)
-                }
-                Err(e) => {
-                    log::warn!(
-                        "block {}: no LD SVD ({e:#}); prior starts at the floor",
-                        block.block_idx
-                    );
-                    compute_block_prior_var(&[], run.num_components, 1.0)
-                }
-            },
-        };
-        log::debug!("block {}: prior_var {prior_variance}", block.block_idx);
-        let params = IbssParams {
-            prior_variance: prior_variance.into(),
-            // already on the phenotype scale
-            scale_prior_variance: false,
-            ..params.clone()
-        };
-        let fit = fit_block_ibss(&x_block, &y, &params)?;
-        // back to every trait's column; the others stay zero
-        let mut full = BlockFitResult::zeros(block.num_snps(), t, fit.avg_elbo);
-        let variants: Vec<usize> = (0..block.num_snps()).collect();
-        full.absorb(fit, &variants, &traits);
-        Ok(full)
-    })?;
+    let results = fit_blocks(
+        &input.blocks,
+        blocks,
+        t,
+        run.num_jobs,
+        |block_idx, block| {
+            // only the traits with z-scores in this block (all, without --genes)
+            let traits = observed_traits(&input.zscores.rows(block.snp_start, block.num_snps()));
+            let y = subset_columns(&yhat, traits.iter().copied())?;
+            let x_block = block_genotypes(&input.geno, block);
+            // on the phenotype scale: h²/L from this block's own LDSC h²
+            // the h² only sets where IBSS starts: a failed SVD leaves the floor
+            let prior_variance = match rss.prior_var {
+                Some(v) => v,
+                None => match input.cached_basis(block_idx).and_then(|basis| {
+                    RssSvd::from_basis_or_genotypes(basis, &x_block, rss.max_rank, rss.lambda)
+                }) {
+                    Ok(svd) => {
+                        // missing z-scores count as no association, as in the PRS
+                        let z = z0
+                            .rows(block.snp_start, block.num_snps())
+                            .select_columns(&traits);
+                        rss.start_prior_var(&svd, &z, x_block.nrows(), run.num_components)
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "block {}: no LD SVD ({e:#}); prior starts at the floor",
+                            block.block_idx
+                        );
+                        compute_block_prior_var(&[], run.num_components, 1.0)
+                    }
+                },
+            };
+            log::debug!("block {}: prior_var {prior_variance}", block.block_idx);
+            let params = IbssParams {
+                prior_variance: prior_variance.into(),
+                // already on the phenotype scale
+                scale_prior_variance: false,
+                ..params.clone()
+            };
+            let fit = fit_block_ibss(&x_block, &y, &params)?;
+            // back to every trait's column; the others stay zero
+            let mut full = BlockFitResult::zeros(block.num_snps(), t, fit.avg_elbo);
+            let variants: Vec<usize> = (0..block.num_snps()).collect();
+            full.absorb(fit, &variants, &traits);
+            Ok(full)
+        },
+    )?;
 
     input.report_top_hits(&results);
 

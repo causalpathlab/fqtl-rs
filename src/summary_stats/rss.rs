@@ -33,6 +33,7 @@ use std::borrow::Cow;
 /// `D̃ = √(D² + λ)`. Holding the decomposition separately lets one λ-independent
 /// pass be reused by anything that has to choose λ from the data before a ridge
 /// can be applied.
+#[derive(Debug, Clone, PartialEq)]
 pub struct RssEigenBasis {
     /// Singular values D of X/√n, length K. D² are the eigenvalues of R.
     singular_values: DVector<f32>,
@@ -58,6 +59,30 @@ impl RssEigenBasis {
             singular_values: d,
             v_mat: v,
         })
+    }
+
+    /// A basis from its parts: `D` (length K) and `V` (p × K).
+    pub fn from_parts(singular_values: DVector<f32>, v_mat: DMatrix<f32>) -> Result<Self> {
+        anyhow::ensure!(
+            v_mat.ncols() == singular_values.len(),
+            "LD basis: V has {} columns but {} singular values",
+            v_mat.ncols(),
+            singular_values.len()
+        );
+        Ok(Self {
+            singular_values,
+            v_mat,
+        })
+    }
+
+    /// `D`, length K.
+    pub fn singular_values(&self) -> &DVector<f32> {
+        &self.singular_values
+    }
+
+    /// `V`, p × K.
+    pub fn v(&self) -> &DMatrix<f32> {
+        &self.v_mat
     }
 
     /// Apply a ridge λ, consuming the basis.
@@ -106,6 +131,20 @@ impl RssSvd {
     /// * `lambda` - Regularization: D̃ = √(D² + λ).
     pub fn from_genotypes(x: &DMatrix<f32>, max_rank: usize, lambda: f64) -> Result<Self> {
         Ok(RssEigenBasis::from_genotypes(x, max_rank)?.into_svd(lambda))
+    }
+
+    /// [`RssEigenBasis::into_svd`] of a cached `basis` of `x`, if given, else
+    /// [`RssSvd::from_genotypes`].
+    pub fn from_basis_or_genotypes(
+        basis: Option<RssEigenBasis>,
+        x: &DMatrix<f32>,
+        max_rank: usize,
+        lambda: f64,
+    ) -> Result<Self> {
+        match basis {
+            Some(basis) => Ok(basis.into_svd(lambda)),
+            None => Self::from_genotypes(x, max_rank, lambda),
+        }
     }
 
     /// Project z-scores into the eigenspace: ỹ = D̃⁻¹ V' z.

@@ -248,3 +248,62 @@ fn merge_takes_one_whole_run_and_no_run_overwrites_another() {
     let err = fails(&args.iter().map(String::as_str).collect::<Vec<_>>());
     assert!(err.contains("never overwritten"), "{err}");
 }
+
+#[test]
+fn cached_ld_bases_give_the_fits_of_computed_ones_and_shard_like_a_fit() {
+    let data = Data::new();
+    let p = |f: &str| data.p(f);
+    let reference = [
+        "--bed-prefix",
+        &p("sim"),
+        "--chromosome",
+        "1",
+        "--ld-blocks",
+        &p("blocks.bed"),
+        "--jobs",
+        "1",
+    ];
+    let ld_svd = |out: &str, extra: &[&str]| {
+        let mut args = vec!["ld-svd", "-o", out];
+        args.extend_from_slice(&reference);
+        args.extend_from_slice(extra);
+        ok(&args);
+    };
+    ld_svd(&p("ld"), &[]);
+    // sharded unevenly (3 shards, 4 blocks) and merged: the same file
+    let mut shards = Vec::new();
+    for i in 1..=3 {
+        ld_svd(&p("lds"), &["--shard", &format!("{i}/3")]);
+        shards.push(p(&format!("lds.shard-{i}-of-3")));
+    }
+    ok(&["merge", "-o", &p("ldm"), &shards[2], &shards[0], &shards[1]]);
+    let file = |out: &str| std::fs::read(p(&format!("{out}.ld_svd.safetensors"))).unwrap();
+    assert_eq!(file("ld"), file("ldm"));
+
+    let cache = p("ld.ld_svd.safetensors");
+    for (name, extra) in [("ibss", vec![]), ("prs", vec!["--prs"])] {
+        let fit = |out: &str, cached: bool| {
+            let mut args = extra.clone();
+            args.extend(["-o", out]);
+            if cached {
+                args.extend(["--ld-svd", &cache]);
+            }
+            data.run(&["fit-susie-rss"], &args);
+        };
+        let (computed, cached) = (p(&format!("{name}.computed")), p(&format!("{name}.cached")));
+        fit(&computed, false);
+        fit(&cached, true);
+        for table in ["results.parquet", "credible_sets.parquet"] {
+            let read = |out: &str| format!("{:?}", read_table(&format!("{out}.{table}")).unwrap());
+            assert_eq!(read(&computed), read(&cached), "{name}: {table}");
+        }
+    }
+    // another rank than the cache's: refused
+    let rank_out = p("rank");
+    let mut args = vec!["fit-susie-rss", "-o", &rank_out];
+    let rank_args = data.args(&["fit-susie-rss"]);
+    args.extend(rank_args.iter().skip(1).map(String::as_str));
+    args.extend(["--ld-svd", &cache, "--max-rank", "7"]);
+    let err = fails(&args);
+    assert!(err.contains("--max-rank"), "{err}");
+}

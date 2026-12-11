@@ -385,13 +385,15 @@ pub fn compute_run_key(command: &str, args: &serde_json::Value) -> String {
         "args": args,
         "inputs": inputs,
     });
-    // FNV-1a: stable across builds and platforms, unlike std's hasher
-    let hash = key
-        .to_string()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
+    compute_fnv_key(key.to_string().bytes())
+}
+
+/// FNV-1a (64 bits, in hex) of `bytes`: stable across builds and platforms,
+/// unlike std's hasher.
+pub fn compute_fnv_key(bytes: impl IntoIterator<Item = u8>) -> String {
+    let hash = bytes.into_iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
     format!("{hash:016x}")
 }
 
