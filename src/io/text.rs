@@ -6,6 +6,7 @@ pub const VERBOSE_LOG_FILTER: &str = "info";
 /// Default `env_logger` filter when verbose mode is off.
 pub const QUIET_LOG_FILTER: &str = "warn";
 
+use crate::io::TableFormat;
 use anyhow::{bail, Context, Result};
 use flate2::read::MultiGzDecoder;
 use log::{info, warn};
@@ -249,6 +250,9 @@ pub fn read_lines_of_words_delim(
 // Name lists (a column of feature / gene names)           //
 ////////////////////////////////////////////////////////////
 
+/// File extensions [`open_buf_reader`] decompresses.
+pub const COMPRESSED_EXTENSIONS: [&str; 3] = ["gz", "bgz", "bgzf"];
+
 ///
 /// Open a file for reading, and return a buffered reader
 /// * `input_file` - file name--either gzipped or not
@@ -257,7 +261,7 @@ pub fn open_buf_reader(input_file: &str) -> anyhow::Result<Box<dyn BufRead>> {
     // return buffered reader accordingly
     let ext = Path::new(input_file).extension().and_then(|x| x.to_str());
     match ext {
-        Some("gz") | Some("bgz") | Some("bgzf") => {
+        Some(z) if COMPRESSED_EXTENSIONS.contains(&z) => {
             let input_file =
                 File::open(input_file).with_context(|| format!("opening {input_file}"))?;
             // `MultiGzDecoder`, not `GzDecoder`: BGZF and anything else
@@ -372,33 +376,76 @@ pub struct IdTable {
     pub rows: HashMap<Box<str>, Vec<f64>>,
 }
 
-/// Read a table with a header whose first column is the individual id. A
-/// tab-separated table keeps empty cells (missing values) in place; a table
-/// without tabs is split on whitespace. Every row must have one cell per column.
+/// Read a table with a header whose first column is the individual id.
+///
+/// The format follows the extension ([`TableFormat::from_path`]):
+/// - parquet: a flat table, its data columns numeric, a null as missing
+///   ([`crate::io::parquet::read_numeric_table`]);
+/// - csv: comma-separated, with no comma inside a quoted field;
+/// - otherwise tab-separated, or, without tabs, split on whitespace.
+///
+/// In a text table an empty cell, `NA` or any non-numeric cell is missing,
+/// and every row must have one cell per column. A first column with an empty
+/// header is row names, as R's `write.csv` and pandas' `to_csv` write them,
+/// and is dropped: the id column is the one after it.
 pub fn read_id_table(path: &str) -> Result<IdTable> {
-    let tab = read_lines_of_words_delim(path, &['\t'][..], 0)?;
-    let tab = if tab.header.len() > 1 {
-        tab
+    let format = TableFormat::from_path(path);
+    let (names, lines) = if format == TableFormat::Parquet {
+        let t = crate::io::parquet::read_numeric_table(path)?;
+        let lines = (t.ids.into_iter().enumerate())
+            .map(|(i, id)| (id, t.columns.iter().map(|c| c[i]).collect()))
+            .collect();
+        (t.names, lines)
     } else {
-        read_lines_of_words(path, 0)?
+        read_text_id_rows(path, format)?
     };
-    let names: Vec<Box<str>> = tab.header.iter().skip(1).cloned().collect();
     let mut rows = HashMap::default();
-    let mut ids = Vec::new();
+    let mut ids = Vec::with_capacity(lines.len());
+    for (id, vals) in lines {
+        if rows.insert(id.clone(), vals).is_some() {
+            bail!("duplicate id '{id}' in {path}");
+        }
+        ids.push(id);
+    }
+    info!("read {} rows from {path}", rows.len());
+    Ok(IdTable { names, ids, rows })
+}
+
+/// A text id table's data column names and its rows (id, values).
+type IdRows = (Vec<Box<str>>, Vec<(Box<str>, Vec<f64>)>);
+
+fn read_text_id_rows(path: &str, format: TableFormat) -> Result<IdRows> {
+    let tab = if format == TableFormat::Csv {
+        read_lines_of_words_delim(path, &[','][..], 0)?
+    } else {
+        let tab = read_lines_of_words_delim(path, &['\t'][..], 0)?;
+        if tab.header.len() > 1 {
+            tab
+        } else {
+            read_lines_of_words(path, 0)?
+        }
+    };
+    // R's and pandas' row names: a first column without a header
+    let skip = usize::from(tab.header.len() > 1 && tab.header[0].is_empty());
+    if skip > 0 {
+        info!("{path}: dropped the first column, row names with no header");
+    }
+    let names: Vec<Box<str>> = tab.header.iter().skip(skip + 1).cloned().collect();
+    let mut rows = Vec::with_capacity(tab.lines.len());
     let mut bad = 0usize;
     for line in tab.lines {
         if line.iter().all(|c| c.is_empty()) {
             continue;
         }
-        if line.len() != names.len() + 1 {
+        if line.len() != tab.header.len() {
             bail!(
                 "{path}: row '{}' has {} cells, the header {}",
-                line[0],
+                line[skip],
                 line.len(),
-                names.len() + 1
+                tab.header.len()
             );
         }
-        let vals: Vec<f64> = line[1..]
+        let vals: Vec<f64> = line[skip + 1..]
             .iter()
             .map(|v| {
                 v.parse::<f64>().unwrap_or_else(|_| {
@@ -407,14 +454,10 @@ pub fn read_id_table(path: &str) -> Result<IdTable> {
                 })
             })
             .collect();
-        if rows.insert(line[0].clone(), vals).is_some() {
-            bail!("duplicate id '{}' in {}", line[0], path);
-        }
-        ids.push(line[0].clone());
+        rows.push((line[skip].clone(), vals));
     }
     if bad > 0 {
         warn!("{path}: {bad} non-numeric cells read as missing");
     }
-    info!("read {} rows from {path}", rows.len());
-    Ok(IdTable { names, ids, rows })
+    Ok((names, rows))
 }

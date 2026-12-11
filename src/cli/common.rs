@@ -650,6 +650,18 @@ pub fn skipped_json(names: &[Box<str>], skipped: &[(usize, String)]) -> serde_js
 
 // ── Phenotypes ───────────────────────────────────────────────────────────────
 
+/// The help text's lines on the table formats `read_id_table` reads.
+macro_rules! table_formats {
+    () => {
+        "The format follows the extension, in any case:\n\
+         parquet (.parquet, .pq), with the id first or as pandas' named index, and every other column numeric;\n\
+         comma-separated (.csv, .csv.gz), with no comma inside a quoted field;\n\
+         otherwise tab- or whitespace-separated, gzipped or not.\n\
+         A first column with an empty header (R's or pandas' row names) is dropped."
+    };
+}
+pub(crate) use table_formats;
+
 /// Phenotype and covariate tables for individual-level fits.
 #[derive(Args, Debug, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -657,7 +669,11 @@ pub struct PhenotypeArgs {
     #[arg(
         long,
         help_heading = "Phenotype",
-        help = "Phenotype table: header, first column = individual id"
+        help = "Phenotype table: header, first column = individual id",
+        long_help = concat!(
+            "Phenotype table: a header, and the individual id in its first column.\n",
+            table_formats!()
+        )
     )]
     pub pheno: Box<str>,
 
@@ -676,13 +692,16 @@ pub struct PhenotypeArgs {
         value_delimiter = ',',
         help_heading = "Phenotype",
         help = "Covariate tables, comma-separated: header, first column = individual id",
-        long_help = "Covariate tables, comma-separated (paths cannot contain commas).\n\
-                     Each has a header and the individual id in its first column.\n\
-                     Their columns are joined by id: known covariates, `fqtl pcs` ancestry or expression PCs.\n\
+        long_help = concat!(
+            "Covariate tables, comma-separated (paths cannot contain commas).\n\
+             Each has a header and the individual id in its first column.\n",
+            table_formats!(),
+            "\nTheir columns are joined by id: known covariates, `fqtl pcs` ancestry or expression PCs.\n\
                      {chr} in a path stands for --chromosome.\n\
                      For example, pcs.loco-{chr}.pcs.tsv.gz picks the PCs that leave the fitted chromosome out.\n\
                      A missing covariate (NA, a non-numeric cell, or no row for the individual) is filled with that covariate's observed mean.\n\
                      A 0/1 indicator column per missing pattern joins the covariates, so no individual is dropped."
+        )
     )]
     pub covar: Vec<Box<str>>,
 }

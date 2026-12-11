@@ -8,27 +8,9 @@ use serde::Serialize;
 use super::common::{at_least, positive, DeviceArgs, RunArgs};
 use fqtl_rs::io::results::output_path;
 use fqtl_rs::io::text::read_lines;
+use fqtl_rs::io::TableFormat;
 use fqtl_rs::regression::{fit_regression, CoefPrior, Likelihood, RegressionParams};
 use std::path::{Path, PathBuf};
-
-fn get_format_ext(path: &Path) -> String {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let name_lower = name.to_lowercase();
-
-    if name_lower.ends_with(".gz") {
-        let stem = &name[..name.len() - 3];
-        Path::new(stem)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase()
-    } else {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase()
-    }
-}
 
 struct LoadedTensor {
     tensor: Tensor,
@@ -39,9 +21,9 @@ fn load_tensor(path: &Path, device: &Device, with_row_names: bool) -> Result<Loa
     let path_str = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Invalid path"))?;
-    let (tensor, col_names) = match get_format_ext(path).as_str() {
-        "csv" => (Tensor::from_csv(path_str, None)?, None),
-        "parquet" | "pq" => {
+    let (tensor, col_names) = match TableFormat::from_path(path_str) {
+        TableFormat::Csv => (Tensor::from_csv(path_str, None)?, None),
+        TableFormat::Parquet => {
             let mat_with_names = if with_row_names {
                 Tensor::from_parquet(path_str)?
             } else {
@@ -54,7 +36,7 @@ fn load_tensor(path: &Path, device: &Device, with_row_names: bool) -> Result<Loa
             };
             (mat_with_names.mat, cols)
         }
-        _ => (Tensor::from_tsv(path_str, None)?, None),
+        TableFormat::Text => (Tensor::from_tsv(path_str, None)?, None),
     };
     // Convert to f32 on CPU before moving to device (Metal doesn't support f64->f32 conversion)
     let tensor = if tensor.dtype() != DType::F32 {
