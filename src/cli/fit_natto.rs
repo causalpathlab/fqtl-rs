@@ -1,17 +1,17 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::finemap::output::write_fine_mapping;
 use fqtl_rs::finemap::result::{BlockFitResult, BlockTraitFit};
-use fqtl_rs::io::genotype::filter_individuals;
-use fqtl_rs::io::plink::{read_genotypes, GenotypeInputParams};
+use fqtl_rs::io::genotype::{filter_individuals, GenotypeReader};
+use fqtl_rs::io::plink::{read_genotypes, BedReader, GenotypeInputParams};
 use fqtl_rs::io::results::{output_path, HISTORY_FILE};
 use fqtl_rs::linalg::dmatrix::subset_columns;
 use fqtl_rs::natto::dosages::block_dosages;
-use fqtl_rs::natto::history::{write_history, TraitFit};
+use fqtl_rs::natto::history::write_history;
 use fqtl_rs::natto::logistic::LogitParams;
 use fqtl_rs::natto::pcs::compute_ancestry_pcs;
 use fqtl_rs::natto::rounds::{bonferroni_cutoff, Estimator};
-use fqtl_rs::natto::{self, NattoParams, NattoResult};
+use fqtl_rs::natto::{self, NattoParams, NattoResult, TraitFit};
 use fqtl_rs::stats::CredibleSet;
 use fqtl_rs::summary_stats::{select_ld_blocks, LdBlock};
 use log::{info, warn};
@@ -243,7 +243,9 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     let w = pheno.w;
     let w = match &args.pc_bed {
         Some(prefix) => {
-            let pcs = compute_ancestry_pcs(prefix, &geno, args.num_pcs)?;
+            let gw = BedReader::new(prefix)?.read(None, None)?;
+            let pcs = compute_ancestry_pcs(&gw, &geno, args.num_pcs)
+                .with_context(|| format!("--pc-bed {prefix}"))?;
             let mut wp = DMatrix::zeros(n, w.ncols() + pcs.ncols());
             wp.columns_mut(0, w.ncols()).copy_from(&w);
             wp.columns_mut(w.ncols(), pcs.ncols()).copy_from(&pcs);

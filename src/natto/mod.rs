@@ -12,4 +12,6 @@ pub mod pcs;
 pub mod rounds;
 
 pub use pcs::{compute_genotype_pcs, compute_pcs, PcScores};
-pub use rounds::{fit_natto, fit_natto_traits, Estimator, NattoParams, NattoResult, RoundStats};
+pub use rounds::{
+    fit_natto, fit_natto_traits, Estimator, NattoParams, NattoResult, RoundStats, TraitFit,
+};

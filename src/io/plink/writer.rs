@@ -2,8 +2,8 @@ use anyhow::Result;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
+use super::BED_MAGIC;
 use crate::io::genotype::GenotypeMatrix;
-use crate::io::plink::reader::BED_MAGIC;
 
 /// Write a `GenotypeMatrix` to PLINK BED/BIM/FAM files.
 ///

@@ -6,8 +6,7 @@
 //! partly reveal each variant's own genotype in its propensity model (Lemma 1,
 //! positivity) and absorb the causal signal.
 
-use crate::io::genotype::{GenotypeMatrix, GenotypeReader};
-use crate::io::plink::BedReader;
+use crate::io::genotype::GenotypeMatrix;
 use crate::linalg::traits::{MatOps, RandomizedAlgs};
 use anyhow::{ensure, Context, Result};
 use log::info;
@@ -56,11 +55,15 @@ pub fn compute_genotype_pcs(g: &DMatrix<f64>, k: usize) -> Result<DMatrix<f64>> 
     Ok(compute_pcs(&g.scale_columns(), k)?.scores)
 }
 
-/// Top `k` PCs of the genome-wide genotypes at `prefix`, for the kept
-/// individuals in order. Variants that are also being fine-mapped are dropped,
-/// since a PC built from them would reveal each one's own genotype.
-pub fn compute_ancestry_pcs(prefix: &str, geno: &GenotypeMatrix, k: usize) -> Result<DMatrix<f64>> {
-    let gw = BedReader::new(prefix)?.read(None, None)?;
+/// Top `k` PCs of the genome-wide genotypes `gw`, for the individuals of
+/// `geno` in its order. Variants of `geno` (those being fine-mapped) are
+/// dropped from `gw`, since a PC built from them would reveal each one's own
+/// genotype.
+pub fn compute_ancestry_pcs(
+    gw: &GenotypeMatrix,
+    geno: &GenotypeMatrix,
+    k: usize,
+) -> Result<DMatrix<f64>> {
     let row: HashMap<&str, usize> = gw
         .individual_ids
         .iter()
@@ -73,7 +76,7 @@ pub fn compute_ancestry_pcs(prefix: &str, geno: &GenotypeMatrix, k: usize) -> Re
         .collect();
     if cols.len() < gw.num_snps() {
         info!(
-            "--pc-bed: dropped {} variants that are also tested",
+            "ancestry PCs: dropped {} variants that are also tested",
             gw.num_snps() - cols.len()
         );
     }
@@ -81,16 +84,16 @@ pub fn compute_ancestry_pcs(prefix: &str, geno: &GenotypeMatrix, k: usize) -> Re
         .individual_ids
         .iter()
         .map(|id| {
-            row.get(id.as_ref())
-                .copied()
-                .with_context(|| format!("individual '{id}' missing from {prefix}"))
+            row.get(id.as_ref()).copied().with_context(|| {
+                format!("individual '{id}' missing from the genome-wide genotypes")
+            })
         })
         .collect::<Result<Vec<usize>>>()?;
     let g = DMatrix::from_fn(rows.len(), cols.len(), |r, c| {
         gw.genotypes[(rows[r], cols[c])] as f64
     });
     let pcs = compute_genotype_pcs(&g, k)?;
-    info!("--pc-bed: {k} PCs from {} variants", cols.len());
+    info!("ancestry PCs: {k} PCs from {} variants", cols.len());
     Ok(pcs)
 }
 

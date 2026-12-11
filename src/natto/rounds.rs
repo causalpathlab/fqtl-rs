@@ -175,6 +175,13 @@ pub struct NattoResult {
     pub backfit_sweeps_run: usize,
 }
 
+/// One trait's fit in one block.
+pub struct TraitFit {
+    pub block: usize,
+    pub trait_idx: usize,
+    pub res: NattoResult,
+}
+
 impl NattoResult {
     pub fn last(&self) -> &RoundStats {
         self.history.last().expect("at least one round")

@@ -42,6 +42,11 @@ impl GeneAnnotations {
         let gene = &self.genes[gene_idx];
         let (start, end) = self.cis_region(gene_idx);
 
+        assert_eq!(
+            snp_positions.len(),
+            snp_chromosomes.len(),
+            "one chromosome per position"
+        );
         snp_positions
             .iter()
             .zip(snp_chromosomes)

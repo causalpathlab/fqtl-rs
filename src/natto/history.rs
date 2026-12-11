@@ -3,17 +3,10 @@
 
 use crate::io::genotype::GenotypeMatrix;
 use crate::io::parquet::{write_table_by_block, Column};
-use crate::natto::rounds::{NattoResult, NUM_CUTS};
+use crate::natto::rounds::{TraitFit, NUM_CUTS};
 use crate::summary_stats::LdBlock;
 use anyhow::Result;
 use log::info;
-
-/// One trait's fit in one block.
-pub struct TraitFit {
-    pub block: usize,
-    pub trait_idx: usize,
-    pub res: NattoResult,
-}
 
 /// Long table: one row per trait × round × variant × {aggregate, cut 1, cut 2},
 /// in block order (`block`, as in the results). `z` is

@@ -17,11 +17,10 @@ use crate::genomics::coordinates::canonical_chr;
 use crate::io::genotype::{GenomicRegion, GenotypeMatrix, GenotypeReader};
 use crate::linalg::masked::fill_missing_with_means;
 
-/// A BED file's first bytes: the magic `0x6C 0x1B` ('l', <esc>), then `0x01`
-/// for SNP-major order.
-pub(crate) const BED_MAGIC: [u8; 3] = [0x6C, 0x1B, 0x01];
-const CB_HEADER_U64: u64 = 3;
-const CB_HEADER_USIZE: usize = 3;
+use super::BED_MAGIC;
+
+const CB_HEADER_USIZE: usize = BED_MAGIC.len();
+const CB_HEADER_U64: u64 = CB_HEADER_USIZE as u64;
 
 ///////////////////////////////////////////
 // Core helpers (from bed-reader lib.rs) //
@@ -37,6 +36,13 @@ fn open_and_check(path: &Path) -> Result<(BufReader<File>, [u8; CB_HEADER_USIZE]
         .with_context(|| format!("BED file too short: {}", path.display()))?;
     if bytes_array[..2] != BED_MAGIC[..2] {
         bail!("Invalid BED magic bytes in {}", path.display());
+    }
+    if bytes_array[2] != BED_MAGIC[2] {
+        bail!(
+            "{}: individual-major BED files are not supported; \
+             convert it to SNP-major order (plink --make-bed)",
+            path.display()
+        );
     }
     Ok((buf_reader, bytes_array))
 }
@@ -416,7 +422,7 @@ impl GenotypeReader for BedReader {
         );
 
         // the variants to read: those in the region, or all
-        let snp_indices: Option<Vec<usize>> = if let Some(ref r) = region {
+        let cols: Vec<usize> = if let Some(ref r) = region {
             info!(
                 "Filtering SNPs: chr={:?}, left={:?}, right={:?}",
                 r.chromosome, r.left_bound, r.right_bound
@@ -445,19 +451,13 @@ impl GenotypeReader for BedReader {
                 );
             }
 
-            Some(indices)
+            indices
         } else {
-            None
+            (0..total_snps).collect()
         };
 
-        // Read genotype data — returns DMatrix<f32> directly
         info!("Reading genotype data...");
-        let iid_range = if num_individuals < num_individuals_total {
-            Some(0..num_individuals)
-        } else {
-            None
-        };
-        let mut genotypes = self.bed.read_f32(iid_range, snp_indices.as_deref())?;
+        let mut genotypes = self.bed.read_f32(Some(0..num_individuals), Some(&cols))?;
         let (n, m) = (genotypes.nrows(), genotypes.ncols());
         if self.fill_missing_by_mean {
             let filled = fill_missing_with_means(&mut genotypes);
@@ -480,7 +480,6 @@ impl GenotypeReader for BedReader {
             .map(|id| Box::from(id.as_str()))
             .collect();
 
-        let cols = snp_indices.unwrap_or_else(|| (0..total_snps).collect());
         let names = |of: &[String]| -> Vec<Box<str>> {
             cols.iter().map(|&j| Box::from(of[j].as_str())).collect()
         };
@@ -582,6 +581,14 @@ mod tests {
         assert_eq!(kept[(0, 1)], 0.0);
         // reading no individuals is an error, not a panic
         assert!(reader.read(Some(0), None).is_err());
+
+        // an individual-major BED is refused, not misread
+        let mut bytes = std::fs::read(format!("{prefix_str}.bed")).unwrap();
+        bytes[2] = 0x00;
+        std::fs::write(format!("{prefix_str}.bed"), &bytes).unwrap();
+        assert!(PlinkBed::new(prefix_str).is_err());
+        bytes[2] = BED_MAGIC[2];
+        std::fs::write(format!("{prefix_str}.bed"), &bytes).unwrap();
 
         // a region decodes only its own variants, with their metadata
         let only = plink.read_f32(None, Some(&[1])).unwrap();
