@@ -110,14 +110,12 @@ pub struct ShardArgs {
         value_parser = |s: &str| s.parse::<Shard>(),
         help_heading = "Run",
         help = "Fit shard I of N (I/N, from 1): its stretch of the LD blocks",
-        long_help = "Fit shard I of N (written I/N, I from 1 to N): a stretch of consecutive\n\
-                     LD blocks, the N stretches of about equal expected cost. Everything\n\
-                     the blocks share (the blocks themselves, the traits of each block,\n\
-                     NATTO's default cutoff) still comes from the whole input, and so is\n\
-                     computed in every shard: estimated LD blocks (give --ld-blocks to\n\
-                     skip that), fit-natto's --pc-bed PCs, fit-susie-rss --prs's ridge PRS.\n\
-                     Outputs go to {output}.shard-I-of-N.*; `fqtl merge -o {output}\n\
-                     {output}.shard-*-of-N` joins them into the outputs of one run."
+        long_help = "Fit shard I of N (written I/N, I from 1 to N).\n\
+                     A shard fits a stretch of consecutive LD blocks; the N stretches have about equal expected cost.\n\
+                     What the blocks share still comes from the whole input: the blocks themselves, the traits of each block, NATTO's default cutoff.\n\
+                     So every shard repeats that work: estimated LD blocks (give --ld-blocks to skip it), fit-natto's --pc-bed PCs, fit-susie-rss --prs's ridge PRS.\n\
+                     Outputs go to {output}.shard-I-of-N.*.\n\
+                     `fqtl merge -o {output} {output}.shard-*-of-N` joins them into the outputs of one run."
     )]
     pub shard: Option<Shard>,
 }
@@ -302,8 +300,8 @@ pub struct LdBlockArgs {
         help_heading = "LD Blocks",
         help = "LD block file (BED: chr, start, end); estimated if omitted",
         long_help = "LD block file in BED format (chr, start, end).\n\
-                     Each block is fine-mapped independently. If omitted, blocks are\n\
-                     estimated from the genotypes via Nystrom and rSVD embedding distances."
+                     Each block is fine-mapped independently.\n\
+                     If omitted, blocks are estimated from the genotypes via Nystrom and rSVD embedding distances."
     )]
     pub ld_blocks: Option<Box<str>>,
 
@@ -381,15 +379,12 @@ pub struct SusieModelArgs {
         help_heading = "Model",
         value_parser = positive::<f32>(),
         help = "Prior variance of one effect",
-        long_help = "Prior variance of one effect. IBSS starts each effect there and then\n\
-                     estimates its own prior variance (an effect estimated at 0 is\n\
-                     inactive), as susieR; MCMC starts there and samples it (a conjugate\n\
-                     inverse-gamma Gibbs step, prior InvGamma(1, 0.01) on the z-score scale).\n\
-                     Default: fit-susie uses 0.2 (of the phenotype variance); fit-susie-rss\n\
-                     uses h²/L in each LD block, with h² that block's own LDSC estimate\n\
-                     (the mean over the traits observing the same variants, fitted\n\
-                     together), on the z-score scale\n\
-                     (with --prs, on the phenotype scale)."
+        long_help = "Prior variance of one effect.\n\
+                     IBSS starts each effect there and then estimates its own prior variance, as susieR (an effect estimated at 0 is inactive).\n\
+                     MCMC starts there and samples it, by a conjugate inverse-gamma Gibbs step (prior InvGamma(1, 0.01) on the z-score scale).\n\
+                     Default: fit-susie uses 0.2, of the phenotype variance.\n\
+                     fit-susie-rss uses h²/L in each LD block, on the z-score scale (with --prs, on the phenotype scale).\n\
+                     There h² is that block's own LDSC estimate: the mean over the traits observing the same variants, fitted together."
     )]
     pub prior_var: Option<f32>,
 }
@@ -465,11 +460,10 @@ pub struct GeneArgs {
         long,
         help_heading = "Genes",
         help = "Gene annotations (GTF/GFF, or BED: chr start end gene_id [name [strand]])",
-        long_help = "Gene annotations: GTF/GFF, or BED with columns chr, start, end, gene_id\n\
-                     and optionally gene_name and strand. Traits are matched to genes by\n\
-                     Ensembl id (version ignored) or gene name, and each is fitted only in\n\
-                     the LD block holding its TSS, on every variant of that block. Without\n\
-                     this, every trait is fitted in every block."
+        long_help = "Gene annotations: GTF/GFF, or BED with columns chr, start, end, gene_id and optionally gene_name and strand.\n\
+                     Traits are matched to genes by Ensembl id (version ignored) or gene name.\n\
+                     Each trait is fitted only in the LD block holding its TSS, on every variant of that block.\n\
+                     Without this, every trait is fitted in every block."
     )]
     pub genes: Option<Box<str>>,
 }
@@ -549,8 +543,7 @@ pub struct PhenotypeArgs {
         help_heading = "Phenotype",
         help = "Phenotype columns to fit, comma-separated (default: every data column)",
         long_help = "Phenotype columns to fit, comma-separated (default: every data column).\n\
-                     A missing value (NA or any non-numeric cell) leaves that individual out\n\
-                     of that trait's fit only."
+                     A missing value (NA or any non-numeric cell) leaves that individual out of that trait's fit only."
     )]
     pub pheno_cols: Vec<Box<str>>,
 
@@ -559,14 +552,13 @@ pub struct PhenotypeArgs {
         value_delimiter = ',',
         help_heading = "Phenotype",
         help = "Covariate tables, comma-separated: header, first column = individual id",
-        long_help = "Covariate tables, comma-separated: each has a header and the individual id\n\
-                     in its first column; their columns are joined by id (known covariates,\n\
-                     `fqtl pcs` ancestry or expression PCs). {chr} in a path stands for\n\
-                     --chromosome, e.g. pcs.loco-{chr}.pcs.tsv.gz picks the PCs that leave\n\
-                     the fitted chromosome out (paths cannot contain commas).\n\
-                     A missing covariate (NA, a non-numeric cell, or no row for the individual)\n\
-                     is filled with that covariate's observed mean, and a 0/1 indicator column\n\
-                     per missing pattern joins the covariates, so no individual is dropped."
+        long_help = "Covariate tables, comma-separated (paths cannot contain commas).\n\
+                     Each has a header and the individual id in its first column.\n\
+                     Their columns are joined by id: known covariates, `fqtl pcs` ancestry or expression PCs.\n\
+                     {chr} in a path stands for --chromosome.\n\
+                     For example, pcs.loco-{chr}.pcs.tsv.gz picks the PCs that leave the fitted chromosome out.\n\
+                     A missing covariate (NA, a non-numeric cell, or no row for the individual) is filled with that covariate's observed mean.\n\
+                     A 0/1 indicator column per missing pattern joins the covariates, so no individual is dropped."
     )]
     pub covar: Vec<Box<str>>,
 }

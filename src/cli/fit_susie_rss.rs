@@ -45,12 +45,12 @@ pub struct FitSusieRssArgs {
         help_heading = "Input",
         help = "GWAS summary statistics file (.sumstats.bed.gz)",
         long_help = "BGZF-compressed summary statistics file in BED-like format.\n\
-                     Required columns: chr, end (or pos), z (or zscore). Optional columns:\n\
-                     start, snp_id, a1/ea, a2/nea, trait_idx (or trait), n, beta, se, pvalue.\n\
-                     The trait column holds column indices (0, 1, ...) or trait names, such as\n\
-                     gene ids for --genes. SNPs are matched to the reference panel by\n\
-                     chr+position; a SNP without a z-score for a trait is left out of that\n\
-                     trait's fit. Strand-ambiguous alleles (A/T, C/G) are automatically dropped."
+                     Required columns: chr, end (or pos), z (or zscore).\n\
+                     Optional columns: start, snp_id, a1/ea, a2/nea, trait_idx (or trait), n, beta, se, pvalue.\n\
+                     The trait column holds column indices (0, 1, ...) or trait names, such as gene ids for --genes.\n\
+                     SNPs are matched to the reference panel by chr+position.\n\
+                     A SNP without a z-score for a trait is left out of that trait's fit.\n\
+                     Strand-ambiguous alleles (A/T, C/G) are automatically dropped."
     )]
     pub sumstat: Box<str>,
 
