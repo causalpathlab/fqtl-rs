@@ -167,7 +167,7 @@ impl ParquetReader {
 
 /// The format of the tables fqtl writes, in each file's key-value metadata
 /// under [`FORMAT_KEY`]; raised when a column changes meaning or type.
-pub const FORMAT_VERSION: &str = "1";
+pub const FORMAT_VERSION: &str = "2";
 /// The key-value metadata key of [`FORMAT_VERSION`].
 pub const FORMAT_KEY: &str = "fqtl.format";
 

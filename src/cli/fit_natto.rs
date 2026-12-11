@@ -122,7 +122,7 @@ pub struct FitNattoArgs {
         value_parser = within(0.0..=1.0),
         default_value_t = 0.05,
         help_heading = "NATTO",
-        help = "Set a cut aside when more than this fraction of its samples are trimmed"
+        help = "Set a cut aside in a later round when it trims more than this fraction of its samples beyond its round-1 (W only) fraction"
     )]
     pub max_trimmed: f64,
 
