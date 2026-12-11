@@ -12,10 +12,16 @@
 //! outcome is never residualized.
 //!
 //! Both arms use one expected outcome `m = E[Y | W, eta]` (`mu_1 = mu_0 = m`),
-//! for the selection z and the reported effect alike: under the null it is
-//! the right one, so the null z stays calibrated even when the propensity is
-//! off. With [`Estimator::Hajek`] the expected outcome is a constant: the
-//! Hájek contrast.
+//! for the selection z and the reported effect alike. Under the null it is
+//! the right one, so the null z is calibrated if either the propensity or the
+//! expected outcome is right (the test is doubly robust under the null). The
+//! reported effect is consistent only if the propensity is right; a wrong
+//! propensity biases it. The expected outcome is kernel ridge on a fixed set
+//! of random features, an approximation that need not converge to the true
+//! `m`. The contrast is normalized AIPW (each arm's weights sum to one),
+//! asymptotically equal to the plain form `mean((A - e)(Y - m) / (e (1 - e)))`.
+//! With [`Estimator::Hajek`] the expected outcome is a constant: the Hájek
+//! contrast.
 
 use super::abf::{aggregate, Aggregate};
 use super::expected::{Features, KernelRidge};
@@ -41,7 +47,10 @@ pub const NUM_CUTS: usize = 2;
 
 /// A variant's own term in `eta` is left in the shared expected outcome's
 /// inputs when its largest value, `2 |alpha_j theta_j|`, is at most this
-/// fraction of `sd(eta)`; otherwise the variant gets its own fit.
+/// fraction of `sd(eta)`; otherwise the variant gets its own fit. This is an
+/// approximation: the expected outcome must not depend on the variant's own
+/// term, which would absorb part of its effect; at this size the shrinkage is
+/// negligible.
 const OWN_TERM_TOL: f64 = 1e-3;
 
 /// Salt of the expected outcome's random features' seed (apart from the
@@ -853,8 +862,12 @@ pub fn fit_natto(
 /// Everything that does not depend on the outcome is computed once: folds,
 /// usable cuts and the round-1 propensities (which depend on `W` only). A
 /// trait's missing samples are left out of its contrasts but not of the
-/// propensity fits, which assumes the outcome is missing at random given
-/// `(W, G)`. A sample with a missing call is left out of that variant's own
+/// propensity fits; its expected outcome is fitted on its observed samples.
+/// Null calibration then needs the outcome missing at random given the
+/// exposure and covariates (and the expected outcome or the propensity
+/// right); the reported effect also needs missingness independent of the
+/// exposure given the covariates, as the propensity is fitted on all
+/// samples. A sample with a missing call is left out of that variant's own
 /// propensity fits and contrasts (which assumes calls are missing at random
 /// given `W`), and, when that call could change the level of a selected
 /// effect's eta, of every variant's fits in the later rounds. A trait that
