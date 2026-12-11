@@ -41,7 +41,7 @@ pub struct ImputeArgs {
 pub fn run(args: &ImputeArgs) -> Result<serde_json::Value> {
     args.run.init()?;
     let mut geno = read_genotypes(&GenotypeInputParams {
-        impute_missing: false,
+        fill_missing_by_mean: false,
         ..GenotypeInputParams::from(&args.genotypes)
     })?;
     let blocks = select_ld_blocks(&geno, &args.ld.to_params(args.rng.seed))?;

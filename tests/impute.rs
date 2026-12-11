@@ -60,7 +60,7 @@ fn matrix(g: DMatrix<f32>) -> GenotypeMatrix {
 
 fn read_bed(prefix: &str) -> DMatrix<f32> {
     let mut reader = BedReader::new(prefix).unwrap();
-    reader.impute_missing(false);
+    reader.fill_missing_by_mean(false);
     reader.read(None, None).unwrap().genotypes
 }
 
