@@ -1,7 +1,6 @@
 use anyhow::Result;
 use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::{DType, Device, Tensor};
-use fqtl_rs::engine::candle_nn::{Optimizer, VarBuilder, VarMap};
 use fqtl_rs::io::tensor::IoOps;
 use log::info;
 use serde::Serialize;
@@ -11,11 +10,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use fqtl_rs::engine::sgvb::{
-    composite_local_reparam_loss, local_reparam_loss, samples_local_reparam_loss, CompositeModel,
-    GaussianLikelihood, GaussianPrior, GaussianRegressionSgvb, NegativeBinomialLikelihood,
-    PoissonLikelihood, RegressionSgvb, SgvbParams, SusieVar, VariationalOutput,
-};
+use fqtl_rs::engine::sgvb::VariationalOutput;
+use fqtl_rs::regression::{fit_regression, CoefPrior, Likelihood, RegressionParams};
 
 //
 // Helper functions
@@ -90,80 +86,6 @@ fn load_names(path: &Option<PathBuf>) -> Result<Option<Vec<Box<str>>>> {
         }
         None => Ok(None),
     }
-}
-
-fn load_x_var(
-    path: &Option<PathBuf>,
-    n: usize,
-    dtype: DType,
-    device: &Device,
-    with_row_names: bool,
-) -> Result<Tensor> {
-    if let Some(ref p) = path {
-        info!("Loading X_var from {:?}", p);
-        let loaded = load_tensor(p, device, with_row_names)?;
-        info!("  X_var shape: {:?}", loaded.tensor.dims());
-        if loaded.tensor.dim(0)? != n {
-            anyhow::bail!("X_var must have same number of rows as X");
-        }
-        Ok(loaded.tensor)
-    } else {
-        info!("Using intercept-only for variance");
-        Ok(Tensor::ones((n, 1), dtype, device)?)
-    }
-}
-
-fn save_output<V: VariationalOutput>(
-    var: &V,
-    output: &str,
-    suffix: &str,
-    row_names: Option<&[Box<str>]>,
-    col_names: Option<&[Box<str>]>,
-) -> Result<()> {
-    let path = format!("{output}.{suffix}.parquet");
-    var.to_melted_parquet(&path, (row_names, None), (col_names, None))?;
-    info!("Saved {} to {}", suffix, path);
-    Ok(())
-}
-
-//
-// Generic training loop
-//
-
-fn train<L, P>(
-    iters: usize,
-    optimizer: &mut impl Optimizer,
-    loss_fn: L,
-    pip_fn: Option<P>,
-) -> Result<()>
-where
-    L: Fn() -> Result<Tensor>,
-    P: Fn() -> Result<String>,
-{
-    info!("Training for {} iterations", iters);
-    for i in 0..iters {
-        let loss = loss_fn()?;
-        optimizer.backward_step(&loss)?;
-
-        if i % 50 == 0 || i == iters - 1 {
-            let loss_val: f32 = loss.to_scalar()?;
-            let elbo_val = -loss_val;
-            match &pip_fn {
-                Some(f) => info!(
-                    "iter {:4}: loss = {:10.4}, ELBO = {:10.4}, PIPs: {}",
-                    i,
-                    loss_val,
-                    elbo_val,
-                    f()?
-                ),
-                None => info!(
-                    "iter {:4}: loss = {:10.4}, ELBO = {:10.4}",
-                    i, loss_val, elbo_val
-                ),
-            }
-        }
-    }
-    Ok(())
 }
 
 //
@@ -301,431 +223,31 @@ pub struct FitRegressionArgs {
     pub run: RunArgs,
 }
 
-//
-// Model runners
-//
-
-struct RegressionContext<'a> {
-    args: &'a FitRegressionArgs,
-    x: Tensor,
-    y: Tensor,
-    vb: VarBuilder<'a>,
-    varmap: &'a VarMap,
-    config: SgvbParams,
-    feature_names: Option<&'a [Box<str>]>,
-    output_names: Option<&'a [Box<str>]>,
+impl From<&LikelihoodType> for Likelihood {
+    fn from(l: &LikelihoodType) -> Self {
+        match l {
+            LikelihoodType::Gaussian => Likelihood::Gaussian,
+            LikelihoodType::Poisson => Likelihood::Poisson,
+            LikelihoodType::Negbin => Likelihood::Negbin,
+        }
+    }
 }
 
-fn run_gaussian_gaussian(ctx: RegressionContext) -> Result<()> {
-    let RegressionContext {
-        args,
-        x,
-        y,
-        vb,
-        varmap,
-        config,
-        feature_names,
-        output_names,
-    } = ctx;
-    let (n, p, k) = (x.dim(0)?, x.dim(1)?, y.dim(1)?);
-    let x_var = load_x_var(&args.x_var, n, DType::F32, x.device(), args.with_row_names)?;
-    let p_var = x_var.dim(1)?;
-
-    let model_mean = GaussianRegressionSgvb::new(
-        vb.pp("mean"),
-        x,
-        k,
-        GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-        config.clone(),
-    )?;
-    let model_var = GaussianRegressionSgvb::new(
-        vb.pp("var"),
-        x_var,
-        k,
-        GaussianPrior::new(vb.pp("prior_var"), 1.0)?,
-        config.clone(),
-    )?;
-    let composite = CompositeModel::new(vec![model_mean, model_var]);
-    let likelihood = GaussianLikelihood::new(y);
-
-    // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer =
-        fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.learning_rate)?;
-
-    info!("Mean module: {} features", p);
-    info!("Variance module: {} features", p_var);
-
-    train(
-        args.num_iterations,
-        &mut optimizer,
-        || {
-            Ok(composite_local_reparam_loss(
-                &composite,
-                &likelihood,
-                config.num_samples,
-                1.0,
-            )?)
-        },
-        None::<fn() -> Result<String>>,
-    )?;
-
-    info!(
-        "Mean coefficients shape: {:?}",
-        composite.modules[0].coef_mean()?.dims()
-    );
-    info!(
-        "Variance coefficients shape: {:?}",
-        composite.modules[1].coef_mean()?.dims()
-    );
-
-    save_output(
-        &composite.modules[0].variational,
-        &args.run.output,
-        "mean",
-        feature_names,
-        output_names,
-    )?;
-    save_output(
-        &composite.modules[1].variational,
-        &args.run.output,
-        "var",
-        None,
-        output_names,
-    )
-}
-
-fn run_gaussian_susie(ctx: RegressionContext) -> Result<()> {
-    let RegressionContext {
-        args,
-        x,
-        y,
-        vb,
-        varmap,
-        config,
-        feature_names,
-        output_names,
-    } = ctx;
-    let (n, p, k) = (x.dim(0)?, x.dim(1)?, y.dim(1)?);
-    let x_var = load_x_var(&args.x_var, n, DType::F32, x.device(), args.with_row_names)?;
-    let p_var = x_var.dim(1)?;
-
-    let susie = SusieVar::new(vb.pp("susie_mean"), args.num_components, p, k)?;
-    let model_mean = RegressionSgvb::from_variational(
-        susie,
-        x,
-        GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-        config.clone(),
-    )?;
-    let model_var = GaussianRegressionSgvb::new(
-        vb.pp("var"),
-        x_var,
-        k,
-        GaussianPrior::new(vb.pp("prior_var"), 1.0)?,
-        config.clone(),
-    )?;
-    let likelihood = GaussianLikelihood::new(y);
-
-    // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer =
-        fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.learning_rate)?;
-
-    info!(
-        "Mean module: {} features, Susie(L={})",
-        p, args.num_components
-    );
-    info!("Variance module: {} features, Gaussian", p_var);
-
-    train(
-        args.num_iterations,
-        &mut optimizer,
-        || {
-            let lr_samples = vec![
-                model_mean.forward(config.num_samples)?,
-                model_var.forward(config.num_samples)?,
-            ];
-            Ok(samples_local_reparam_loss(&lr_samples, &likelihood, 1.0)?)
-        },
-        None::<fn() -> Result<String>>,
-    )?;
-
-    info!(
-        "Mean coefficients shape: {:?}",
-        model_mean.coef_mean()?.dims()
-    );
-    info!(
-        "Variance coefficients shape: {:?}",
-        model_var.coef_mean()?.dims()
-    );
-
-    save_output(
-        &model_mean.variational,
-        &args.run.output,
-        "mean",
-        feature_names,
-        output_names,
-    )?;
-    save_output(
-        &model_var.variational,
-        &args.run.output,
-        "var",
-        None,
-        output_names,
-    )
-}
-
-fn run_poisson_gaussian(ctx: RegressionContext) -> Result<()> {
-    let RegressionContext {
-        args,
-        x,
-        y,
-        vb,
-        varmap,
-        config,
-        feature_names,
-        output_names,
-    } = ctx;
-    let k = y.dim(1)?;
-    let model = GaussianRegressionSgvb::new(
-        vb.pp("model"),
-        x,
-        k,
-        GaussianPrior::new(vb.pp("prior"), 1.0)?,
-        config.clone(),
-    )?;
-    let likelihood = PoissonLikelihood::new(y);
-
-    // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer =
-        fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.learning_rate)?;
-
-    train(
-        args.num_iterations,
-        &mut optimizer,
-        || {
-            Ok(local_reparam_loss(
-                &model,
-                &likelihood,
-                config.num_samples,
-                1.0,
-            )?)
-        },
-        None::<fn() -> Result<String>>,
-    )?;
-
-    info!("Coefficients shape: {:?}", model.coef_mean()?.dims());
-    save_output(
-        &model.variational,
-        &args.run.output,
-        "mean",
-        feature_names,
-        output_names,
-    )
-}
-
-fn run_poisson_susie(ctx: RegressionContext) -> Result<()> {
-    let RegressionContext {
-        args,
-        x,
-        y,
-        vb,
-        varmap,
-        config,
-        feature_names,
-        output_names,
-    } = ctx;
-    let (p, k) = (x.dim(1)?, y.dim(1)?);
-    let susie = SusieVar::new(vb.pp("susie"), args.num_components, p, k)?;
-    let model = RegressionSgvb::from_variational(
-        susie,
-        x,
-        GaussianPrior::new(vb.pp("prior"), 1.0)?,
-        config.clone(),
-    )?;
-    let likelihood = PoissonLikelihood::new(y);
-
-    // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer =
-        fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.learning_rate)?;
-
-    train(
-        args.num_iterations,
-        &mut optimizer,
-        || {
-            Ok(local_reparam_loss(
-                &model,
-                &likelihood,
-                config.num_samples,
-                1.0,
-            )?)
-        },
-        None::<fn() -> Result<String>>,
-    )?;
-
-    info!("Coefficients shape: {:?}", model.coef_mean()?.dims());
-    save_output(
-        &model.variational,
-        &args.run.output,
-        "mean",
-        feature_names,
-        output_names,
-    )
-}
-
-fn run_negbin_gaussian(ctx: RegressionContext) -> Result<()> {
-    let RegressionContext {
-        args,
-        x,
-        y,
-        vb,
-        varmap,
-        config,
-        feature_names,
-        output_names,
-    } = ctx;
-    let (n, p, k) = (x.dim(0)?, x.dim(1)?, y.dim(1)?);
-    let x_var = load_x_var(&args.x_var, n, DType::F32, x.device(), args.with_row_names)?;
-    let p_var = x_var.dim(1)?;
-
-    let model_mean = GaussianRegressionSgvb::new(
-        vb.pp("mean"),
-        x,
-        k,
-        GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-        config.clone(),
-    )?;
-    let model_disp = GaussianRegressionSgvb::new(
-        vb.pp("disp"),
-        x_var,
-        k,
-        GaussianPrior::new(vb.pp("prior_disp"), 1.0)?,
-        config.clone(),
-    )?;
-    let composite = CompositeModel::new(vec![model_mean, model_disp]);
-    let likelihood = NegativeBinomialLikelihood::new(y);
-
-    // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer =
-        fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.learning_rate)?;
-
-    info!("Mean module: {} features", p);
-    info!("Dispersion module: {} features", p_var);
-
-    train(
-        args.num_iterations,
-        &mut optimizer,
-        || {
-            Ok(composite_local_reparam_loss(
-                &composite,
-                &likelihood,
-                config.num_samples,
-                1.0,
-            )?)
-        },
-        None::<fn() -> Result<String>>,
-    )?;
-
-    info!(
-        "Mean coefficients shape: {:?}",
-        composite.modules[0].coef_mean()?.dims()
-    );
-    info!(
-        "Dispersion coefficients shape: {:?}",
-        composite.modules[1].coef_mean()?.dims()
-    );
-
-    save_output(
-        &composite.modules[0].variational,
-        &args.run.output,
-        "mean",
-        feature_names,
-        output_names,
-    )?;
-    save_output(
-        &composite.modules[1].variational,
-        &args.run.output,
-        "disp",
-        None,
-        output_names,
-    )
-}
-
-fn run_negbin_susie(ctx: RegressionContext) -> Result<()> {
-    let RegressionContext {
-        args,
-        x,
-        y,
-        vb,
-        varmap,
-        config,
-        feature_names,
-        output_names,
-    } = ctx;
-    let (n, p, k) = (x.dim(0)?, x.dim(1)?, y.dim(1)?);
-    let x_var = load_x_var(&args.x_var, n, DType::F32, x.device(), args.with_row_names)?;
-    let p_var = x_var.dim(1)?;
-
-    let susie = SusieVar::new(vb.pp("susie_mean"), args.num_components, p, k)?;
-    let model_mean = RegressionSgvb::from_variational(
-        susie,
-        x,
-        GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-        config.clone(),
-    )?;
-    let model_disp = GaussianRegressionSgvb::new(
-        vb.pp("disp"),
-        x_var,
-        k,
-        GaussianPrior::new(vb.pp("prior_disp"), 1.0)?,
-        config.clone(),
-    )?;
-    let likelihood = NegativeBinomialLikelihood::new(y);
-
-    // Create optimizer AFTER models are created so varmap contains all variables
-    let mut optimizer =
-        fqtl_rs::engine::candle_nn::AdamW::new_lr(varmap.all_vars(), args.learning_rate)?;
-
-    info!(
-        "Mean module: {} features, Susie(L={})",
-        p, args.num_components
-    );
-    info!("Dispersion module: {} features, Gaussian", p_var);
-
-    train(
-        args.num_iterations,
-        &mut optimizer,
-        || {
-            let lr_samples = vec![
-                model_mean.forward(config.num_samples)?,
-                model_disp.forward(config.num_samples)?,
-            ];
-            Ok(samples_local_reparam_loss(&lr_samples, &likelihood, 1.0)?)
-        },
-        None::<fn() -> Result<String>>,
-    )?;
-
-    info!(
-        "Mean coefficients shape: {:?}",
-        model_mean.coef_mean()?.dims()
-    );
-    info!(
-        "Dispersion coefficients shape: {:?}",
-        model_disp.coef_mean()?.dims()
-    );
-
-    save_output(
-        &model_mean.variational,
-        &args.run.output,
-        "mean",
-        feature_names,
-        output_names,
-    )?;
-    save_output(
-        &model_disp.variational,
-        &args.run.output,
-        "disp",
-        None,
-        output_names,
-    )
+impl FitRegressionArgs {
+    fn params(&self) -> RegressionParams {
+        RegressionParams {
+            likelihood: (&self.likelihood).into(),
+            coef_prior: match self.model {
+                VariationalType::Gaussian => CoefPrior::Gaussian,
+                VariationalType::Susie => CoefPrior::Susie {
+                    num_components: self.num_components,
+                },
+            },
+            num_iterations: self.num_iterations,
+            learning_rate: self.learning_rate,
+            num_mc_samples: self.num_mc_samples,
+        }
+    }
 }
 
 //
@@ -759,6 +281,19 @@ pub fn run(args: &FitRegressionArgs) -> Result<serde_json::Value> {
         anyhow::bail!("X and Y must have same number of rows");
     }
 
+    let x_var = match &args.x_var {
+        Some(path) => {
+            info!("Loading X_var from {:?}", path);
+            let loaded = load_tensor(path, &device, args.with_row_names)?;
+            info!("  X_var shape: {:?}", loaded.tensor.dims());
+            if loaded.tensor.dim(0)? != x_loaded.tensor.dim(0)? {
+                anyhow::bail!("X_var must have same number of rows as X");
+            }
+            Some(loaded.tensor)
+        }
+        None => None,
+    };
+
     // Use column names from parquet if available, otherwise fall back to CLI args
     let feature_names = load_names(&args.feature_names)?.or(x_loaded.col_names);
     let output_names = load_names(&args.output_names)?.or(y_loaded.col_names);
@@ -771,53 +306,26 @@ pub fn run(args: &FitRegressionArgs) -> Result<serde_json::Value> {
         "num_outputs": y.dim(1)?,
     });
 
-    let varmap = VarMap::new();
-    let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-    let config = SgvbParams::new(args.num_mc_samples);
-
     info!(
-        "Likelihood: {}",
-        match args.likelihood {
-            LikelihoodType::Gaussian => "Gaussian",
-            LikelihoodType::Poisson => "Poisson",
-            LikelihoodType::Negbin => "Negative Binomial",
-        }
+        "Likelihood: {:?}, coefficients: {:?}",
+        args.likelihood, args.model
     );
-    info!(
-        "Variational: {}",
-        match args.model {
-            VariationalType::Gaussian => "Gaussian".to_string(),
-            VariationalType::Susie => format!("Susie(L={})", args.num_components),
-        }
-    );
+    let params = args.params();
+    let fit = fit_regression(x, y, x_var, &params)?;
 
-    let feat_ref = feature_names.as_deref();
-    let out_ref = output_names.as_deref();
-
-    let mk_ctx = |x, y, vb| RegressionContext {
-        args,
-        x,
-        y,
-        vb,
-        varmap: &varmap,
-        config: config.clone(),
-        feature_names: feat_ref,
-        output_names: out_ref,
-    };
-
-    match (&args.likelihood, &args.model) {
-        (LikelihoodType::Gaussian, VariationalType::Gaussian) => {
-            run_gaussian_gaussian(mk_ctx(x, y, vb))
-        }
-        (LikelihoodType::Gaussian, VariationalType::Susie) => run_gaussian_susie(mk_ctx(x, y, vb)),
-        (LikelihoodType::Poisson, VariationalType::Gaussian) => {
-            run_poisson_gaussian(mk_ctx(x, y, vb))
-        }
-        (LikelihoodType::Poisson, VariationalType::Susie) => run_poisson_susie(mk_ctx(x, y, vb)),
-        (LikelihoodType::Negbin, VariationalType::Gaussian) => {
-            run_negbin_gaussian(mk_ctx(x, y, vb))
-        }
-        (LikelihoodType::Negbin, VariationalType::Susie) => run_negbin_susie(mk_ctx(x, y, vb)),
-    }?;
+    let out = &args.run.output;
+    let path = format!("{out}.mean.parquet");
+    fit.mean
+        .write_parquet(&path, feature_names.as_deref(), output_names.as_deref())?;
+    info!("Saved mean to {path}");
+    if let (Some(scale), Some(name)) = (&fit.scale, params.likelihood.scale_name()) {
+        let path = format!("{out}.{name}.parquet");
+        scale.variational.to_melted_parquet(
+            &path,
+            (None, None),
+            (output_names.as_deref(), None),
+        )?;
+        info!("Saved {name} to {path}");
+    }
     Ok(summary)
 }
