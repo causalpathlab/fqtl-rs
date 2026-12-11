@@ -21,7 +21,7 @@ use serde::Serialize;
 
 use super::common::{
     at_least, block_costs, positive, skipped_json, within, GeneArgs, GenotypeArgs, LdBlockArgs,
-    PhenotypeArgs, RunArgs, SeedArgs, ShardArgs,
+    MissingCallArgs, PhenotypeArgs, RunArgs, SeedArgs, ShardArgs,
 };
 use std::ops::Bound::Excluded;
 
@@ -59,6 +59,10 @@ pub struct FitNattoArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub ld: LdBlockArgs,
+
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub missing: MissingCallArgs,
 
     #[command(flatten)]
     #[serde(flatten)]
@@ -222,7 +226,8 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     args.run.init()?;
 
     // ── data ────────────────────────────────────────────────────────────
-    // missing calls stay missing: left out of their own variant's fits
+    // missing calls stay missing (unless --impute-missing): each is left out
+    // of its own variant's fits
     let mut geno = read_genotypes(&GenotypeInputParams {
         impute_missing: false,
         ..GenotypeInputParams::from(&args.genotypes)
@@ -288,12 +293,14 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
         estimator: args.estimator.into(),
         ..NattoParams::default()
     };
+    let selected = args
+        .shard
+        .blocks(&block_costs(&blocks, &assigned.per_block));
+    args.missing
+        .apply(&mut geno, &blocks, &assigned.per_block, &selected)?;
     let mut fits: Vec<TraitFit> = Vec::new();
     let mut n_rounded = 0usize;
-    for b in args
-        .shard
-        .blocks(&block_costs(&blocks, &assigned.per_block))
-    {
+    for b in selected {
         let (block, traits) = (&blocks[b], &assigned.per_block[b]);
         if traits.is_empty() {
             continue;

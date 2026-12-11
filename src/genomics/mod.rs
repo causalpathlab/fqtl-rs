@@ -2,3 +2,4 @@
 pub mod alleles;
 pub mod annotations;
 pub mod coordinates;
+pub mod impute;
