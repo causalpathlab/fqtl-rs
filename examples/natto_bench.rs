@@ -1,10 +1,12 @@
 //! Benchmark: NATTO vs IBSS SuSiE under confounding. Writes a long TSV of
 //! per-variant PIPs, with NATTO's round-1 z (NaN for SuSiE).
-//! Usage: cargo run --release --example natto_bench -- OUT.tsv [REPS] [w|noise]
+//! Usage: cargo run --release --example natto_bench -- OUT.tsv [REPS] [w|noise|estimator]
+//!
+//! Suite `estimator` compares NATTO's AIPW and Hájek contrasts.
 
 use fqtl_rs::engine::candle_core::{Device, Tensor};
 use fqtl_rs::linalg::traits::MatOps;
-use fqtl_rs::natto::{compute_genotype_pcs, fit_natto, NattoParams};
+use fqtl_rs::natto::{compute_genotype_pcs, fit_natto, Estimator, NattoParams};
 use fqtl_rs::simulation::dosage_confounded::{
     simulate_dosage_confounded, DosageSimParams, NoiseModel,
 };
@@ -48,7 +50,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out = args.get(1).expect("output tsv");
     let reps: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
-    // "w" (default): source of W; "noise": non-Gaussian outcome noise
+    // "w" (default): source of W; "noise": non-Gaussian outcome noise;
+    // "estimator": AIPW vs Hájek
     let suite = args.get(3).map_or("w", String::as_str);
     let mut f = std::fs::File::create(out).unwrap();
     writeln!(f, "scenario\trep\tmethod\tvariant\tcausal\tmode\tpip\tz1").unwrap();
@@ -75,6 +78,23 @@ fn main() {
             ]
         })
         .collect(),
+        "estimator" => vec![
+            ("no confounding".into(), 0.0, 0.0, 0.7, NoiseModel::Gaussian),
+            (
+                "ancestry -> G and Y".into(),
+                0.15,
+                0.25,
+                0.7,
+                NoiseModel::Gaussian,
+            ),
+            (
+                "ancestry -> G and Y, strong".into(),
+                0.15,
+                0.5,
+                0.7,
+                NoiseModel::Gaussian,
+            ),
+        ],
         _ => vec![
             ("no confounding".into(), 0.0, 0.0, 0.7, NoiseModel::Gaussian),
             (
@@ -126,23 +146,36 @@ fn main() {
                 (res.pip, z1)
             };
             let susie = |pip: Vec<f64>| (pip, vec![f64::NAN; p]);
-            let methods: Vec<(&str, Fit)> = vec![
-                ("NATTO | true W", run(&sim.covar, &np)),
-                ("NATTO | true W | backfit", run(&sim.covar, &bf)),
-                ("NATTO | 5 PCs", run(&pcs, &np)),
-                ("NATTO | 5 PCs | backfit", run(&pcs, &bf)),
-                ("NATTO | empty W", run(&empty, &np)),
-                ("NATTO | empty W | backfit", run(&empty, &bf)),
-                ("SuSiE | empty W", susie(susie_pip(&g, &sim.y))),
-                (
-                    "SuSiE | true W",
-                    susie(susie_pip(&g, &residualize(&sim.y, &sim.covar))),
-                ),
-                (
-                    "SuSiE | 5 PCs",
-                    susie(susie_pip(&g, &residualize(&sim.y, &pcs))),
-                ),
-            ];
+            let hajek = NattoParams {
+                estimator: Estimator::Hajek,
+                ..np.clone()
+            };
+            let methods: Vec<(&str, Fit)> = if suite == "estimator" {
+                vec![
+                    ("NATTO AIPW | true W", run(&sim.covar, &np)),
+                    ("NATTO Hajek | true W", run(&sim.covar, &hajek)),
+                    ("NATTO AIPW | 5 PCs", run(&pcs, &np)),
+                    ("NATTO Hajek | 5 PCs", run(&pcs, &hajek)),
+                ]
+            } else {
+                vec![
+                    ("NATTO | true W", run(&sim.covar, &np)),
+                    ("NATTO | true W | backfit", run(&sim.covar, &bf)),
+                    ("NATTO | 5 PCs", run(&pcs, &np)),
+                    ("NATTO | 5 PCs | backfit", run(&pcs, &bf)),
+                    ("NATTO | empty W", run(&empty, &np)),
+                    ("NATTO | empty W | backfit", run(&empty, &bf)),
+                    ("SuSiE | empty W", susie(susie_pip(&g, &sim.y))),
+                    (
+                        "SuSiE | true W",
+                        susie(susie_pip(&g, &residualize(&sim.y, &sim.covar))),
+                    ),
+                    (
+                        "SuSiE | 5 PCs",
+                        susie(susie_pip(&g, &residualize(&sim.y, &pcs))),
+                    ),
+                ]
+            };
             for (m, (pip, z1)) in methods {
                 for (j, v) in pip.iter().enumerate().take(p) {
                     let c = sim.causal.iter().position(|&k| k == j);
