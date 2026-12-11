@@ -6,6 +6,10 @@
 //! arm regressions `mu_a(W) = E[Y | A = a, W]` are correct. With any constant
 //! `mu_a` it is exactly the Hájek contrast, which by Proposition 1 of the
 //! chickpea paper is unbiased whenever the propensity is correct.
+//!
+//! NATTO passes one expected outcome shared by both arms (`mu_1 = mu_0 = m`),
+//! so its double robustness covers the null test only: the effect itself is
+//! consistent only if the propensity is correct.
 
 /// Effect estimate of one binary exposure with its influence function.
 #[derive(Debug, Clone)]

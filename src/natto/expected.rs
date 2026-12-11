@@ -151,15 +151,15 @@ impl<'a> KernelRidge<'a> {
         rows: &[usize],
         folds: &'a Folds,
         y: &[f64],
-    ) -> Vec<f64> {
+    ) -> Option<Vec<f64>> {
         let shift = mean_at(y, rows);
         let (fit, sums) = Self::build(features, rows, folds, Some((y, shift)));
         fit.predict_from(sums, shift)
     }
 
     /// Out-of-fold predictions of `y` (n values, read at the fitted rows only)
-    /// for every sample; NaN for a fold with no training sample.
-    pub fn predict(&self, y: &[f64]) -> Vec<f64> {
+    /// for every sample; `None` when some fold has no training sample.
+    pub fn predict(&self, y: &[f64]) -> Option<Vec<f64>> {
         let held: Vec<usize> = self
             .folds
             .iter()
@@ -265,14 +265,17 @@ impl<'a> KernelRidge<'a> {
 
     /// Predictions for every sample from each fold's outcome sums (shifted by
     /// `shift`, against cancellation).
-    fn predict_from(&self, sums: Vec<OutcomeSums>, shift: f64) -> Vec<f64> {
+    fn predict_from(&self, sums: Vec<OutcomeSums>, shift: f64) -> Option<Vec<f64>> {
+        if self.folds.iter().any(|f| f.m == 0) {
+            return None;
+        }
         let mut out = vec![f64::NAN; self.features.z.nrows()];
         let fits: Vec<(&[usize], DVector<f64>)> = self
             .projections(sums, shift)
             .into_par_iter()
             .zip(&self.folds)
-            .filter_map(|(proj, fold)| {
-                let proj = proj?;
+            .map(|(proj, fold)| {
+                let proj = proj.expect("training samples");
                 let lambda = TAUS
                     .iter()
                     .map(|tau| tau * fold.m as f64)
@@ -291,7 +294,7 @@ impl<'a> KernelRidge<'a> {
                         .zip(f.iter())
                         .for_each(|(o, v)| *o = offset + v);
                 }
-                Some((fold.test, fit))
+                (fold.test, fit)
             })
             .collect();
         for (test, fit) in fits {
@@ -299,7 +302,7 @@ impl<'a> KernelRidge<'a> {
                 out[i] = v;
             }
         }
-        out
+        Some(out)
     }
 
     /// Each fold's centered training outcome projected on the eigenvectors of
@@ -469,7 +472,9 @@ mod tests {
             .collect();
         let feats = Features::new(x.clone(), 3);
         let rows: Vec<usize> = (0..n).collect();
-        let pred = KernelRidge::new(&feats, &rows, &folds(n, 5)).predict(&y);
+        let pred = KernelRidge::new(&feats, &rows, &folds(n, 5))
+            .predict(&y)
+            .unwrap();
         let r = corr(&pred, &f);
         assert!(r > 0.95, "corr with the true mean {r}");
         // a linear fit cannot: sin(2x) and x^2 are nearly orthogonal to x
@@ -487,14 +492,14 @@ mod tests {
         // fitted on the even samples only
         let rows: Vec<usize> = (0..n).step_by(2).collect();
         let fit = KernelRidge::new(&feats, &rows, &fo);
-        let base = fit.predict(&y);
+        let base = fit.predict(&y).unwrap();
         assert!(base.iter().all(|v| v.is_finite()), "every sample predicted");
 
         // a fitted sample's own value does not move its prediction
         let i = 4;
         let mut y2 = y.clone();
         y2[i] += 100.0;
-        let moved = fit.predict(&y2);
+        let moved = fit.predict(&y2).unwrap();
         // it cancels out of the sums it enters, up to rounding
         assert!(
             (moved[i] - base[i]).abs() < 1e-12,
@@ -507,7 +512,7 @@ mod tests {
         // an unfitted sample's value moves nothing
         let mut y3 = y.clone();
         y3[5] = f64::NAN;
-        assert_eq!(fit.predict(&y3), base);
+        assert_eq!(fit.predict(&y3).unwrap(), base);
     }
 
     #[test]
@@ -518,7 +523,7 @@ mod tests {
         let feats = Features::new(x.clone(), 1);
         let fo = folds(n, 2);
         let rows: Vec<usize> = (0..n).collect();
-        let pred = KernelRidge::new(&feats, &rows, &fo).predict(&y);
+        let pred = KernelRidge::new(&feats, &rows, &fo).predict(&y).unwrap();
         for (k, test) in fo.test.iter().enumerate() {
             let tr = &fo.train[k];
             let mean = tr.iter().map(|&i| y[i]).sum::<f64>() / tr.len() as f64;
@@ -529,6 +534,19 @@ mod tests {
     }
 
     #[test]
+    fn a_fold_without_training_samples_gives_no_prediction() {
+        let n = 200;
+        let x = inputs(n, 2, 4);
+        let y = truth(&x);
+        let feats = Features::new(x, 4);
+        let fo = folds(n, 5);
+        // every fitted row held out by fold 0: fold 0 has nothing to train on
+        let rows = fo.test[0].clone();
+        assert!(KernelRidge::fit_predict(&feats, &rows, &fo, &y).is_none());
+        assert!(KernelRidge::new(&feats, &rows, &fo).predict(&y).is_none());
+    }
+
+    #[test]
     fn one_pass_fit_predict_equals_fit_then_predict() {
         let n = 300;
         let x = inputs(n, 2, 8);
@@ -536,8 +554,8 @@ mod tests {
         let feats = Features::new(x, 9);
         let fo = folds(n, 3);
         let rows: Vec<usize> = (0..n).filter(|i| i % 4 != 0).collect();
-        let a = KernelRidge::new(&feats, &rows, &fo).predict(&y);
-        let b = KernelRidge::fit_predict(&feats, &rows, &fo, &y);
+        let a = KernelRidge::new(&feats, &rows, &fo).predict(&y).unwrap();
+        let b = KernelRidge::fit_predict(&feats, &rows, &fo, &y).unwrap();
         for (u, v) in a.iter().zip(&b) {
             assert!((u - v).abs() < 1e-12, "{u} vs {v}");
         }

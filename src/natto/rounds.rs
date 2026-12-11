@@ -40,7 +40,7 @@ use rand::SeedableRng;
 use rayon::prelude::*;
 use statrs::distribution::{ContinuousCDF, Normal};
 use std::borrow::Cow;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// Number of cut points of a 0/1/2 dosage.
 pub const NUM_CUTS: usize = 2;
@@ -585,6 +585,11 @@ impl Ctx<'_> {
         let shared_mu = (self.shared.params.estimator == Estimator::Aipw).then(|| {
             let rows = self.out.rows_without(&inp.undetermined);
             let m = self.shared_expected(inp, &rows, None);
+            if m.is_none() {
+                self.log(format_args!(
+                    "a fold has no observed sample to train the expected outcome: Hájek contrasts"
+                ));
+            }
             let own = (0..p).filter(|&j| !inp.own_term_negligible(j)).count();
             debug!("{own} of {p} variants fit their own expected outcome");
             (rows, m)
@@ -596,10 +601,10 @@ impl Ctx<'_> {
                 let own;
                 let m: Option<&[f64]> = match &shared_mu {
                     None => None,
-                    Some((_, m)) if inp.own_term_negligible(j) => Some(m),
+                    Some((_, m)) if inp.own_term_negligible(j) => m.as_deref(),
                     Some((rows, _)) => {
                         own = self.shared_expected(inp, rows, Some(j));
-                        Some(&own)
+                        own.as_deref()
                     }
                 };
                 self.out.fit(&ex.arms, &ex.props, &ex.left_out, m)
@@ -639,8 +644,14 @@ impl Ctx<'_> {
     }
 
     /// The expected outcome shared by both arms, on `W` and the etas (without
-    /// variant `j`'s own term, if given), fitted to the samples `rows`.
-    fn shared_expected(&self, inp: &RoundInputs, rows: &[usize], j: Option<usize>) -> Vec<f64> {
+    /// variant `j`'s own term, if given), fitted to the samples `rows`; `None`
+    /// (the Hájek contrast) when some fold has none of them to train on.
+    fn shared_expected(
+        &self,
+        inp: &RoundInputs,
+        rows: &[usize],
+        j: Option<usize>,
+    ) -> Option<Vec<f64>> {
         let sh = self.shared;
         let features = inp.features(sh, j);
         KernelRidge::fit_predict(&features, rows, sh.base.folds(), &self.out.y_all)
@@ -756,18 +767,14 @@ fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<Sta
         let features = shared.features(&[], &[]);
         let folds = shared.base.folds();
         // one fit for every fully observed trait
-        let complete = OnceLock::new();
+        let complete = outs.iter().any(|o| o.obs.is_none()).then(|| {
+            let all: Vec<usize> = (0..shared.g.nrows()).collect();
+            KernelRidge::new(&features, &all, folds)
+        });
         outs.par_iter()
-            .map(|o| {
-                Some(match &o.obs {
-                    None => complete
-                        .get_or_init(|| {
-                            let all: Vec<usize> = (0..shared.g.nrows()).collect();
-                            KernelRidge::new(&features, &all, folds)
-                        })
-                        .predict(&o.y_all),
-                    Some(obs) => KernelRidge::fit_predict(&features, obs, folds, &o.y_all),
-                })
+            .map(|o| match &o.obs {
+                None => complete.as_ref().expect("fitted").predict(&o.y_all),
+                Some(obs) => KernelRidge::fit_predict(&features, obs, folds, &o.y_all),
             })
             .collect()
     } else {
@@ -1260,7 +1267,9 @@ mod tests {
         let prm = params();
         let shared = Shared::new(&g, &w, &prm);
         let all: Vec<usize> = (0..y0.len()).collect();
-        let m = KernelRidge::new(&rff_on_w(&w), &all, shared.base.folds()).predict(&y0);
+        let m = KernelRidge::new(&rff_on_w(&w), &all, shared.base.folds())
+            .predict(&y0)
+            .unwrap();
         for j in [0, 3, 7] {
             let arms = shared.arms(j, &[]);
             let props = shared.propensities(&arms, None, &shared.base, &[]);
@@ -1308,7 +1317,7 @@ mod tests {
         let shared = Shared::new(&g, &w, &prm);
         let y_all: Vec<f64> = y.column(2).iter().copied().collect();
         let obs: Vec<usize> = (0..y_all.len()).filter(|&i| !y_all[i].is_nan()).collect();
-        let m = KernelRidge::fit_predict(&rff_on_w(&w), &obs, shared.base.folds(), &y_all);
+        let m = KernelRidge::fit_predict(&rff_on_w(&w), &obs, shared.base.folds(), &y_all).unwrap();
         let at = |v: &[f64]| -> Vec<f64> { obs.iter().map(|&i| v[i]).collect() };
         let (y_obs, m_obs) = (at(&y_all), at(&m));
         for j in [0, 3] {
@@ -1323,6 +1332,25 @@ mod tests {
                 assert_eq!(first.theta_cut[c][j], want.theta, "variant {j} cut {c}");
             }
         }
+    }
+
+    #[test]
+    fn aipw_falls_back_to_hajek_when_a_fold_has_no_observed_training_sample() {
+        let (mut y, g, w) = three_traits(600, 20);
+        let prm = params();
+        let test0 = Shared::new(&g, &w, &prm).base.folds().test[0].clone();
+        // trait 0 observed only in fold 0's held-out samples
+        for i in 0..g.nrows() {
+            if !test0.contains(&i) {
+                y[(i, 0)] = f64::NAN;
+            }
+        }
+        let aipw = fit_natto_traits(&y, &g, &w, &prm).unwrap();
+        let hajek = fit_natto_traits(&y, &g, &w, &hajek()).unwrap();
+        let (a, h) = (aipw[0].as_ref().unwrap(), hajek[0].as_ref().unwrap());
+        assert!(a.first().theta.iter().all(|t| t.is_finite()));
+        assert_eq!(a.first().theta, h.first().theta);
+        assert_eq!(a.first().se, h.first().se);
     }
 
     /// The expected outcome's features on `W` alone, written out.
