@@ -10,10 +10,11 @@ use log::{info, warn};
 use nalgebra::DMatrix;
 use serde::Serialize;
 
-use fqtl_rs::summary_stats::pipeline::{
-    filter_individuals, fit_blocks_with, read_genotypes, report_top_hits, select_ld_blocks,
-    write_fine_mapping, BlockFitResult, BlockTraitFit, GenotypeInputParams,
-};
+use fqtl_rs::finemap::blocks::fit_blocks_with;
+use fqtl_rs::finemap::output::{report_top_hits, write_fine_mapping};
+use fqtl_rs::finemap::result::{BlockFitResult, BlockTraitFit};
+use fqtl_rs::io::genotype::{filter_individuals, read_genotypes, GenotypeInputParams};
+use fqtl_rs::summary_stats::ld_block::select_ld_blocks;
 use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::susie::ibss::IbssParams;
 use fqtl_rs::susie::individual::{block_marginal_z, fit_block_susie, unusable_traits};

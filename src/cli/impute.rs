@@ -7,8 +7,9 @@ use clap::Args;
 use log::{info, warn};
 use serde::Serialize;
 
+use fqtl_rs::io::genotype::{read_genotypes, GenotypeInputParams};
 use fqtl_rs::io::plink::write_plink;
-use fqtl_rs::summary_stats::pipeline::{read_genotypes, select_ld_blocks, GenotypeInputParams};
+use fqtl_rs::summary_stats::ld_block::select_ld_blocks;
 
 use super::common::{GenotypeArgs, LdBlockArgs, LdImputeArgs, RunArgs, SeedArgs};
 

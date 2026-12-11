@@ -11,14 +11,18 @@ use serde::Serialize;
 
 use fqtl_rs::linalg::dmatrix::subset_columns;
 
-use fqtl_rs::summary_stats::pipeline::{
-    block_genotypes, compute_block_prior_var, fit_blocks, observed_traits, read_sumstat_input,
-    run_blocks, write_sumstat_output, RssParams, RssRunParams, SumstatInput, SumstatInputParams,
-};
+use fqtl_rs::finemap::blocks::fit_blocks;
+use fqtl_rs::finemap::result::observed_traits;
+use fqtl_rs::finemap::result::BlockFitResult;
+use fqtl_rs::summary_stats::input::{read_sumstat_input, SumstatInput, SumstatInputParams};
+use fqtl_rs::summary_stats::ld_block::block_genotypes;
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
 use fqtl_rs::summary_stats::rss::RssSvd;
 use fqtl_rs::susie::ibss::IbssParams;
-use fqtl_rs::susie::{fit_block_ibss, BlockFitResult, IbssRss, McmcFitParams, McmcSampler};
+use fqtl_rs::susie::rss::{
+    compute_block_prior_var, run_blocks, write_sumstat_output, RssParams, RssRunParams,
+};
+use fqtl_rs::susie::{fit_block_ibss, IbssRss, McmcFitParams, McmcSampler};
 
 use super::common::{
     at_least, non_negative, positive, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, RunArgs,

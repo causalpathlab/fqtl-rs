@@ -14,10 +14,9 @@ pub mod prs;
 pub mod rss;
 
 // The per-block result and RSS settings these fitters take and return.
-pub use crate::summary_stats::pipeline::{BlockFitResult, RssParams};
 pub use mcmc::{McmcFitParams, McmcSampler};
 pub use prs::fit_block_ibss;
-pub use rss::IbssRss;
+pub use rss::{IbssRss, RssParams};
 
 use crate::stats::credible_set::is_pure;
 use crate::stats::CredibleSet;

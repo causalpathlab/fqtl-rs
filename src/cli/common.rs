@@ -3,15 +3,15 @@
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::engine::candle_core::Device;
+use fqtl_rs::finemap::blocks::compute_block_shards;
 use fqtl_rs::genomics::annotations::read_gene_annotations;
 use fqtl_rs::genomics::impute::{impute_ld_blocks, ImputeCounts, LdImputeParams};
+use fqtl_rs::io::genotype::GenotypeInputParams;
 use fqtl_rs::io::genotype::GenotypeMatrix;
 use fqtl_rs::io::results::{resolve_chromosome_path, CHROMOSOME_PLACEHOLDER};
 use fqtl_rs::io::text::{open_buf_writer, read_lines_of_words, read_lines_of_words_delim};
 use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
-use fqtl_rs::summary_stats::pipeline::{
-    compute_block_shards, GenotypeInputParams, LdBlockInputParams,
-};
+use fqtl_rs::summary_stats::ld_block::LdBlockInputParams;
 use fqtl_rs::summary_stats::{assign_traits, LdBlock, LdBlockParams, TraitAssignment};
 use log::{info, warn};
 use nalgebra::{DMatrix, DVector};

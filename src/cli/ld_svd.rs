@@ -7,9 +7,10 @@ use clap::Args;
 use log::info;
 use serde::Serialize;
 
+use fqtl_rs::io::genotype::{read_genotypes, GenotypeInputParams};
 use fqtl_rs::io::results::output_path;
+use fqtl_rs::summary_stats::ld_block::select_ld_blocks;
 use fqtl_rs::summary_stats::ld_svd::{compute_ld_svd, write_ld_svd, LD_SVD_FILE};
-use fqtl_rs::summary_stats::pipeline::{read_genotypes, select_ld_blocks, GenotypeInputParams};
 
 use super::common::{at_least, GenotypeArgs, LdBlockArgs, RunArgs, SeedArgs, ShardArgs};
 

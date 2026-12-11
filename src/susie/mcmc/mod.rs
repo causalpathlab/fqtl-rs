@@ -2,9 +2,10 @@
 
 pub mod gibbs;
 
-use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
+use crate::finemap::result::BlockFitResult;
 use crate::summary_stats::rss::RssEigenBasis;
 use crate::susie::rss::fit_rss_groups;
+use crate::susie::rss::{RssBlockFitter, RssParams};
 use crate::susie::susie_credible_sets;
 use anyhow::Result;
 use gibbs::{fit_susie_gibbs, GibbsParams, GibbsSample};

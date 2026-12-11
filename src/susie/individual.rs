@@ -7,9 +7,9 @@
 //! ancestry-informative one) pick up the covariate's effect.
 
 use crate::engine::candle_core::Device;
+use crate::finemap::result::{BlockFitResult, ElboMean};
 use crate::linalg::traits::ConvertMatOps;
 use crate::stats::mean_sd_sample;
-use crate::summary_stats::pipeline::{BlockFitResult, ElboMean};
 use crate::summary_stats::rss::{observed_groups, ObservedGroup};
 use crate::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
 use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams};

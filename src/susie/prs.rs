@@ -2,8 +2,8 @@
 //! every trait of an LD block at once and returns a `BlockFitResult`.
 
 use crate::engine::candle_core::Device;
+use crate::finemap::result::BlockFitResult;
 use crate::linalg::traits::ConvertMatOps;
-use crate::summary_stats::pipeline::BlockFitResult;
 use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams, IbssResult};
 use crate::susie::susie_credible_sets;
 use anyhow::Result;
