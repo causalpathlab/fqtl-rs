@@ -182,7 +182,7 @@ pub struct FitNattoArgs {
 
     #[arg(
         long,
-        default_value_t = 0,
+        default_value_t = NattoParams::default().backfit_sweeps,
         help_heading = "NATTO",
         help = "Backfitting sweeps after the forward rounds (0 = off); stops early when credible sets settle"
     )]

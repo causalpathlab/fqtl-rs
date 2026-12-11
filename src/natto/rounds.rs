@@ -105,7 +105,9 @@ pub struct NattoParams {
     /// about 1e-3 with the f32 Hessian.
     pub propensity_tol: f64,
     pub seed: u64,
-    /// Backfitting sweeps after the forward rounds (0 = off, Algorithm 1).
+    /// Backfitting sweeps after the forward rounds (default 5, stopping early
+    /// once no credible set changes; 0 = off, Algorithm 1's forward rounds
+    /// only).
     pub backfit_sweeps: usize,
     pub estimator: Estimator,
 }
@@ -127,7 +129,7 @@ impl Default for NattoParams {
             propensity_max_iter: logit.max_iter,
             propensity_tol: logit.tol,
             seed: 42,
-            backfit_sweeps: 0,
+            backfit_sweeps: 5,
             estimator: Estimator::default(),
         }
     }
