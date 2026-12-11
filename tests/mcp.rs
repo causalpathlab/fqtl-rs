@@ -58,13 +58,22 @@ fn simulate_fit_and_read_results_over_mcp() {
         "run",
         json!({"command": "fit-natto", "flags": {
         "bed-prefix": p("sim"), "pheno": p("sim.pheno.tsv"), "covar": p("sim.covar.tsv"),
-        "output": p("natto")}}),
+        // the protocol, not NATTO, is under test: forward rounds only
+        "backfit-sweeps": 0, "output": p("natto")}}),
     );
     assert!(
         ["running", "succeeded"].contains(&fit["state"].as_str().unwrap()),
         "{fit}"
     );
-    let done = client.tool("job_wait", json!({"job": fit["job"], "timeout_secs": 120}));
+    // a wait returns after at most 120 s: wait again while it runs (a slow
+    // debug build on CI)
+    let mut done = client.tool("job_wait", json!({"job": fit["job"], "timeout_secs": 120}));
+    for _ in 0..5 {
+        if done["state"] != "running" {
+            break;
+        }
+        done = client.tool("job_wait", json!({"job": fit["job"], "timeout_secs": 120}));
+    }
     assert_eq!(done["state"], "succeeded", "{done}");
     assert!(std::fs::read_to_string(p("natto.cmd.sh"))
         .unwrap()
