@@ -1,11 +1,11 @@
 use anyhow::{ensure, Result};
+use log::info;
 use nalgebra::DMatrix;
+use rustc_hash::FxHashSet as HashSet;
 
 use crate::genomics::coordinates::chr_eq;
 use crate::io::plink::BedReader;
 use crate::io::text::read_lines;
-use log::info;
-use rustc_hash::FxHashSet as HashSet;
 
 /// Genotype matrix with metadata
 #[derive(Debug, Clone)]

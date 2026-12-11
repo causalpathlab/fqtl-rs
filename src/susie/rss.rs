@@ -9,11 +9,11 @@
 
 use crate::engine::candle_core::Device;
 use crate::finemap::blocks::fit_blocks;
-use crate::finemap::output::write_fine_mapping;
+use crate::finemap::output::{report_top_hits, write_fine_mapping};
 use crate::finemap::result::{observed_results, BlockFitResult, ElboMean};
 use crate::linalg::traits::ConvertMatOps;
+use crate::summary_stats::block_genotypes;
 use crate::summary_stats::input::SumstatInput;
-use crate::summary_stats::ld_block::block_genotypes;
 use crate::summary_stats::rss::{fittable_groups, ObservedGroup, RssEigenBasis, RssSvd};
 use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams, IbssResponse};
 use crate::susie::prs::ibss_block_result;
@@ -282,12 +282,25 @@ pub fn write_sumstat_output(
     }))
 }
 
+impl SumstatInput {
+    /// [`report_top_hits`] for an RSS run's results over every trait.
+    pub fn report_top_hits(&self, results: &[(usize, BlockFitResult)]) {
+        report_top_hits(
+            &observed_results(results, &self.blocks, &self.zscores),
+            &self.blocks,
+            &self.trait_names,
+            &self.geno,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::io::genotype::test_genotypes;
-    use crate::linalg::dmatrix::{concatenate_horizontal, concatenate_vertical};
-    use crate::linalg::dmatrix::{subset_columns, subset_rows};
+    use crate::linalg::dmatrix::{
+        concatenate_horizontal, concatenate_vertical, subset_columns, subset_rows,
+    };
     use crate::linalg::traits::MatOps;
     use crate::summary_stats::ld_block::test_block;
     use rand::prelude::*;

@@ -2,8 +2,9 @@ use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::finemap::output::write_fine_mapping;
 use fqtl_rs::finemap::result::{BlockFitResult, BlockTraitFit};
-use fqtl_rs::io::genotype::{filter_individuals, read_genotypes, GenotypeInputParams};
-use fqtl_rs::io::genotype::{GenotypeMatrix, GenotypeReader};
+use fqtl_rs::io::genotype::{
+    filter_individuals, read_genotypes, GenotypeInputParams, GenotypeMatrix, GenotypeReader,
+};
 use fqtl_rs::io::parquet::{write_table_by_block, Column};
 use fqtl_rs::io::plink::BedReader;
 use fqtl_rs::io::results::{output_path, HISTORY_FILE};
@@ -12,8 +13,7 @@ use fqtl_rs::natto::logistic::LogitParams;
 use fqtl_rs::natto::rounds::{bonferroni_cutoff, Estimator, NUM_CUTS};
 use fqtl_rs::natto::{self, compute_genotype_pcs, NattoParams, NattoResult};
 use fqtl_rs::stats::CredibleSet;
-use fqtl_rs::summary_stats::ld_block::select_ld_blocks;
-use fqtl_rs::summary_stats::LdBlock;
+use fqtl_rs::summary_stats::{select_ld_blocks, LdBlock};
 use log::{info, warn};
 use nalgebra::DMatrix;
 use rustc_hash::FxHashMap as HashMap;

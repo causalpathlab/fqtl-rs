@@ -1,13 +1,12 @@
 //! Summary-statistics input for fine-mapping: z-scores matched to an LD
 //! reference panel, its LD blocks and any cached LD bases.
 
-use crate::finemap::output::report_top_hits;
-use crate::finemap::result::{observed_results, BlockFitResult};
 use crate::io::genotype::{read_genotypes, GenotypeInputParams, GenotypeMatrix};
-use crate::summary_stats::ld_block::{select_ld_blocks, LdBlockInputParams};
 use crate::summary_stats::ld_svd::{read_ld_svd, LdSvdBlocks};
 use crate::summary_stats::rss::RssEigenBasis;
-use crate::summary_stats::{read_sumstat_zscores_with_n, LdBlock, SumstatZscores};
+use crate::summary_stats::{
+    read_sumstat_zscores_with_n, select_ld_blocks, LdBlock, LdBlockInputParams, SumstatZscores,
+};
 use anyhow::Result;
 use log::info;
 use nalgebra::DMatrix;
@@ -51,16 +50,6 @@ impl SumstatInput {
             Some(cache) => cache.load(block_idx),
             None => Ok(None),
         }
-    }
-
-    /// [`report_top_hits`] for an RSS run's results over every trait.
-    pub fn report_top_hits(&self, results: &[(usize, BlockFitResult)]) {
-        report_top_hits(
-            &observed_results(results, &self.blocks, &self.zscores),
-            &self.blocks,
-            &self.trait_names,
-            &self.geno,
-        );
     }
 }
 

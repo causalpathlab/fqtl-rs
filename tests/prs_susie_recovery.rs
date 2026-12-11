@@ -19,8 +19,7 @@ use fqtl_rs::summary_stats::polygenic_score::{
 };
 use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::susie::ibss::{fit_susie_ibss, IbssParams};
-use fqtl_rs::susie::rss::RssBlockFitter;
-use fqtl_rs::susie::{IbssRss, RssParams};
+use fqtl_rs::susie::rss::{IbssRss, RssBlockFitter, RssParams};
 use nalgebra::DMatrix;
 use rand::prelude::*;
 use rand_distr::Normal;

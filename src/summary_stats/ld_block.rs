@@ -1,4 +1,5 @@
-use crate::linalg::masked::fill_missing_with_means;
+use crate::io::genotype::GenotypeMatrix;
+use crate::linalg::masked::{center_scale_observed, fill_missing_with_means};
 use crate::linalg::traits::{MatOps, RandomizedAlgs};
 use anyhow::Result;
 use log::info;
@@ -8,8 +9,6 @@ use rand::SeedableRng;
 
 use crate::genomics::annotations::{parse_ensembl_id, Gene, GeneId};
 use crate::genomics::coordinates::{canonical_chr, chr_eq};
-use crate::io::genotype::GenotypeMatrix;
-use crate::linalg::masked::center_scale_observed;
 use rustc_hash::FxHashMap as HashMap;
 
 /// An LD block: contiguous range of SNPs

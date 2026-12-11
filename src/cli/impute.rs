@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use fqtl_rs::io::genotype::{read_genotypes, GenotypeInputParams};
 use fqtl_rs::io::plink::write_plink;
-use fqtl_rs::summary_stats::ld_block::select_ld_blocks;
+use fqtl_rs::summary_stats::select_ld_blocks;
 
 use super::common::{GenotypeArgs, LdBlockArgs, LdImputeArgs, RunArgs, SeedArgs};
 
