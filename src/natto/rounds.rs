@@ -11,15 +11,14 @@
 //! variants, as the confounder `eta_j = sum_{k != j} alpha_k theta_k G_k`. The
 //! outcome is never residualized.
 //!
-//! The selection z uses one expected outcome `m = E[Y | W, eta]` shared by both
-//! arms: under the null it is the right one, so the null z stays calibrated
-//! even when the propensity is off. The reported effect of a credible set's
-//! variants uses per-arm expected outcomes `mu_a = E[Y | A = a, W, eta]`, which
-//! keep it unbiased when either nuisance is right. With
-//! [`Estimator::Hajek`] the expected outcome is a constant: the Hájek contrast.
+//! Both arms use one expected outcome `m = E[Y | W, eta]` (`mu_1 = mu_0 = m`),
+//! for the selection z and the reported effect alike: under the null it is
+//! the right one, so the null z stays calibrated even when the propensity is
+//! off. With [`Estimator::Hajek`] the expected outcome is a constant: the
+//! Hájek contrast.
 
 use super::abf::{aggregate, Aggregate};
-use super::expected::{min_train, Features, KernelRidge};
+use super::expected::{Features, KernelRidge};
 use super::ipw::{estimate_aipw, z_score, Contrast};
 use super::logistic::{crossfit_propensities, round6, CrossFit, FoldDesigns, Folds, LogitParams};
 use crate::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
@@ -447,10 +446,6 @@ fn dosages(g: &DMatrix<f64>, j: usize) -> &[f64] {
     &g.as_slice()[j * n..(j + 1) * n]
 }
 
-/// Per cut, the expected outcomes `(mu_1, mu_0)` per sample that its
-/// contrast uses; `None`: a constant (the Hájek contrast).
-type ArmMeans<'a> = [Option<(&'a [f64], &'a [f64])>; NUM_CUTS];
-
 /// One trait's outcome on its observed samples.
 struct Outcome {
     /// Indices of the observed samples; `None` when every sample is observed.
@@ -516,7 +511,7 @@ impl Outcome {
         arms: &[Option<Vec<bool>>; NUM_CUTS],
         props: &[Option<Vec<f64>>; NUM_CUTS],
         left_out: &[usize],
-        mu: &ArmMeans,
+        mu: Option<&[f64]>,
     ) -> VariantFit {
         // the trait's observed samples without the left-out ones; `None`:
         // every sample
@@ -528,7 +523,7 @@ impl Outcome {
         let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
             let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
             Some(match &obs {
-                None => estimate_aipw(&y, a, e, mu[c]),
+                None => estimate_aipw(&y, a, e, mu.map(|m| (m, m))),
                 Some(obs) => {
                     let a: Vec<bool> = obs.iter().map(|&i| a[i]).collect();
                     let exposed = a.iter().filter(|&&x| x).count();
@@ -536,13 +531,8 @@ impl Outcome {
                         return None;
                     }
                     let at = |v: &[f64]| -> Vec<f64> { obs.iter().map(|&i| v[i]).collect() };
-                    let mu = mu[c].map(|(m1, m0)| (at(m1), at(m0)));
-                    estimate_aipw(
-                        &y,
-                        &a,
-                        &at(e),
-                        mu.as_ref().map(|(m1, m0)| (&m1[..], &m0[..])),
-                    )
+                    let m = mu.map(at);
+                    estimate_aipw(&y, &a, &at(e), m.as_deref().map(|m| (m, m)))
                 }
             })
         });
@@ -603,8 +593,7 @@ impl Ctx<'_> {
                         Some(&own)
                     }
                 };
-                let mu = [m.map(|m| (m, m)); NUM_CUTS];
-                self.out.fit(&ex.arms, &ex.props, &ex.left_out, &mu)
+                self.out.fit(&ex.arms, &ex.props, &ex.left_out, m)
             })
             .collect();
         round_stats(&fits, prior)
@@ -648,61 +637,12 @@ impl Ctx<'_> {
         KernelRidge::fit_predict(&features, rows, sh.base.folds(), &self.out.y_all)
     }
 
-    /// Variant `j`'s fit with per-arm expected outcomes `mu_a = E[Y | A = a,
-    /// W, eta_j]`, each fitted to its arm's observed samples; `None` when an
-    /// arm has fewer than `min_arm` observed samples in some training fold, or
-    /// the effect is not finite.
-    fn per_arm_fit(&self, inp: &RoundInputs, j: usize) -> Option<VariantFit> {
-        let sh = self.shared;
-        let ex = self.exposures(inp, j);
-        let features = inp.features(sh, Some(j));
-        let rows = self.out.rows_without(&ex.left_out);
-        let folds = sh.base.folds();
-        // the cuts' arms fitted in parallel
-        let mut arm_rows: Vec<Vec<usize>> = Vec::new();
-        for a in ex.arms.iter().flatten() {
-            let (rows1, rows0): (Vec<usize>, Vec<usize>) = rows.iter().partition(|&&i| a[i]);
-            arm_rows.push(rows1);
-            arm_rows.push(rows0);
-        }
-        if arm_rows
-            .iter()
-            .any(|r| min_train(r, folds) < self.out.min_arm)
-        {
-            return None;
-        }
-        let fits: Vec<Vec<f64>> = arm_rows
-            .par_iter()
-            .map(|r| KernelRidge::fit_predict(&features, r, folds, &self.out.y_all))
-            .collect();
-        let mut fits = fits.iter();
-        let mu: ArmMeans = std::array::from_fn(|c| {
-            ex.arms[c].as_ref()?;
-            Some((&fits.next()?[..], &fits.next()?[..]))
-        });
-        let fit = self.out.fit(&ex.arms, &ex.props, &ex.left_out, &mu);
-        (fit.agg.theta.is_finite() && fit.agg.var.is_finite()).then_some(fit)
-    }
-
-    /// Single-effect selection from the Wald z-scores of the round of `inp`.
-    /// With AIPW, the credible set's variants are refitted with per-arm
-    /// expected outcomes for the effect it reports (each keeps the round's
-    /// shared-expected-outcome effect where a per-arm fit is not possible).
-    fn select(&self, stats: &RoundStats, prior: &[f64], inp: &RoundInputs) -> Effect {
+    /// Single-effect selection from the Wald z-scores of a round.
+    fn select(&self, stats: &RoundStats, prior: &[f64]) -> Effect {
         let sh = self.shared;
         let alpha = softmax_alpha(&stats.z_wald, prior);
         let cs = credible_set(&alpha, sh.params.coverage);
-        let (mut theta, mut se) = (stats.theta.clone(), stats.se.clone());
-        if sh.params.estimator == Estimator::Aipw {
-            let refits: Vec<(usize, VariantFit)> = cs
-                .par_iter()
-                .filter_map(|&j| Some((j, self.per_arm_fit(inp, j)?)))
-                .collect();
-            for (j, fit) in refits {
-                theta[j] = fit.agg.theta;
-                se[j] = fit.agg.var.sqrt();
-            }
-        }
+        let (theta, se) = (stats.theta.clone(), stats.se.clone());
         let pred = Prediction::new(sh, &alpha, &theta);
         Effect {
             alpha,
@@ -840,10 +780,7 @@ fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<Sta
             (
                 outs.iter()
                     .zip(&mus)
-                    .map(|(o, m)| {
-                        let mu = [m.as_deref().map(|m| (m, m)); NUM_CUTS];
-                        o.fit(&arms, &props, &shared.missing[j], &mu)
-                    })
+                    .map(|(o, m)| o.fit(&arms, &props, &shared.missing[j], m.as_deref()))
                     .collect(),
                 coefs,
             )
@@ -1013,7 +950,7 @@ fn run(ctx: &Ctx, first: RoundStats) -> NattoResult {
             break;
         }
         let stats = history.last().expect("pushed");
-        let eff = ctx.select(stats, &prior, &inp);
+        let eff = ctx.select(stats, &prior);
         ctx.log(format_args!("round {}: credible set {:?}", round, eff.cs));
         effects.push(eff);
     }
@@ -1045,7 +982,7 @@ fn run(ctx: &Ctx, first: RoundStats) -> NattoResult {
                     changed = true;
                     continue;
                 }
-                let eff = ctx.select(&stats, &prior, &inp);
+                let eff = ctx.select(&stats, &prior);
                 if sorted(&eff.cs) != sorted(&effects[r].cs) {
                     ctx.log(format_args!(
                         "backfit {sweep}: effect {r} {:?} -> {:?}",
@@ -1302,31 +1239,6 @@ mod tests {
         assert_eq!(res.posterior_se, se);
     }
 
-    /// Variant `j`'s round-1 effect with per-arm expected outcomes on `W`,
-    /// written out from the parts.
-    fn per_arm_round_one(y: &[f64], g: &DMatrix<f64>, w: &DMatrix<f64>, j: usize) -> Aggregate {
-        let prm = params();
-        let shared = Shared::new(g, w, &prm);
-        let arms = shared.arms(j, &[]);
-        let props = shared.propensities(&arms, None, &shared.base, &[]);
-        let features = Features::new(w.scale_columns(), mix_seed(prm.seed, RFF_SALT));
-        let folds = shared.base.folds();
-        let n = y.len();
-        let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
-            let a = arms[c].as_ref()?;
-            let e = &props[c].as_ref()?.e;
-            let fit = |arm: bool| {
-                let rows: Vec<usize> = (0..n).filter(|&i| a[i] == arm).collect();
-                KernelRidge::new(&features, &rows, folds).predict(y)
-            };
-            let (mu1, mu0) = (fit(true), fit(false));
-            Some(estimate_aipw(y, a, e, Some((&mu1, &mu0))))
-        });
-        let ym = Masked::<DMatrix<f64>>::from_nan(&DMatrix::from_column_slice(n, 1, y)).unwrap();
-        let w0 = Outcome::new(&ym, 0, &prm).unwrap().w0;
-        aggregate(&cuts.each_ref().map(Option::as_ref), w0)
-    }
-
     #[test]
     fn aipw_round_one_uses_one_expected_outcome_on_w() {
         let (y, g, w) = three_traits(600, 20);
@@ -1354,7 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn aipw_reports_a_credible_sets_effect_from_per_arm_expected_outcomes() {
+    fn aipw_reports_the_selecting_rounds_shared_expected_outcome_effect() {
         let (y, g, w) = three_traits(600, 20);
         let y0: Vec<f64> = y.column(0).iter().copied().collect();
         let prm = NattoParams {
@@ -1366,14 +1278,11 @@ mod tests {
         let (alpha, cs) = (&res.alpha[0], &res.credible_sets[0]);
         assert!(cs.contains(&3), "the causal variant is selected: {cs:?}");
         for j in 0..g.ncols() {
-            let theta = if cs.contains(&j) {
-                let per_arm = per_arm_round_one(&y0, &g, &w, j).theta;
-                assert_ne!(per_arm, res.first().theta[j], "variant {j} refitted");
-                per_arm
-            } else {
-                res.first().theta[j]
-            };
-            assert_eq!(res.posterior_mean[j], alpha[j] * theta, "variant {j}");
+            assert_eq!(
+                res.posterior_mean[j],
+                alpha[j] * res.first().theta[j],
+                "variant {j}"
+            );
         }
     }
 
@@ -1401,32 +1310,6 @@ mod tests {
                 assert_eq!(first.theta_cut[c][j], want.theta, "variant {j} cut {c}");
             }
         }
-    }
-
-    #[test]
-    fn a_per_arm_fit_short_of_training_samples_is_not_used() {
-        let (mut y, g, w) = three_traits(600, 20);
-        let prm = params();
-        let shared = Shared::new(&g, &w, &prm);
-        // variant 0's exposed samples observed only in fold 0's held-out part:
-        // fold 0 has no exposed training sample
-        let test0 = &shared.base.folds().test[0];
-        for i in 0..g.nrows() {
-            if exposed(g[(i, 0)], 0) && !test0.contains(&i) {
-                y[(i, 0)] = f64::NAN;
-            }
-        }
-        let ym = Masked::<DMatrix<f64>>::from_nan(&y).unwrap();
-        let out = Outcome::new(&ym, 0, &prm).unwrap();
-        let ctx = Ctx {
-            shared: &shared,
-            starts: &[],
-            out: &out,
-            trait_idx: None,
-        };
-        let inp = RoundInputs::new(&shared, &[], true);
-        assert!(ctx.per_arm_fit(&inp, 0).is_none());
-        assert!(ctx.per_arm_fit(&inp, 3).is_some());
     }
 
     /// The expected outcome's features on `W` alone, written out.
@@ -1638,8 +1521,8 @@ mod tests {
                 .map(|fit| fit.map(|fit| fit.e))
         };
         let (want, kept_all) = (
-            out.fit(&arms, &props(&s), &s, &[None; NUM_CUTS]),
-            out.fit(&arms, &props(&[]), &[], &[None; NUM_CUTS]),
+            out.fit(&arms, &props(&s), &s, None),
+            out.fit(&arms, &props(&[]), &[], None),
         );
         let mut estimated = 0;
         for c in 0..NUM_CUTS {

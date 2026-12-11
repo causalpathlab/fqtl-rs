@@ -29,8 +29,8 @@ use std::ops::Bound::Excluded;
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NattoEstimator {
-    /// AIPW with cross-fitted kernel-ridge expected outcomes: one shared by
-    /// both arms for the selection z, per arm for a credible set's effects
+    /// AIPW with a cross-fitted kernel-ridge expected outcome shared by both
+    /// arms
     Aipw,
     /// Hájek contrast (a constant expected outcome)
     Hajek,

@@ -2,8 +2,7 @@
 //! ridge regression on random Fourier features.
 //!
 //! The features depend on `X` only, so one [`Features`] serves every fit on
-//! the same inputs: the shared expected outcome of a round and the per-arm
-//! ones of its credible set. A [`KernelRidge`] holds each fold's
+//! the same inputs, such as several traits' expected outcomes. A [`KernelRidge`] holds each fold's
 //! eigen-decomposed Gram matrix on the samples it is fitted to; the ridge
 //! penalty is chosen per fold by generalized cross-validation (GCV) from the
 //! eigenvalues. Sample `i` is predicted by the fit on the folds without it.
@@ -97,18 +96,6 @@ fn median_distance(z: &DMatrix<f64>) -> f64 {
     } else {
         1.0
     }
-}
-
-/// The fewest training samples among `rows` of any fold.
-pub fn min_train(rows: &[usize], folds: &Folds) -> usize {
-    let n = folds.test.iter().map(Vec::len).sum();
-    let mut fold_of = vec![0; n];
-    for (k, test) in folds.test.iter().enumerate() {
-        test.iter().for_each(|&i| fold_of[i] = k);
-    }
-    let mut held = vec![0; folds.test.len()];
-    rows.iter().for_each(|&i| held[fold_of[i]] += 1);
-    held.iter().map(|h| rows.len() - h).min().unwrap_or(0)
 }
 
 /// One fold's centered Gram matrix on its training samples, eigen-decomposed.
@@ -554,10 +541,6 @@ mod tests {
         for (u, v) in a.iter().zip(&b) {
             assert!((u - v).abs() < 1e-12, "{u} vs {v}");
         }
-        assert_eq!(
-            min_train(&rows, &fo),
-            rows.len() - rows.iter().filter(|&&i| i % 3 == 0).count()
-        );
     }
 
     #[test]
