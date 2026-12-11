@@ -227,7 +227,9 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
         impute_missing: false,
         ..GenotypeInputParams::from(&args.genotypes)
     })?;
-    let pheno = args.phenotype.read(&geno)?;
+    let pheno = args
+        .phenotype
+        .read(&geno, args.genotypes.chromosome.as_deref())?;
     let total = geno.num_individuals();
     filter_individuals(&mut geno, &pheno.keep);
     let n = geno.num_individuals();

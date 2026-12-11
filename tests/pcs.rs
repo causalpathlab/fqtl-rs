@@ -1,0 +1,233 @@
+//! `fqtl pcs`: covariate tables of ancestry or expression PCs, read back by
+//! the fits' `--covar`.
+
+use fqtl_rs::io::genotype::GenotypeMatrix;
+use fqtl_rs::io::parquet::read_table;
+use fqtl_rs::io::plink::write_plink;
+use fqtl_rs::io::text::open_buf_reader;
+use nalgebra::DMatrix;
+use std::io::Read;
+use std::process::{Command, Output};
+
+fn fqtl(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_fqtl"))
+        .args(args)
+        .output()
+        .expect("run fqtl")
+}
+
+fn ok(args: &[&str]) {
+    let out = fqtl(args);
+    assert!(
+        out.status.success(),
+        "fqtl {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A file's text, gunzipped if it ends in `.gz`.
+fn text(path: &str) -> String {
+    let mut s = String::new();
+    open_buf_reader(path)
+        .and_then(|mut r| Ok(r.read_to_string(&mut s)?))
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+    s
+}
+
+struct Dir(tempfile::TempDir);
+
+impl Dir {
+    fn new() -> Self {
+        Dir(tempfile::tempdir().unwrap())
+    }
+    fn p(&self, f: &str) -> String {
+        self.0.path().join(f).to_str().unwrap().to_owned()
+    }
+}
+
+#[test]
+fn ancestry_pcs_as_covariates_equal_fit_nattos_pc_bed() {
+    let d = Dir::new();
+    let p = |f: &str| d.p(f);
+    ok(&[
+        "sim-natto",
+        "-o",
+        &p("sim"),
+        "--num-individuals",
+        "200",
+        "--num-snps",
+        "20",
+        "--block-size",
+        "10",
+        "--num-causal",
+        "2",
+        "--num-background-snps",
+        "100",
+        "--seed",
+        "5",
+    ]);
+    ok(&[
+        "pcs",
+        "--bed-prefix",
+        &p("sim.bg"),
+        "--num-pcs",
+        "3",
+        "-o",
+        &p("anc"),
+    ]);
+    let header = text(&p("anc.pcs.tsv.gz"));
+    assert!(header.starts_with("iid\tPC1\tPC2\tPC3\n"), "{header}");
+
+    let (bed, pheno) = (p("sim"), p("sim.pheno.tsv"));
+    let fit = |out: &str, extra: &[&str]| {
+        let mut args = vec![
+            "fit-natto",
+            "--bed-prefix",
+            &bed,
+            "--pheno",
+            &pheno,
+            "--estimator",
+            "hajek",
+            "-o",
+            out,
+        ];
+        args.extend_from_slice(extra);
+        ok(&args);
+    };
+    let covar = p("sim.covar.tsv");
+    fit(
+        &p("bed"),
+        &[
+            "--covar",
+            &covar,
+            "--pc-bed",
+            &p("sim.bg"),
+            "--num-pcs",
+            "3",
+        ],
+    );
+    let both = format!("{covar},{}", p("anc.pcs.tsv.gz"));
+    fit(&p("table"), &["--covar", &both]);
+    fit(&p("none"), &["--covar", &covar]);
+    let table =
+        |out: &str, file: &str| format!("{:?}", read_table(&p(&format!("{out}.{file}"))).unwrap());
+    for file in [
+        "results.parquet",
+        "credible_sets.parquet",
+        "history.parquet",
+    ] {
+        assert_eq!(table("bed", file), table("table", file), "{file}");
+    }
+    // the PCs are in use
+    assert_ne!(
+        table("none", "history.parquet"),
+        table("bed", "history.parquet")
+    );
+}
+
+/// Random 0/1/2 genotypes of `n` individuals on `chromosomes`.
+fn genotypes(n: usize, chromosomes: &[(&str, usize)], seed: u64) -> GenotypeMatrix {
+    let m: usize = chromosomes.iter().map(|c| c.1).sum();
+    let mut state = seed;
+    let genotypes = DMatrix::from_fn(n, m, |_, _| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) % 3) as f32
+    });
+    let chr: Vec<Box<str>> = chromosomes
+        .iter()
+        .flat_map(|&(c, k)| std::iter::repeat_n(Box::from(c), k))
+        .collect();
+    GenotypeMatrix {
+        genotypes,
+        individual_ids: (0..n).map(|i| format!("i{i}").into()).collect(),
+        snp_ids: (0..m).map(|j| format!("s{j}").into()).collect(),
+        chromosomes: chr,
+        positions: (1..=m as u64).map(|j| j * 1000).collect(),
+        allele1: vec!["A".into(); m],
+        allele2: vec!["G".into(); m],
+    }
+}
+
+#[test]
+fn loco_pcs_leave_each_chromosome_out() {
+    let d = Dir::new();
+    let p = |f: &str| d.p(f);
+    let both = genotypes(60, &[("1", 30), ("2", 40)], 1);
+    write_plink(&p("both"), &both).unwrap();
+    // chromosome 2 alone: the variants left when chromosome 1 is out
+    let two = GenotypeMatrix {
+        genotypes: both.genotypes.columns(30, 40).into_owned(),
+        snp_ids: both.snp_ids[30..].to_vec(),
+        chromosomes: both.chromosomes[30..].to_vec(),
+        positions: both.positions[30..].to_vec(),
+        allele1: both.allele1[30..].to_vec(),
+        allele2: both.allele2[30..].to_vec(),
+        ..both.clone()
+    };
+    write_plink(&p("two"), &two).unwrap();
+
+    ok(&[
+        "pcs",
+        "--bed-prefix",
+        &p("both"),
+        "--loco",
+        "--num-pcs",
+        "4",
+        "-o",
+        &p("loco"),
+    ]);
+    ok(&[
+        "pcs",
+        "--bed-prefix",
+        &p("two"),
+        "--num-pcs",
+        "4",
+        "-o",
+        &p("only2"),
+    ]);
+    assert_eq!(
+        text(&p("loco.loco-1.pcs.tsv.gz")),
+        text(&p("only2.pcs.tsv.gz"))
+    );
+    assert!(std::path::Path::new(&p("loco.loco-2.pcs.tsv.gz")).exists());
+
+    let one = fqtl(&["pcs", "--bed-prefix", &p("two"), "--loco", "-o", &p("x")]);
+    assert!(!one.status.success(), "--loco on one chromosome");
+}
+
+#[test]
+fn expression_pcs_have_one_row_per_individual_in_the_tables_order() {
+    let d = Dir::new();
+    let p = |f: &str| d.p(f);
+    let mut table = String::from("id\tg1\tg2\tg3\tg4\n");
+    for i in 0..20 {
+        let v = |k: usize| ((i * (k + 3)) % 11) as f64 + 0.5 * k as f64;
+        let g4 = if i == 7 {
+            "NA".into()
+        } else {
+            v(4).to_string()
+        };
+        table.push_str(&format!("z{i}\t{}\t{}\t{}\t{g4}\n", v(1), v(2), v(3)));
+    }
+    std::fs::write(p("expr.tsv"), table).unwrap();
+    ok(&[
+        "pcs",
+        "--pheno",
+        &p("expr.tsv"),
+        "--num-pcs",
+        "2",
+        "-o",
+        &p("e"),
+    ]);
+    let got = text(&p("e.pcs.tsv.gz"));
+    let ids: Vec<&str> = got
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').next().unwrap())
+        .collect();
+    let want: Vec<String> = (0..20).map(|i| format!("z{i}")).collect();
+    assert_eq!(ids, want);
+    assert!(got.lines().skip(1).all(|l| l.split('\t').count() == 3));
+}

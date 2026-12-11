@@ -28,6 +28,20 @@ cargo build --release --features cuda    # Linux + CUDA
 - **`sim-mediation`** — SNP → expression → phenotype with confounders
 - **`sim-natto`** — 0/1/2 dosages with ancestry confounding, LD and non-additive effects
 
+### Covariates
+
+- **`pcs`** — principal components written as a covariate table (`{out}.pcs.tsv.gz`:
+  `iid PC1 .. PCk`): ancestry PCs of a BED over all its individuals (`--bed-prefix`, best an
+  LD-pruned set; `fit-natto --pc-bed` instead computes them over the fit's individuals), or
+  expression PCs of a phenotype table (`--pheno`). `--loco` writes one set per chromosome,
+  each leaving that chromosome out (`{out}.loco-{chr}.pcs.tsv.gz`), so the variants being
+  fine-mapped never enter their own PCs
+
+`fit-natto` and `fit-susie` take several covariate tables, joined by individual id:
+`--covar covar.tsv,anc.loco-{chr}.pcs.tsv.gz,expr.pcs.tsv.gz`. `{chr}` in a path stands for
+`--chromosome` (as genotypes name it: `chr1` is `1`), which picks each chromosome's
+leave-one-out PCs.
+
 ### Fine-mapping and regression
 
 - **`fit-natto`** — NATTO: nuisance-adjusted causal selection of 0/1/2 variants (individual-level).
