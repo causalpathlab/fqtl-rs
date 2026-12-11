@@ -3,6 +3,7 @@
 pub mod gibbs;
 
 use crate::summary_stats::pipeline::{BlockFitResult, RssBlockFitter, RssParams};
+use crate::summary_stats::rss::RssEigenBasis;
 use crate::susie::rss::fit_rss_groups;
 use crate::susie::susie_credible_sets;
 use anyhow::Result;
@@ -90,6 +91,7 @@ impl RssBlockFitter for McmcSampler {
         &self,
         x_block: &DMatrix<f32>,
         z_block: &DMatrix<f32>,
+        basis: Option<RssEigenBasis>,
         rss_params: &RssParams,
         seed: u64,
     ) -> Result<BlockFitResult> {
@@ -98,6 +100,7 @@ impl RssBlockFitter for McmcSampler {
         fit_rss_groups(
             x_block,
             z_block,
+            basis,
             rss_params,
             l,
             |x_obs, svd, y, group, prior_var| {
@@ -227,10 +230,10 @@ mod tests {
             prior_scale: n as f32,
         };
         let seed = 9;
-        let both = sampler.fit_block(&x, &z, &rss, seed).unwrap();
+        let both = sampler.fit_block(&x, &z, None, &rss, seed).unwrap();
 
         let full = sampler
-            .fit_block(&x, &z.columns(0, 1).into_owned(), &rss, seed)
+            .fit_block(&x, &z.columns(0, 1).into_owned(), None, &rss, seed)
             .unwrap();
         assert_eq!(both.pip.column(0), full.pip.column(0));
 
@@ -238,7 +241,9 @@ mod tests {
         let x_obs = subset_columns(&x, obs.iter().copied()).unwrap();
         let z_obs = subset_rows(&z.columns(1, 1).into_owned(), obs.iter().copied()).unwrap();
         // the second trait is fitted with seed + 1
-        let alone = sampler.fit_block(&x_obs, &z_obs, &rss, seed + 1).unwrap();
+        let alone = sampler
+            .fit_block(&x_obs, &z_obs, None, &rss, seed + 1)
+            .unwrap();
         for (r, &j) in obs.iter().enumerate() {
             assert_eq!(both.pip[(j, 1)], alone.pip[(r, 0)]);
             assert_eq!(both.posterior_mean[(j, 1)], alone.posterior_mean[(r, 0)]);

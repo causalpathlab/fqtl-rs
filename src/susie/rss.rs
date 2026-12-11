@@ -6,7 +6,7 @@
 use crate::engine::candle_core::Device;
 use crate::linalg::traits::ConvertMatOps;
 use crate::summary_stats::pipeline::{BlockFitResult, ElboMean, RssBlockFitter, RssParams};
-use crate::summary_stats::rss::{fittable_groups, ObservedGroup, RssSvd};
+use crate::summary_stats::rss::{fittable_groups, ObservedGroup, RssEigenBasis, RssSvd};
 use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams, IbssResponse};
 use crate::susie::prs::ibss_block_result;
 use anyhow::Result;
@@ -24,6 +24,7 @@ impl RssBlockFitter for IbssRss {
         &self,
         x_block: &DMatrix<f32>,
         z_block: &DMatrix<f32>,
+        basis: Option<RssEigenBasis>,
         rss_params: &RssParams,
         _seed: u64,
     ) -> Result<BlockFitResult> {
@@ -34,6 +35,7 @@ impl RssBlockFitter for IbssRss {
         fit_rss_groups(
             x_block,
             z_block,
+            basis,
             rss_params,
             self.params.num_components,
             |x_obs, svd, y, group, prior_var| {
@@ -52,7 +54,8 @@ impl RssBlockFitter for IbssRss {
 
 /// Fit a block's traits group by group. The traits observing the same
 /// variants share one LD eigen-decomposition ([`RssSvd`]) of those variants'
-/// genotypes `x_obs`; `fit(x_obs, svd, y, group, prior_var)` fits the
+/// genotypes `x_obs` (from the cached `basis` for the traits observing every
+/// variant, if given); `fit(x_obs, svd, y, group, prior_var)` fits the
 /// group's z-scores projected into the eigen-space, `y` (eigen-dimensions ×
 /// the group's traits), starting each of its `num_components` effects at
 /// `prior_var` ([`RssParams::start_prior_var`]), and returns its result with
@@ -62,6 +65,7 @@ impl RssBlockFitter for IbssRss {
 pub(crate) fn fit_rss_groups<F>(
     x_block: &DMatrix<f32>,
     z_block: &DMatrix<f32>,
+    mut basis: Option<RssEigenBasis>,
     rss: &RssParams,
     num_components: usize,
     mut fit: F,
@@ -80,7 +84,9 @@ where
     let mut elbo = ElboMean::default();
     for group in fittable_groups(z_block) {
         let (x_obs, z_obs) = group.subset(x_block, z_block)?;
-        let svd = RssSvd::from_genotypes(&x_obs, rss.max_rank, rss.lambda)?;
+        // the cached basis is of every variant: only the full group's
+        let cached = basis.take_if(|_| group.rows.len() == p);
+        let svd = RssSvd::from_basis_or_genotypes(cached, &x_obs, rss.max_rank, rss.lambda)?;
         let prior_var = rss.start_prior_var(&svd, &z_obs, x_obs.nrows(), num_components);
         log::debug!(
             "{} traits on {} variants: prior_var {prior_var}",
@@ -143,7 +149,7 @@ mod tests {
     #[test]
     fn finds_the_causal_variant_in_one_credible_set() {
         let (x, z) = data(400, 20);
-        let fit = fitter().fit_block(&x, &z, &rss(400), 0).unwrap();
+        let fit = fitter().fit_block(&x, &z, None, &rss(400), 0).unwrap();
         for t in 0..2 {
             let top = fit.pip.column(t).iamax();
             assert_eq!(top, 7, "trait {t}");
@@ -155,17 +161,40 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_basis_stands_in_for_the_svd_of_the_genotypes() {
+        let (x, mut z) = data(300, 15);
+        // trait 1 misses a variant: its group still takes an SVD of its own
+        z[(4, 1)] = f32::NAN;
+        let rss = rss(300);
+        let computed = fitter().fit_block(&x, &z, None, &rss, 0).unwrap();
+        let basis = RssEigenBasis::from_genotypes(&x, rss.max_rank).unwrap();
+        let cached = fitter().fit_block(&x, &z, Some(basis), &rss, 0).unwrap();
+        assert_eq!(computed.pip, cached.pip);
+        assert_eq!(computed.posterior_mean, cached.posterior_mean);
+        // the basis is what the full group uses: another one changes its fit
+        // and leaves the other group's
+        let (other, _) = data(300, 15);
+        let shifted = DMatrix::from_fn(300, 15, |i, j| other[((i + 7) % 300, j)]);
+        let wrong = RssEigenBasis::from_genotypes(&shifted, rss.max_rank).unwrap();
+        let used = fitter().fit_block(&x, &z, Some(wrong), &rss, 0).unwrap();
+        assert_ne!(used.pip.column(0), computed.pip.column(0));
+        assert_eq!(used.pip.column(1), computed.pip.column(1));
+    }
+
+    #[test]
     fn missing_z_equal_a_fit_on_the_observed_variants() {
         let (x, mut z) = data(300, 15);
         let missing = [2, 11];
         for &j in &missing {
             z[(j, 1)] = f32::NAN;
         }
-        let both = fitter().fit_block(&x, &z, &rss(300), 0).unwrap();
+        let both = fitter().fit_block(&x, &z, None, &rss(300), 0).unwrap();
         let obs: Vec<usize> = (0..15).filter(|j| !missing.contains(j)).collect();
         let x_obs = subset_columns(&x, obs.iter().copied()).unwrap();
         let z_obs = subset_rows(&z.columns(1, 1).into_owned(), obs.iter().copied()).unwrap();
-        let alone = fitter().fit_block(&x_obs, &z_obs, &rss(300), 0).unwrap();
+        let alone = fitter()
+            .fit_block(&x_obs, &z_obs, None, &rss(300), 0)
+            .unwrap();
         for (r, &j) in obs.iter().enumerate() {
             assert_eq!(both.pip[(j, 1)], alone.pip[(r, 0)]);
             assert_eq!(both.posterior_mean[(j, 1)], alone.posterior_mean[(r, 0)]);

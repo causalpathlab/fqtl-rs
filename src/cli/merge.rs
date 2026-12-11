@@ -11,6 +11,7 @@ use std::path::Path;
 
 use fqtl_rs::io::parquet::merge_tables_by_block;
 use fqtl_rs::io::results::{output_files, output_path, read_parameters, RUN_MARKERS};
+use fqtl_rs::summary_stats::ld_svd::{merge_ld_svd, LD_SVD_FILE};
 
 use super::common::Shard;
 
@@ -63,7 +64,12 @@ pub fn run(args: &MergeArgs) -> Result<Value> {
             .map(|s| output_path(&s.prefix, file))
             .collect();
         let merged_file = output_path(out, file);
-        if let Err(e) = merge_tables_by_block(&inputs, &merged_file) {
+        let merged = if file == LD_SVD_FILE {
+            merge_ld_svd(&inputs, &merged_file)
+        } else {
+            merge_tables_by_block(&inputs, &merged_file).map(drop)
+        };
+        if let Err(e) = merged {
             // no partial run left behind
             for file in &files[..=k] {
                 let _ = std::fs::remove_file(output_path(out, file));
@@ -78,7 +84,7 @@ pub fn run(args: &MergeArgs) -> Result<Value> {
 /// The files the shards wrote, by name after the prefix
 /// (`results.parquet`), but for those every run has (parameters, MCP's log
 /// and replay script). Every shard must have the same ones, each a parquet
-/// table with one row group per block.
+/// table with one row group per block, or `ld-svd`'s file.
 fn shard_files(shards: &[ShardRun]) -> Result<Vec<String>> {
     let names = |prefix: &str| -> Result<BTreeSet<String>> {
         let base = Path::new(prefix)
@@ -112,9 +118,12 @@ fn shard_files(shards: &[ShardRun]) -> Result<Vec<String>> {
             );
         }
     }
-    if let Some(f) = files.iter().find(|f| !f.ends_with(".parquet")) {
+    if let Some(f) = files
+        .iter()
+        .find(|f| !f.ends_with(".parquet") && f.as_str() != LD_SVD_FILE)
+    {
         bail!(
-            "{}.{f}: only parquet tables, one row group per block, merge",
+            "{}.{f}: only parquet tables (one row group per block) and LD SVD files merge",
             first.prefix
         );
     }
