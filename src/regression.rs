@@ -294,18 +294,94 @@ mod tests {
             .iter()
             .map(|e| rng.sample(Poisson::new(e.exp() as f64).unwrap()) as f32)
             .collect();
-        let pois_params = RegressionParams {
-            num_iterations: 1000,
-            ..params(Likelihood::Poisson, CoefPrior::Gaussian)
-        };
-        let pois = fit(&x, &counts, n, 3, &pois_params).unwrap();
+        let pois = fit(
+            &x,
+            &counts,
+            n,
+            3,
+            &params(Likelihood::Poisson, CoefPrior::Gaussian),
+        )
+        .unwrap();
         assert!(pois.scale.is_none());
-        // SGVB's Poisson fit is noisier: some runs stop shrunk toward 0 by up
-        // to about 0.17 (30 runs), so its tolerance is wider
-        for (got, tol) in [(coefs(&gauss), 0.12), (coefs(&pois), 0.3)] {
+        for got in [coefs(&gauss), coefs(&pois)] {
             for (b, want) in got.iter().zip(beta) {
-                assert!((b - want).abs() < tol, "{got:?} vs {beta:?}");
+                assert!((b - want).abs() < 0.12, "{got:?} vs {beta:?}");
             }
+        }
+    }
+
+    /// The posterior SDs of a fit, read back from its table.
+    fn coef_sds(fit: &RegressionFit) -> Vec<f32> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mean.parquet");
+        let path = path.to_str().unwrap();
+        fit.mean.write_parquet(path, None, None).unwrap();
+        let table = crate::io::parquet::read_table(path).unwrap();
+        match table.into_iter().find(|(name, _)| name.as_ref() == "std") {
+            Some((_, crate::io::parquet::ColumnData::F32(sd))) => sd,
+            _ => panic!("no std column"),
+        }
+    }
+
+    /// Poisson regression's maximum-likelihood fit by IRLS: coefficients and
+    /// their standard errors.
+    fn poisson_mle(x: &[f32], y: &[f32], n: usize, p: usize) -> (Vec<f64>, Vec<f64>) {
+        use nalgebra::{DMatrix, DVector};
+        let x = DMatrix::from_row_iterator(n, p, x.iter().map(|&v| v as f64));
+        let y = DVector::from_iterator(n, y.iter().map(|&v| v as f64));
+        let mut b = DVector::zeros(p);
+        let mut info = DMatrix::identity(p, p);
+        for _ in 0..50 {
+            let mu = (&x * &b).map(f64::exp);
+            info = x.transpose() * DMatrix::from_diagonal(&mu) * &x;
+            let score = x.transpose() * (&y - &mu);
+            b += info.clone().cholesky().unwrap().solve(&score);
+        }
+        let cov = info.cholesky().unwrap().inverse();
+        let se = (0..p).map(|j| cov[(j, j)].sqrt()).collect();
+        (b.iter().copied().collect(), se)
+    }
+
+    /// At fit-regression's defaults (500 steps, learning rate 0.01, 50 draws),
+    /// a Poisson fit lands on the maximum-likelihood estimate and reports
+    /// about its standard errors. With every variational SD starting at 1,
+    /// the fit was still far from both when it stopped: coefficients off by
+    /// up to 1 and SDs 30 times too wide.
+    #[test]
+    fn poisson_at_the_cli_defaults_reaches_the_mle_and_its_standard_errors() {
+        let (n, p) = (1000, 6);
+        let beta = [0.5f32, 0.4, -0.3, 0.2, 0.0, 0.0];
+        let (mut x, _) = design(n, p, &beta, 7);
+        for i in 0..n {
+            x[i * p] = 1.0; // intercept
+        }
+        let mut rng = StdRng::seed_from_u64(8);
+        let y: Vec<f32> = (0..n)
+            .map(|i| {
+                let eta: f32 = (0..p).map(|j| x[i * p + j] * beta[j]).sum();
+                rng.sample(Poisson::new(eta.exp() as f64).unwrap()) as f32
+            })
+            .collect();
+        let defaults = RegressionParams {
+            likelihood: Likelihood::Poisson,
+            coef_prior: CoefPrior::Gaussian,
+            num_iterations: 500,
+            learning_rate: 0.01,
+            num_mc_samples: 50,
+        };
+        let got = fit(&x, &y, n, p, &defaults).unwrap();
+        let (b, sd) = (coefs(&got), coef_sds(&got));
+        let (mle, se) = poisson_mle(&x, &y, n, p);
+        for j in 0..p {
+            assert!(
+                (b[j] as f64 - mle[j]).abs() < 0.03,
+                "coefficient {j}: {b:?} vs the MLE {mle:?}"
+            );
+            let ratio = sd[j] as f64 / se[j];
+            assert!(
+                (0.7..1.4).contains(&ratio),
+                "SD {j}: {sd:?} vs the MLE's SE {se:?}"
+            );
         }
     }
 

@@ -23,7 +23,8 @@ impl GaussianVar {
     /// * `k` - Number of output dimensions
     ///
     /// # Returns
-    /// Initialized GaussianVar with small random mean and ln_std = 0 (std = 1)
+    /// Initialized GaussianVar with small random mean and SD
+    /// exp([`super::INIT_LN_STD`])
     pub fn new(vb: VarBuilder, p: usize, k: usize) -> Result<Self> {
         let mean = vb.get_with_hints(
             (p, k),
@@ -33,7 +34,8 @@ impl GaussianVar {
                 stdev: 0.01,
             },
         )?;
-        let ln_std = vb.get_with_hints((p, k), "ln_std", candle_nn::Init::Const(0.0))?;
+        let ln_std =
+            vb.get_with_hints((p, k), "ln_std", candle_nn::Init::Const(super::INIT_LN_STD))?;
         Ok(Self { mean, ln_std })
     }
 
