@@ -229,7 +229,7 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     // missing calls stay missing (unless --impute-missing): each is left out
     // of its own variant's fits
     let mut geno = read_genotypes(&GenotypeInputParams {
-        impute_missing: false,
+        fill_missing_by_mean: false,
         ..GenotypeInputParams::from(&args.genotypes)
     })?;
     let pheno = args

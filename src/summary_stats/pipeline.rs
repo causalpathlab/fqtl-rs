@@ -279,9 +279,9 @@ pub struct GenotypeInputParams {
     pub keep: Option<Box<str>>,
     /// Remove these individuals (file path or comma-separated IIDs).
     pub remove: Option<Box<str>>,
-    /// Mean-impute missing calls; else keep them as NaN, for a fit that
-    /// leaves them out.
-    pub impute_missing: bool,
+    /// Fill each missing call with its variant's mean dosage as it is read;
+    /// else keep it as NaN, for a fit that masks or imputes it.
+    pub fill_missing_by_mean: bool,
 }
 
 /// LD blocks: an external BED file, or estimation settings.
@@ -442,7 +442,7 @@ pub fn read_genotypes(args: &GenotypeInputParams) -> Result<GenotypeMatrix> {
     let region = GenomicRegion::new(args.chromosome.clone(), args.left_bound, args.right_bound);
 
     let mut reader = BedReader::new(&args.bed_prefix)?;
-    reader.impute_missing(args.impute_missing);
+    reader.fill_missing_by_mean(args.fill_missing_by_mean);
     let mut geno = reader.read(args.max_individuals, Some(region))?;
 
     // Apply --keep / --remove individual filtering

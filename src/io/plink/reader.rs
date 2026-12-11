@@ -361,20 +361,24 @@ impl PlinkBed {
 /// PLINK BED format reader
 pub struct BedReader {
     bed: PlinkBed,
-    impute: bool,
+    fill_missing_by_mean: bool,
 }
 
 impl BedReader {
-    /// Create a new BED reader from file prefix; it mean-imputes missing calls.
+    /// Create a new BED reader from file prefix; it fills each missing call
+    /// with its variant's mean dosage.
     pub fn new(bed_prefix: &str) -> Result<Self> {
         let bed = PlinkBed::new(bed_prefix)?;
-        Ok(Self { bed, impute: true })
+        Ok(Self {
+            bed,
+            fill_missing_by_mean: true,
+        })
     }
 
-    /// Whether missing calls are mean-imputed (the default), or kept as NaN
-    /// for a fit that leaves them out.
-    pub fn impute_missing(&mut self, on: bool) {
-        self.impute = on;
+    /// Whether each missing call is filled with its variant's mean dosage
+    /// (the default), or kept as NaN for a fit that masks or imputes it.
+    pub fn fill_missing_by_mean(&mut self, on: bool) {
+        self.fill_missing_by_mean = on;
     }
 }
 
@@ -457,7 +461,7 @@ impl GenotypeReader for BedReader {
 
         let (n, m) = (genotypes.nrows(), genotypes.ncols());
         let mut genotypes = genotypes;
-        if self.impute {
+        if self.fill_missing_by_mean {
             let filled = fill_missing_with_means(&mut genotypes);
             if filled > 0 {
                 info!("Imputed {filled} missing genotype values");
@@ -614,7 +618,7 @@ mod tests {
         let mut reader = BedReader::new(prefix_str).unwrap();
         let imputed = reader.read(None, None).unwrap().genotypes;
         assert_eq!(imputed[(1, 1)], 1.0);
-        reader.impute_missing(false);
+        reader.fill_missing_by_mean(false);
         let kept = reader.read(None, None).unwrap().genotypes;
         assert!(kept[(1, 1)].is_nan());
         assert_eq!(kept[(0, 1)], 0.0);

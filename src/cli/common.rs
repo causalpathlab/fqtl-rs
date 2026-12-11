@@ -285,7 +285,7 @@ impl From<&GenotypeArgs> for GenotypeInputParams {
             max_individuals: a.max_individuals,
             keep: a.keep.clone(),
             remove: a.remove.clone(),
-            impute_missing: true,
+            fill_missing_by_mean: true,
         }
     }
 }

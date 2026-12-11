@@ -90,7 +90,7 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
     // missing calls stay missing (unless --impute-missing): each block fills
     // them with the variant's mean
     let mut geno = read_genotypes(&GenotypeInputParams {
-        impute_missing: false,
+        fill_missing_by_mean: false,
         ..GenotypeInputParams::from(&args.genotypes)
     })?;
     let pheno = args
