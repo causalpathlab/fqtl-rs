@@ -130,9 +130,14 @@ pub fn list() -> Vec<Value> {
         }),
         json!({
             "name": "cluster_status",
-            "description": "A run's tasks by state (done, failed, running, pending, lost, \
-                            cancelled), the failed ones' exit and log tail, and the merge's state; \
-                            every run under fqtl-runs/ if none is named.",
+            "description": format!(
+                "A run's tasks by state (done, failed, running, pending, ending, lost, \
+                 cancelled), the failed ones' exit and log tail, and the merge's state; every \
+                 run under fqtl-runs/ if none is named. A Slurm task that left the queue \
+                 without a visible exit record is ending for {} s after its last write (a \
+                 shared file system can show it late), then lost.",
+                crate::cluster::ENDING_GRACE.as_secs()
+            ),
             "inputSchema": {"type": "object", "properties": {
                 "run": run,
                 "runs_dir": runs_dir,

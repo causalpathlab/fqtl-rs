@@ -14,7 +14,7 @@ use crate::mcp::check_command;
 use anyhow::{bail, ensure, Context, Result};
 use fqtl_rs::io::results::ensure_no_outputs;
 use run::{task_state, Queued, Resources, RunSpec, TaskFiles, TaskSpec, TaskState};
-pub use run::{Executor, RunDir};
+pub use run::{Executor, RunDir, ENDING_GRACE};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -414,7 +414,7 @@ struct States {
 /// Every task's state.
 fn states(run: &RunDir, spec: &RunSpec) -> Result<States> {
     let cancelled = run.path("cancelled.json").exists();
-    let files: Vec<TaskFiles> = (0..spec.tasks.len()).map(|i| run.task_files(i)).collect();
+    let mut files: Vec<TaskFiles> = (0..spec.tasks.len()).map(|i| run.task_files(i)).collect();
     let (queued, executor): (Vec<Queued>, Value) = match spec.executor {
         Executor::Slurm => {
             // ask only about the arrays that still have a task without an end
@@ -424,12 +424,17 @@ fn states(run: &RunDir, spec: &RunSpec) -> Result<States> {
                 .collect();
             let ids: Vec<&str> = open.iter().map(|s| s.job_id.as_str()).collect();
             match slurm::queue(&open) {
-                Some(q) => (
-                    (0..files.len())
-                        .map(|i| q.get(&i).copied().unwrap_or(Queued::Gone))
-                        .collect(),
-                    json!({"slurm_jobs": ids}),
-                ),
+                Some(q) => {
+                    let queued = (0..files.len())
+                        .map(|i| match q.get(&i) {
+                            Some(&state) => state,
+                            // a cancelled run's tasks are cancelled however they ended
+                            None if cancelled => Queued::Gone,
+                            None => run.recheck_gone(i, &mut files[i]),
+                        })
+                        .collect();
+                    (queued, json!({"slurm_jobs": ids}))
+                }
                 None => (
                     vec![Queued::Unknown; files.len()],
                     json!({"slurm_jobs": ids, "queue": "squeue failed"}),
@@ -615,15 +620,17 @@ pub fn resubmit(req: ResubmitRequest) -> Result<Value> {
         .filter(|&i| {
             matches!(
                 states[i],
-                TaskState::Pending | TaskState::Running | TaskState::Unknown
+                TaskState::Pending | TaskState::Running | TaskState::Ending | TaskState::Unknown
             )
         })
         .collect();
     ensure!(
         busy.is_empty(),
-        "{} tasks are still queued or running (e.g. task {}): wait, or cancel the run first",
+        "{} tasks are still queued, running or ending (e.g. task {}, {}): wait, or cancel \
+         the run first",
         busy.len(),
-        busy[0]
+        busy[0],
+        states[busy[0]].as_str()
     );
     let rerun: Vec<usize> = (0..states.len())
         .filter(|&i| states[i] != TaskState::Done)
