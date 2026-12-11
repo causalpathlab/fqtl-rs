@@ -190,12 +190,14 @@ fn run_command(
 }
 
 /// Whether task `j` finished. Its `exit.json` gets a minute to show up on a
-/// shared file system.
+/// shared file system, looked for in a fresh listing of its folder.
 fn upstream_finished(run: &RunDir, j: usize) -> bool {
     let start = Instant::now();
     loop {
-        if let Some(exit) = run.task_files(j).exit {
-            return exit["finished"] == true;
+        let mut files = run.task_files(j);
+        run.recheck_gone(j, &mut files);
+        if files.exit.is_some() {
+            return files.finished();
         }
         if start.elapsed() > UPSTREAM_WAIT {
             return false;

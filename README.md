@@ -123,7 +123,7 @@ arrays, or as background processes on the server's machine (`executor: local`).
 | Tool | What it does |
 |---|---|
 | `cluster_submit` | `command`, `flags`, then `shards: N` (N fit shards, then a merge into `output` once they all end) or `tasks: [{...}, ...]` (one task per object, its flags over `flags`); `executor: slurm\|local`; resources `threads`, `mem_gb`, `time_mins`, `partition`, `account`, `prologue` (shell lines before each task, e.g. `module load ...`), `max_running`. Every task is checked with fqtl's parser before anything is submitted |
-| `cluster_status` | a run's tasks by state (done, failed, running, pending, lost, cancelled), each failed task's exit and log tail, and the merge's state; with no run, every run |
+| `cluster_status` | a run's tasks by state (done, failed, running, pending, ending, lost, cancelled), each failed task's exit and log tail, and the merge's state; with no run, every run. A Slurm task gone from the queue without a visible `exit.json` is `ending` for a few minutes after its last write (a shared file system can show the file late), then `lost` |
 | `cluster_resubmit` | runs again every task that did not finish, keeping the earlier attempts, optionally with more time, memory or threads; refused while tasks are queued or running, or if their inputs changed |
 | `cluster_cancel` | cancels a run's own job arrays, by id |
 
