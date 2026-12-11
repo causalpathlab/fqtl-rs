@@ -43,18 +43,54 @@ fn susie_pip(g: &DMatrix<f64>, y: &[f64]) -> Vec<f64> {
         .pip
 }
 
-/// Per-variant PIP and round-1 z of one method.
-type Fit = (Vec<f64>, Vec<f64>);
+/// Per variant: PIP, round-1 z, final-round z, and the effect whose credible
+/// set holds it (largest alpha) of one method.
+struct Fit {
+    pip: Vec<f64>,
+    z1: Vec<f64>,
+    zlast: Vec<f64>,
+    effect: Vec<Option<usize>>,
+}
+
+/// Per variant, its largest squared correlation with a causal variant.
+fn r2_causal(g: &DMatrix<f64>, causal: &[usize]) -> Vec<f64> {
+    let n = g.nrows() as f64;
+    let std: Vec<Vec<f64>> = (0..g.ncols())
+        .map(|j| {
+            let c = g.column(j);
+            let m = c.mean();
+            let sd = (c.iter().map(|v| (v - m).powi(2)).sum::<f64>() / n).sqrt();
+            c.iter()
+                .map(|v| if sd > 0.0 { (v - m) / sd } else { 0.0 })
+                .collect()
+        })
+        .collect();
+    (0..g.ncols())
+        .map(|j| {
+            causal
+                .iter()
+                .map(|&k| {
+                    let r: f64 = std[j].iter().zip(&std[k]).map(|(a, b)| a * b).sum::<f64>() / n;
+                    r * r
+                })
+                .fold(0.0, f64::max)
+        })
+        .collect()
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out = args.get(1).expect("output tsv");
     let reps: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
     // "w" (default): source of W; "noise": non-Gaussian outcome noise;
-    // "estimator": AIPW vs Hájek
+    // "estimator": AIPW vs Hájek; "ld": AIPW vs Hájek at dense LD
     let suite = args.get(3).map_or("w", String::as_str);
     let mut f = std::fs::File::create(out).unwrap();
-    writeln!(f, "scenario\trep\tmethod\tvariant\tcausal\tmode\tpip\tz1").unwrap();
+    writeln!(
+        f,
+        "scenario\trep\tmethod\tvariant\tcausal\tmode\tpip\tz1\tzlast\teffect\tr2_causal"
+    )
+    .unwrap();
 
     // (label, fst, pve_conf, ld_rho, noise)
     let scenarios: Vec<(String, f64, f64, f64, NoiseModel)> = match suite {
@@ -78,6 +114,27 @@ fn main() {
             ]
         })
         .collect(),
+        "ld" => [0.9, 0.95]
+            .into_iter()
+            .flat_map(|rho| {
+                [
+                    (
+                        format!("LD {rho}, no confounding"),
+                        0.0,
+                        0.0,
+                        rho,
+                        NoiseModel::Gaussian,
+                    ),
+                    (
+                        format!("LD {rho}, ancestry -> G and Y"),
+                        0.15,
+                        0.25,
+                        rho,
+                        NoiseModel::Gaussian,
+                    ),
+                ]
+            })
+            .collect(),
         "estimator" => vec![
             ("no confounding".into(), 0.0, 0.0, 0.7, NoiseModel::Gaussian),
             (
@@ -142,15 +199,32 @@ fn main() {
             };
             let run = |w: &DMatrix<f64>, prm: &NattoParams| -> Fit {
                 let res = fit_natto(&sim.y, &g, w, prm).unwrap();
-                let z1 = res.first().z_wald.clone();
-                (res.pip, z1)
+                let effect = (0..p)
+                    .map(|j| {
+                        (0..res.alpha.len())
+                            .filter(|&l| res.credible_sets[l].contains(&j))
+                            .max_by(|&a, &b| res.alpha[a][j].total_cmp(&res.alpha[b][j]))
+                    })
+                    .collect();
+                Fit {
+                    z1: res.first().z_wald.clone(),
+                    zlast: res.last().z_wald.clone(),
+                    pip: res.pip,
+                    effect,
+                }
             };
-            let susie = |pip: Vec<f64>| (pip, vec![f64::NAN; p]);
+            let susie = |pip: Vec<f64>| Fit {
+                pip,
+                z1: vec![f64::NAN; p],
+                zlast: vec![f64::NAN; p],
+                effect: vec![None; p],
+            };
+            let r2 = r2_causal(&g, &sim.causal);
             let hajek = NattoParams {
                 estimator: Estimator::Hajek,
                 ..np.clone()
             };
-            let methods: Vec<(&str, Fit)> = if suite == "estimator" {
+            let methods: Vec<(&str, Fit)> = if suite == "estimator" || suite == "ld" {
                 vec![
                     ("NATTO AIPW | true W", run(&sim.covar, &np)),
                     ("NATTO Hajek | true W", run(&sim.covar, &hajek)),
@@ -176,12 +250,18 @@ fn main() {
                     ),
                 ]
             };
-            for (m, (pip, z1)) in methods {
+            for (m, fit) in methods {
+                let Fit {
+                    pip,
+                    z1,
+                    zlast,
+                    effect,
+                } = fit;
                 for (j, v) in pip.iter().enumerate().take(p) {
                     let c = sim.causal.iter().position(|&k| k == j);
                     writeln!(
                         f,
-                        "{label}\t{r}\t{m}\t{}\t{}\t{}\t{v:.6}\t{:.6}",
+                        "{label}\t{r}\t{m}\t{}\t{}\t{}\t{v:.6}\t{:.6}\t{:.6}\t{}\t{:.4}",
                         j + 1,
                         c.is_some() as u8,
                         c.map_or(
@@ -192,7 +272,10 @@ fn main() {
                             },
                             |c| sim.modes[c].name()
                         ),
-                        z1[j]
+                        z1[j],
+                        zlast[j],
+                        effect[j].map_or("NA".to_string(), |l| (l + 1).to_string()),
+                        r2[j]
                     )
                     .unwrap();
                 }
