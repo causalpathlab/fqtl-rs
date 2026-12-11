@@ -113,9 +113,18 @@ pub struct FitNattoArgs {
         value_parser = within(0.0..0.5),
         default_value_t = 0.01,
         help_heading = "NATTO",
-        help = "Clip propensities to [clip, 1-clip]"
+        help = "Drop a cut's samples with a propensity outside [trim, 1-trim]"
     )]
-    pub clip: f64,
+    pub trim: f64,
+
+    #[arg(
+        long,
+        value_parser = within(0.0..=1.0),
+        default_value_t = 0.05,
+        help_heading = "NATTO",
+        help = "Set a cut aside in a later round when it trims more than this fraction of its samples beyond its round-1 (W only) fraction"
+    )]
+    pub max_trimmed: f64,
 
     #[arg(
         long,
@@ -260,7 +269,8 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
         num_components: args.num_components,
         num_folds: args.num_folds,
         coverage: args.coverage,
-        clip: args.clip,
+        trim: args.trim,
+        max_trimmed: args.max_trimmed,
         // Bonferroni over every variant a trait is tested at: its own block
         // with --genes, else every block
         cutoff: args

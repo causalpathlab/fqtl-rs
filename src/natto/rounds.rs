@@ -74,8 +74,18 @@ pub struct NattoParams {
     pub num_folds: usize,
     /// Credible-set level `rho`.
     pub coverage: f64,
-    /// Propensities are clipped to `[clip, 1 - clip]`.
-    pub clip: f64,
+    /// A cut's samples with a propensity outside `[trim, 1 - trim]` are
+    /// dropped from its contrast (not clipped: a clipped propensity is wrong),
+    /// so the cut estimates the effect in its overlap population, which can
+    /// differ between cuts, variants and rounds.
+    pub trim: f64,
+    /// In a later round, a cut is set aside when more than this fraction of
+    /// its samples are dropped that round 1 (propensity on `W` alone) kept.
+    /// Those come from the selected effects' eta, as for a
+    /// proxy in LD with one, whose overlap is then too small to stand for the
+    /// samples; trimming that `W` alone causes, such as an allele absent from
+    /// one ancestry, never sets a cut aside.
+    pub max_trimmed: f64,
     /// Stopping cutoff on `|z|`; `None` = `qnorm(1 - 0.05 / (2p))`.
     pub cutoff: Option<f64>,
     /// ABF prior sd of an effect, as a fraction of `sd(Y)`.
@@ -107,7 +117,8 @@ impl Default for NattoParams {
             num_components: 10,
             num_folds: 5,
             coverage: 0.95,
-            clip: 0.01,
+            trim: 0.01,
+            max_trimmed: 0.05,
             cutoff: None,
             prior_sd_ratio: 0.2,
             min_arm: 10,
@@ -270,10 +281,41 @@ struct Effect {
 }
 
 struct VariantFit {
+    /// Cuts set aside for too many extreme propensities.
+    set_aside: usize,
     agg: Aggregate,
     /// `(theta, IJ variance)` per cut; the influence functions are not kept.
     cuts: [Option<(f64, f64)>; NUM_CUTS],
 }
+
+/// Whether a propensity is inside `[trim, 1 - trim]` (and `(0, 1)`): its
+/// sample stays in the cut's contrast.
+fn inside(e: f64, trim: f64) -> bool {
+    e > 0.0 && e < 1.0 && e >= trim && e <= 1.0 - trim
+}
+
+/// One cut's cross-fitted propensity per sample, with the samples (ascending)
+/// whose propensity is outside `[trim, 1 - trim]`: those its contrast drops.
+struct Propensity {
+    e: Vec<f64>,
+    trimmed: Vec<usize>,
+}
+
+impl Propensity {
+    fn new(e: Vec<f64>, trim: f64) -> Self {
+        let trimmed = (0..e.len()).filter(|&i| !inside(e[i], trim)).collect();
+        Self { e, trimmed }
+    }
+}
+
+/// Per cut, its propensity (`None`: not estimated).
+type Propensities = [Option<Propensity>; NUM_CUTS];
+
+/// Per cut, its round-1 trimmed samples (`None`: no baseline, never set aside).
+type Baseline = [Option<Vec<usize>>; NUM_CUTS];
+
+/// No baseline: round 1, or a variant without a round 1.
+const NO_BASELINE: Baseline = [None, None];
 
 /// Exposure of cut `c` (0-based): `G >= c + 1`.
 #[inline]
@@ -283,6 +325,17 @@ pub fn exposed(g: f64, cut: usize) -> bool {
 
 /// One variant's propensity coefficients: per cut, per fold.
 type Starts = [Option<Vec<DVector<f64>>>; NUM_CUTS];
+
+/// What later rounds take from a variant's round 1 (propensities on `W`).
+#[derive(Default)]
+struct RoundOne {
+    /// Propensity coefficients (on `[1, W]`): later rounds' fits start there,
+    /// their eta columns at 0.
+    starts: Starts,
+    /// Per cut, its trimmed samples (ascending), the baseline of
+    /// [`NattoParams::max_trimmed`]; `None` when the cut was not fitted.
+    trimmed: Baseline,
+}
 
 /// The outcome-free part of a fit on one set of samples: dosages, confounders,
 /// folds, usable cuts and propensities. Shared by every trait fitted together.
@@ -406,7 +459,7 @@ impl<'a> Shared<'a> {
     }
 
     /// Cross-fitted propensity of each cut with exposures `arms` on `designs`,
-    /// clipped, with each cut's fold coefficients; the `left_out` samples are
+    /// with each cut's fold coefficients; the `left_out` samples are
     /// weighted 0. Fits start from `starts` (per cut, per fold).
     fn propensities(
         &self,
@@ -415,7 +468,6 @@ impl<'a> Shared<'a> {
         designs: &FoldDesigns,
         left_out: &[usize],
     ) -> [Option<CrossFit>; NUM_CUTS] {
-        let clip = self.params.clip;
         let weights = (!left_out.is_empty()).then(|| {
             let mut w = vec![1.0; self.g.nrows()];
             for &i in left_out {
@@ -430,14 +482,6 @@ impl<'a> Shared<'a> {
             designs,
             &self.logit,
         )
-        .map(|fit| {
-            fit.map(|mut fit| {
-                fit.e
-                    .iter_mut()
-                    .for_each(|v| *v = v.clamp(clip, 1.0 - clip));
-                fit
-            })
-        })
     }
 }
 
@@ -465,6 +509,10 @@ struct Outcome {
     w0: f64,
     /// Fewest observed samples in each arm of a cut that is estimated.
     min_arm: usize,
+    /// A cut's samples with a propensity outside `[trim, 1 - trim]` are dropped.
+    trim: f64,
+    /// See [`NattoParams::max_trimmed`].
+    max_trimmed: f64,
 }
 
 impl Outcome {
@@ -494,6 +542,8 @@ impl Outcome {
             obs: (obs.len() < n).then_some(obs),
             w0: (params.prior_sd_ratio * ysd).powi(2),
             min_arm: params.min_arm,
+            trim: params.trim,
+            max_trimmed: params.max_trimmed,
         })
     }
 
@@ -511,42 +561,79 @@ impl Outcome {
     }
 
     /// Both cut contrasts of one variant on the observed samples, and their
-    /// aggregate. A cut usable on all samples is left out when either arm has
-    /// fewer than `min_arm` observed samples.
+    /// aggregate. Each cut drops its samples with a propensity outside
+    /// `[trim, 1 - trim]`, and is set aside when more than `max_trimmed` of
+    /// its samples are dropped that its `base_trimmed` (round 1's trimmed
+    /// samples; `None`: never set aside) does not hold, or, on a subset, when
+    /// either arm has fewer than `min_arm` samples.
     /// `left_out`: samples (ascending) also left out, such as the variant's
     /// missing calls. `mu`: the expected outcomes, per sample.
     fn fit(
         &self,
         arms: &[Option<Vec<bool>>; NUM_CUTS],
-        props: &[Option<Vec<f64>>; NUM_CUTS],
+        props: &Propensities,
         left_out: &[usize],
         mu: Option<&[f64]>,
+        base_trimmed: &Baseline,
     ) -> VariantFit {
         // the trait's observed samples without the left-out ones; `None`:
         // every sample
         let obs = (self.obs.is_some() || !left_out.is_empty()).then(|| self.rows_without(left_out));
-        let y: Cow<[f64]> = match &obs {
-            Some(obs) => Cow::Owned(obs.iter().map(|&i| self.y_all[i]).collect()),
-            None => Cow::Borrowed(&self.y_all),
-        };
+        let n = obs.as_ref().map_or(self.y_all.len(), Vec::len);
+        let sample = |k: usize| obs.as_ref().map_or(k, |o| o[k]);
+        let mut set_aside = 0;
         let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
-            let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
-            Some(match &obs {
-                None => estimate_aipw(&y, a, e, mu.map(|m| (m, m))),
-                Some(obs) => {
-                    let a: Vec<bool> = obs.iter().map(|&i| a[i]).collect();
-                    let exposed = a.iter().filter(|&&x| x).count();
-                    if exposed.min(a.len() - exposed) < self.min_arm {
-                        return None;
-                    }
-                    let at = |v: &[f64]| -> Vec<f64> { obs.iter().map(|&i| v[i]).collect() };
-                    let m = mu.map(at);
-                    estimate_aipw(&y, &a, &at(e), m.as_deref().map(|m| (m, m)))
+            let (a, p) = (arms[c].as_ref()?, props[c].as_ref()?);
+            let e = &p.e;
+            // the cut's trimmed samples among its n
+            let dropped: Cow<[usize]> = match &obs {
+                None => Cow::Borrowed(&p.trimmed),
+                Some(o) => Cow::Owned(
+                    p.trimmed
+                        .iter()
+                        .copied()
+                        .filter(|i| o.binary_search(i).is_ok())
+                        .collect(),
+                ),
+            };
+            if let Some(base) = &base_trimmed[c] {
+                // trimmed now but not in round 1
+                let newly = dropped
+                    .iter()
+                    .filter(|i| base.binary_search(i).is_err())
+                    .count();
+                if newly as f64 > self.max_trimmed * n as f64 {
+                    set_aside += 1;
+                    return None;
                 }
-            })
+            }
+            if obs.is_none() && dropped.is_empty() {
+                return Some(estimate_aipw(&self.y_all, a, e, mu.map(|m| (m, m))));
+            }
+            // positions among the n samples of the ones kept
+            let mut skip = dropped.iter().peekable();
+            let kept: Vec<usize> = (0..n)
+                .filter(|&k| {
+                    let i = sample(k);
+                    while skip.next_if(|&&d| d < i).is_some() {}
+                    skip.peek() != Some(&&i)
+                })
+                .collect();
+            let rows: Vec<usize> = kept.iter().map(|&k| sample(k)).collect();
+            let a: Vec<bool> = rows.iter().map(|&i| a[i]).collect();
+            let exposed = a.iter().filter(|&&x| x).count();
+            if exposed.min(a.len() - exposed) < self.min_arm.max(1) {
+                return None;
+            }
+            let at = |v: &[f64]| -> Vec<f64> { rows.iter().map(|&i| v[i]).collect() };
+            let m = mu.map(at);
+            let contrast =
+                estimate_aipw(&at(&self.y_all), &a, &at(e), m.as_deref().map(|m| (m, m)));
+            Some(contrast.spread(&kept, n))
         });
         let agg = aggregate(&cuts.each_ref().map(Option::as_ref), self.w0);
         VariantFit {
+            set_aside,
             agg,
             cuts: cuts.map(|c| c.map(|c| (c.theta, c.ij_var()))),
         }
@@ -556,9 +643,8 @@ impl Outcome {
 /// One trait's rounds.
 struct Ctx<'a> {
     shared: &'a Shared<'a>,
-    /// Each variant's round-1 propensity coefficients (on `[1, W]`): later
-    /// rounds' fits start there, their eta columns at 0.
-    starts: &'a [Starts],
+    /// Each variant's round 1.
+    round_one: &'a [RoundOne],
     out: &'a Outcome,
     /// Trait index when several traits are fitted together: their round logs
     /// are labelled and go to Debug; a lone trait's go to Info.
@@ -607,13 +693,24 @@ impl Ctx<'_> {
                         own.as_deref()
                     }
                 };
-                self.out.fit(&ex.arms, &ex.props, &ex.left_out, m)
+                let base = self.round_one.get(j).map_or(&NO_BASELINE, |r| &r.trimmed);
+                self.out.fit(&ex.arms, &ex.props, &ex.left_out, m, base)
             })
             .collect();
+        let set_aside: usize = fits.iter().map(|f| f.set_aside).sum();
+        if set_aside > 0 {
+            self.log(format_args!(
+                "{set_aside} cuts set aside: propensities newly outside [{}, {}] (not on W \
+                 alone) for over {}% of their samples",
+                self.out.trim,
+                1.0 - self.out.trim,
+                100.0 * self.out.max_trimmed
+            ));
+        }
         round_stats(&fits, prior)
     }
 
-    /// Variant `j`'s exposures, clipped propensities and left-out samples in
+    /// Variant `j`'s exposures, propensities and left-out samples in
     /// the round of `inp`.
     fn exposures(&self, inp: &RoundInputs, j: usize) -> Exposures {
         let sh = self.shared;
@@ -629,13 +726,13 @@ impl Ctx<'_> {
                     &own
                 }
             };
-            (designs, self.starts.get(j))
+            (designs, self.round_one.get(j).map(|r| &r.starts))
         };
         let left_out = sh.left_out(j, &inp.undetermined).into_owned();
         let arms = sh.arms(j, &left_out);
         let props = sh
             .propensities(&arms, starts, designs, &left_out)
-            .map(|fit| fit.map(|fit| fit.e));
+            .map(|fit| fit.map(|fit| Propensity::new(fit.e, sh.params.trim)));
         Exposures {
             arms,
             props,
@@ -674,11 +771,11 @@ impl Ctx<'_> {
     }
 }
 
-/// One variant's exposure per cut, its clipped propensities and the samples
+/// One variant's exposure per cut, its propensities and the samples
 /// left out of its fits.
 struct Exposures {
     arms: [Option<Vec<bool>>; NUM_CUTS],
-    props: [Option<Vec<f64>>; NUM_CUTS],
+    props: Propensities,
     left_out: Vec<usize>,
 }
 
@@ -761,7 +858,7 @@ impl<'a> RoundInputs<'a> {
 /// propensity coefficients, which start its later rounds' fits. With AIPW,
 /// each trait's expected outcome on `W`; its features, and its fit for every
 /// fully observed trait, are shared.
-fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<Starts>) {
+fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<RoundOne>) {
     let p = shared.g.ncols();
     let mus: Vec<Option<Vec<f64>>> = if shared.params.estimator == Estimator::Aipw {
         let features = shared.features(&[], &[]);
@@ -780,26 +877,27 @@ fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<Sta
     } else {
         vec![None; outs.len()]
     };
-    let (per_variant, starts): (Vec<Vec<VariantFit>>, Vec<Starts>) = (0..p)
+    let (per_variant, round_one): (Vec<Vec<VariantFit>>, Vec<RoundOne>) = (0..p)
         .into_par_iter()
         .map(|j| {
-            let arms = shared.arms(j, &shared.missing[j]);
-            let mut coefs: Starts = Default::default();
-            let mut props: [Option<Vec<f64>>; NUM_CUTS] = Default::default();
-            let fits = shared.propensities(&arms, None, &shared.base, &shared.missing[j]);
+            let missing = &shared.missing[j];
+            let arms = shared.arms(j, missing);
+            let mut one = RoundOne::default();
+            let mut props: Propensities = Default::default();
+            let fits = shared.propensities(&arms, None, &shared.base, missing);
             for (c, fit) in fits.into_iter().enumerate() {
                 if let Some(CrossFit { e, coef }) = fit {
-                    props[c] = Some(e);
-                    coefs[c] = Some(coef);
+                    props[c] = Some(Propensity::new(e, shared.params.trim));
+                    one.starts[c] = Some(coef);
                 }
             }
-            (
-                outs.iter()
-                    .zip(&mus)
-                    .map(|(o, m)| o.fit(&arms, &props, &shared.missing[j], m.as_deref()))
-                    .collect(),
-                coefs,
-            )
+            let fits = outs
+                .iter()
+                .zip(&mus)
+                .map(|(o, m)| o.fit(&arms, &props, missing, m.as_deref(), &NO_BASELINE))
+                .collect();
+            one.trimmed = props.map(|p| p.map(|p| p.trimmed));
+            (fits, one)
         })
         .unzip();
     let mut by_trait: Vec<Vec<VariantFit>> = outs.iter().map(|_| Vec::with_capacity(p)).collect();
@@ -810,7 +908,7 @@ fn first_rounds(shared: &Shared, outs: &[&Outcome]) -> (Vec<RoundStats>, Vec<Sta
     }
     let prior = prior_excluding(p, std::iter::empty());
     let stats = by_trait.iter().map(|f| round_stats(f, &prior)).collect();
-    (stats, starts)
+    (stats, round_one)
 }
 
 /// Which cuts have at least `min_arm` samples in both arms of every training
@@ -916,7 +1014,7 @@ pub fn fit_natto_traits(
         })
         .collect();
     let ok: Vec<&Outcome> = outs.iter().filter_map(|o| o.as_ref().ok()).collect();
-    let (firsts, starts) = if ok.is_empty() {
+    let (firsts, round_one) = if ok.is_empty() {
         (Vec::new(), Vec::new())
     } else {
         first_rounds(&shared, &ok)
@@ -934,7 +1032,7 @@ pub fn fit_natto_traits(
             let (out, first) = job?;
             let ctx = Ctx {
                 shared: &shared,
-                starts: &starts,
+                round_one: &round_one,
                 out: &out,
                 trait_idx: several.then_some(trait_idx),
             };
@@ -1094,9 +1192,14 @@ fn validate(g: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<
         "dosages must be 0, 1 or 2 (NaN where missing)"
     );
     ensure!(
-        (0.0..0.5).contains(&params.clip),
-        "clip must be in [0, 0.5), got {}",
-        params.clip
+        (0.0..0.5).contains(&params.trim),
+        "trim must be in [0, 0.5), got {}",
+        params.trim
+    );
+    ensure!(
+        (0.0..=1.0).contains(&params.max_trimmed),
+        "max_trimmed must be in [0, 1], got {}",
+        params.max_trimmed
     );
     ensure!(
         params.coverage > 0.0 && params.coverage < 1.0,
@@ -1453,9 +1556,14 @@ mod tests {
                 };
                 let a_obs: Vec<bool> = obs.iter().map(|&i| a[i]).collect();
                 let e_obs: Vec<f64> = obs.iter().map(|&i| e[i]).collect();
-                let want = estimate_aipw(&y_obs, &a_obs, &e_obs, None);
-                assert_eq!(first.theta_cut[c][j], want.theta, "variant {j} cut {c}");
-                assert_eq!(first.se_cut[c][j], want.ij_var().sqrt());
+                match trimmed(&y_obs, &a_obs, &e_obs, &prm) {
+                    None => assert!(first.theta_cut[c][j].is_nan(), "variant {j} cut {c}"),
+                    Some((theta, var)) => {
+                        assert_eq!(first.theta_cut[c][j], theta, "variant {j} cut {c}");
+                        let se = first.se_cut[c][j];
+                        assert!((se - var.sqrt()).abs() <= 1e-12 * se, "variant {j} cut {c}");
+                    }
+                }
             }
         }
     }
@@ -1518,13 +1626,143 @@ mod tests {
         );
         for c in 0..NUM_CUTS {
             if let (Some(d), Some(e)) = (&direct[c], &props[c]) {
-                let clipped: Vec<f64> =
-                    d.e.iter()
-                        .map(|v| v.clamp(prm.clip, 1.0 - prm.clip))
-                        .collect();
-                assert_eq!(&clipped, e);
+                assert_eq!(&d.e, e);
             }
         }
+    }
+
+    /// The round-1 Hájek contrast `(theta, IJ variance)` on the samples whose
+    /// propensity is inside `[trim, 1 - trim]`, written out; `None` when an
+    /// arm is thinner than `min_arm`.
+    fn trimmed(y: &[f64], a: &[bool], e: &[f64], prm: &NattoParams) -> Option<(f64, f64)> {
+        let kept: Vec<usize> = (0..y.len()).filter(|&i| inside(e[i], prm.trim)).collect();
+        let a: Vec<bool> = kept.iter().map(|&i| a[i]).collect();
+        let exposed = a.iter().filter(|&&x| x).count();
+        if exposed.min(a.len() - exposed) < prm.min_arm.max(1) {
+            return None;
+        }
+        let at = |v: &[f64]| -> Vec<f64> { kept.iter().map(|&i| v[i]).collect() };
+        let c = estimate_aipw(&at(y), &a, &at(e), None);
+        Some((c.theta, c.ij_var()))
+    }
+
+    /// `props`' cut `c` with its propensities changed by `f`.
+    fn set_e(props: &mut Propensities, c: usize, f: impl FnOnce(&mut [f64])) {
+        let mut e = props[c].take().expect("estimated cut").e;
+        f(&mut e);
+        props[c] = Some(Propensity::new(e, hajek().trim));
+    }
+
+    /// Variant 3's arms and round-1 propensities, and trait 0's outcome.
+    fn trim_case() -> (Vec<f64>, Outcome, Exposures) {
+        let (y, g, w) = three_traits(600, 20);
+        let prm = hajek();
+        let shared = Shared::new(&g, &w, &prm);
+        let arms = shared.arms(3, &[]);
+        let props = shared
+            .propensities(&arms, None, &shared.base, &[])
+            .map(|fit| fit.map(|fit| Propensity::new(fit.e, prm.trim)));
+        let ym = Masked::<DMatrix<f64>>::from_nan(&y).unwrap();
+        let y0: Vec<f64> = y.column(0).iter().copied().collect();
+        let ex = Exposures {
+            arms,
+            props,
+            left_out: vec![],
+        };
+        (y0, Outcome::new(&ym, 0, &prm).unwrap(), ex)
+    }
+
+    #[test]
+    fn a_cut_drops_its_samples_with_extreme_propensities() {
+        let (
+            y,
+            out,
+            Exposures {
+                arms, mut props, ..
+            },
+        ) = trim_case();
+        let n = y.len();
+        let m: Vec<f64> = y.iter().map(|v| 0.3 * v).collect();
+        // three samples outside [trim, 1 - trim] in cut 0: 0.5% of 600
+        let extreme = [5, 77, 400];
+        set_e(&mut props, 0, |e| {
+            for (k, &i) in extreme.iter().enumerate() {
+                e[i] = if k % 2 == 0 { 0.001 } else { 0.9995 };
+            }
+        });
+        let fit = out.fit(&arms, &props, &[], Some(&m), &NO_BASELINE);
+        let kept: Vec<usize> = (0..n).filter(|i| !extreme.contains(i)).collect();
+        let at = |v: &[f64]| -> Vec<f64> { kept.iter().map(|&i| v[i]).collect() };
+        let a: Vec<bool> = kept.iter().map(|&i| arms[0].as_ref().unwrap()[i]).collect();
+        let mk = at(&m);
+        let want = estimate_aipw(
+            &at(&y),
+            &a,
+            &at(&props[0].as_ref().unwrap().e),
+            Some((&mk, &mk)),
+        );
+        let (theta, var) = fit.cuts[0].expect("cut 0 kept");
+        assert_eq!(theta, want.theta);
+        assert!(
+            (var - want.ij_var()).abs() <= 1e-12 * var,
+            "{var} vs {}",
+            want.ij_var()
+        );
+        // cut 1 has no extreme propensity: all samples
+        if let (Some(a1), Some(p1)) = (&arms[1], &props[1]) {
+            let full = estimate_aipw(&y, a1, &p1.e, Some((&m, &m)));
+            assert_eq!(fit.cuts[1].unwrap().0, full.theta);
+        }
+    }
+
+    #[test]
+    fn round_one_records_each_cuts_trimmed_samples_on_w() {
+        let (y, mut g, w) = three_traits(600, 20);
+        g[(7, 2)] = f64::NAN;
+        let prm = NattoParams {
+            trim: 0.2,
+            ..hajek()
+        };
+        let shared = Shared::new(&g, &w, &prm);
+        let ym = Masked::<DMatrix<f64>>::from_nan(&y).unwrap();
+        let out = Outcome::new(&ym, 0, &prm).unwrap();
+        let (_, round_one) = first_rounds(&shared, &[&out]);
+        let mut some_trimmed = false;
+        for j in 0..20 {
+            let missing = &shared.missing[j];
+            let arms = shared.arms(j, missing);
+            let props = shared.propensities(&arms, None, &shared.base, missing);
+            for c in 0..NUM_CUTS {
+                let want: Option<Vec<usize>> = props[c]
+                    .as_ref()
+                    .map(|p| (0..600).filter(|&i| !inside(p.e[i], prm.trim)).collect());
+                some_trimmed |= want.as_ref().is_some_and(|w| !w.is_empty());
+                assert_eq!(round_one[j].trimmed[c], want, "variant {j} cut {c}");
+            }
+        }
+        assert!(some_trimmed);
+    }
+
+    #[test]
+    fn a_cut_trimmed_well_beyond_its_round_one_fraction_is_set_aside() {
+        let (
+            _,
+            out,
+            Exposures {
+                arms, mut props, ..
+            },
+        ) = trim_case();
+        // 40 of 600 (6.7%) outside
+        set_e(&mut props, 0, |e| e[..40].fill(0.999));
+        let fit = |base: Baseline| out.fit(&arms, &props, &[], None, &base);
+        // 6.7% newly trimmed (none in round 1): more than max_trimmed (5%)
+        assert!(fit([Some(vec![]), None]).cuts[0].is_none());
+        // 20 of them trimmed in round 1 too: 3.3% newly trimmed, kept
+        assert!(fit([Some((0..20).collect()), None]).cuts[0].is_some());
+        // round 1 trimmed other samples: still 6.7% newly trimmed
+        assert!(fit([Some((500..560).collect()), None]).cuts[0].is_none());
+        // no baseline (round 1, or no round-1 fit of the cut): never set aside
+        assert!(fit(NO_BASELINE).cuts[0].is_some());
     }
 
     #[test]
@@ -1541,7 +1779,7 @@ mod tests {
         let out = Outcome::new(&ym, 0, &prm).unwrap();
         let ctx = Ctx {
             shared: &shared,
-            starts: &[],
+            round_one: &[],
             out: &out,
             trait_idx: None,
         };
@@ -1559,11 +1797,11 @@ mod tests {
         let props = |left_out: &[usize]| {
             shared
                 .propensities(&arms, None, &designs, left_out)
-                .map(|fit| fit.map(|fit| fit.e))
+                .map(|fit| fit.map(|fit| Propensity::new(fit.e, prm.trim)))
         };
         let (want, kept_all) = (
-            out.fit(&arms, &props(&s), &s, None),
-            out.fit(&arms, &props(&[]), &[], None),
+            out.fit(&arms, &props(&s), &s, None, &NO_BASELINE),
+            out.fit(&arms, &props(&[]), &[], None, &NO_BASELINE),
         );
         let mut estimated = 0;
         for c in 0..NUM_CUTS {
