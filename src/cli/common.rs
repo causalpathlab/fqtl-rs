@@ -9,14 +9,13 @@ use fqtl_rs::genomics::impute::{impute_ld_blocks, ImputeCounts, LdImputeParams};
 use fqtl_rs::io::genotype::GenotypeMatrix;
 use fqtl_rs::io::plink::GenotypeInputParams;
 use fqtl_rs::io::results::{resolve_chromosome_path, CHROMOSOME_PLACEHOLDER};
-use fqtl_rs::io::text::{open_buf_writer, read_lines_of_words, read_lines_of_words_delim};
+use fqtl_rs::io::text::read_id_table;
 use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
 use fqtl_rs::summary_stats::{
     assign_traits, LdBlock, LdBlockInputParams, LdBlockParams, TraitAssignment,
 };
 use log::{info, warn};
 use nalgebra::{DMatrix, DVector};
-use rustc_hash::FxHashMap as HashMap;
 use serde::Serialize;
 
 // ── Run: output, threads, seed ───────────────────────────────────────────────
@@ -852,90 +851,6 @@ fn covariates_with_indicators(w: &DMatrix<f64>, names: &[Box<str>]) -> Result<DM
     } else {
         DMatrix::from_columns(&cols)
     })
-}
-
-/// Write a table [`read_id_table`] reads: a header `iid` then `names`, and one
-/// row per id of `values` (ids × names) in full precision, so it reads back
-/// to the same numbers.
-pub fn write_id_table(
-    path: &str,
-    ids: &[Box<str>],
-    names: &[Box<str>],
-    values: &DMatrix<f64>,
-) -> Result<()> {
-    use std::io::Write;
-    let mut w = open_buf_writer(path)?;
-    write!(w, "iid")?;
-    for name in names {
-        write!(w, "\t{name}")?;
-    }
-    writeln!(w)?;
-    for (id, row) in ids.iter().zip(values.row_iter()) {
-        write!(w, "{id}")?;
-        for v in row.iter() {
-            write!(w, "\t{v}")?;
-        }
-        writeln!(w)?;
-    }
-    w.flush()?;
-    info!("wrote {path}");
-    Ok(())
-}
-
-/// A numeric table keyed by its first column (individual id).
-pub struct IdTable {
-    /// Data column names (the id column excluded).
-    pub names: Vec<Box<str>>,
-    /// Row ids, in the file's order.
-    pub ids: Vec<Box<str>>,
-    pub rows: HashMap<Box<str>, Vec<f64>>,
-}
-
-/// Read a table with a header whose first column is the individual id. A
-/// tab-separated table keeps empty cells (missing values) in place; a table
-/// without tabs is split on whitespace. Every row must have one cell per column.
-pub fn read_id_table(path: &str) -> Result<IdTable> {
-    let tab = read_lines_of_words_delim(path, &['\t'][..], 0)?;
-    let tab = if tab.header.len() > 1 {
-        tab
-    } else {
-        read_lines_of_words(path, 0)?
-    };
-    let names: Vec<Box<str>> = tab.header.iter().skip(1).cloned().collect();
-    let mut rows = HashMap::default();
-    let mut ids = Vec::new();
-    let mut bad = 0usize;
-    for line in tab.lines {
-        if line.iter().all(|c| c.is_empty()) {
-            continue;
-        }
-        if line.len() != names.len() + 1 {
-            bail!(
-                "{path}: row '{}' has {} cells, the header {}",
-                line[0],
-                line.len(),
-                names.len() + 1
-            );
-        }
-        let vals: Vec<f64> = line[1..]
-            .iter()
-            .map(|v| {
-                v.parse::<f64>().unwrap_or_else(|_| {
-                    bad += 1;
-                    f64::NAN
-                })
-            })
-            .collect();
-        if rows.insert(line[0].clone(), vals).is_some() {
-            bail!("duplicate id '{}' in {}", line[0], path);
-        }
-        ids.push(line[0].clone());
-    }
-    if bad > 0 {
-        warn!("{path}: {bad} non-numeric cells read as missing");
-    }
-    info!("read {} rows from {path}", rows.len());
-    Ok(IdTable { names, ids, rows })
 }
 
 #[cfg(test)]

@@ -6,9 +6,12 @@
 //! partly reveal each variant's own genotype in its propensity model (Lemma 1,
 //! positivity) and absorb the causal signal.
 
+use crate::io::genotype::GenotypeMatrix;
 use crate::linalg::traits::{MatOps, RandomizedAlgs};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
+use log::info;
 use nalgebra::DMatrix;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet};
 
 /// Principal-component scores and the share of the total sum of squares each
 /// one explains.
@@ -50,6 +53,48 @@ pub fn compute_pcs(z: &DMatrix<f64>, k: usize) -> Result<PcScores> {
 /// dosage matrix `g` (n × m), by randomized SVD.
 pub fn compute_genotype_pcs(g: &DMatrix<f64>, k: usize) -> Result<DMatrix<f64>> {
     Ok(compute_pcs(&g.scale_columns(), k)?.scores)
+}
+
+/// Top `k` PCs of the genome-wide genotypes `gw`, for the individuals of
+/// `geno` in its order. Variants of `geno` (those being fine-mapped) are
+/// dropped from `gw`, since a PC built from them would reveal each one's own
+/// genotype.
+pub fn compute_ancestry_pcs(
+    gw: &GenotypeMatrix,
+    geno: &GenotypeMatrix,
+    k: usize,
+) -> Result<DMatrix<f64>> {
+    let row: HashMap<&str, usize> = gw
+        .individual_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_ref(), i))
+        .collect();
+    let tested: FxHashSet<&str> = geno.snp_ids.iter().map(|s| s.as_ref()).collect();
+    let cols: Vec<usize> = (0..gw.num_snps())
+        .filter(|&j| !tested.contains(gw.snp_ids[j].as_ref()))
+        .collect();
+    if cols.len() < gw.num_snps() {
+        info!(
+            "ancestry PCs: dropped {} variants that are also tested",
+            gw.num_snps() - cols.len()
+        );
+    }
+    let rows = geno
+        .individual_ids
+        .iter()
+        .map(|id| {
+            row.get(id.as_ref()).copied().with_context(|| {
+                format!("individual '{id}' missing from the genome-wide genotypes")
+            })
+        })
+        .collect::<Result<Vec<usize>>>()?;
+    let g = DMatrix::from_fn(rows.len(), cols.len(), |r, c| {
+        gw.genotypes[(rows[r], cols[c])] as f64
+    });
+    let pcs = compute_genotype_pcs(&g, k)?;
+    info!("ancestry PCs: {k} PCs from {} variants", cols.len());
+    Ok(pcs)
 }
 
 #[cfg(test)]

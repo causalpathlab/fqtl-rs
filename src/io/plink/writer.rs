@@ -2,9 +2,8 @@ use anyhow::Result;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
+use super::BED_MAGIC;
 use crate::io::genotype::GenotypeMatrix;
-
-const BED_MAGIC: [u8; 3] = [0x6C, 0x1B, 0x01];
 
 /// Write a `GenotypeMatrix` to PLINK BED/BIM/FAM files.
 ///
@@ -126,7 +125,7 @@ mod tests {
         assert_eq!(plink.iid_count(), 4);
         assert_eq!(plink.sid_count(), 3);
 
-        let read_mat = plink.read_f32(None).unwrap();
+        let read_mat = plink.read_f32(None, None).unwrap();
         assert_eq!(read_mat.nrows(), 4);
         assert_eq!(read_mat.ncols(), 3);
 
@@ -169,7 +168,7 @@ mod tests {
         write_plink(prefix_str, &geno).unwrap();
 
         let plink = PlinkBed::new(prefix_str).unwrap();
-        let read_mat = plink.read_f32(None).unwrap();
+        let read_mat = plink.read_f32(None, None).unwrap();
 
         for i in 0..3 {
             for j in 0..2 {

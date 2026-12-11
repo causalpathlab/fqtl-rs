@@ -35,6 +35,17 @@ pub enum Strand {
     Backward,
 }
 
+impl Strand {
+    /// Transcription start site of a feature spanning `start..=end`: its
+    /// start on the forward strand, its end on the backward strand.
+    pub fn tss(self, start: u64, end: u64) -> u64 {
+        match self {
+            Strand::Forward => start,
+            Strand::Backward => end,
+        }
+    }
+}
+
 impl std::fmt::Display for Strand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let x: Box<str> = (*self).into();
@@ -54,6 +65,12 @@ impl From<Strand> for Box<str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tss_is_the_start_on_the_forward_strand_and_the_end_on_the_backward() {
+        assert_eq!(Strand::Forward.tss(100, 200), 100);
+        assert_eq!(Strand::Backward.tss(100, 200), 200);
+    }
 
     #[test]
     fn test_chr_eq_same_prefix() {
