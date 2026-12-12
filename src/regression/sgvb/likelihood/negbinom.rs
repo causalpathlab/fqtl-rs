@@ -1,11 +1,8 @@
-use std::sync::Arc;
-
 use candle_core::{Result, Tensor};
 
-use super::super::ops::{
-    clamp, clamp_factor, fused_log_likelihood, lgamma, lgamma_deriv, lgamma_value, observed, Term,
-};
+use super::super::ops::{clamp, fused_log_likelihood, lgamma, lgamma_deriv, lgamma_value, Term};
 use super::super::traits::BlackBoxLikelihood;
+use super::{clamp_log_scale, MAX_LOG_SCALE};
 
 /// y ~ NB(μ, r), μ = exp(η₁) the mean and r = exp(η₂) the dispersion, both
 /// log-scales clamped to [−10, 10]; Var(y) = μ + μ²/r.
@@ -16,7 +13,6 @@ use super::super::traits::BlackBoxLikelihood;
 /// ```
 pub struct NegativeBinomialLikelihood {
     y: Tensor,
-    observed: Option<Arc<Vec<f32>>>,
     /// Σ lgamma(y + 1), which does not depend on η
     lgamma_y_plus_1: Tensor,
 }
@@ -24,17 +20,13 @@ pub struct NegativeBinomialLikelihood {
 impl NegativeBinomialLikelihood {
     pub fn new(y: Tensor) -> Result<Self> {
         let lgamma_y_plus_1 = lgamma(&(&y + 1.0)?)?.sum_all()?;
-        Ok(Self {
-            observed: observed(&y)?,
-            y,
-            lgamma_y_plus_1,
-        })
+        Ok(Self { y, lgamma_y_plus_1 })
     }
 
     /// Without the constant Σ lgamma(y + 1)
     fn candle_ops(&self, log_mu: &Tensor, log_r: &Tensor) -> Result<Tensor> {
-        let log_mu = clamp(log_mu, -10.0, 10.0)?;
-        let log_r = clamp(log_r, -10.0, 10.0)?;
+        let log_mu = clamp(log_mu, -MAX_LOG_SCALE, MAX_LOG_SCALE)?;
+        let log_r = clamp(log_r, -MAX_LOG_SCALE, MAX_LOG_SCALE)?;
         let r = log_r.exp()?;
         let y_plus_r = self.y.broadcast_add(&r)?;
         let log_r_plus_mu = (&r + log_mu.exp()?)?.log()?;
@@ -46,12 +38,11 @@ impl NegativeBinomialLikelihood {
 }
 
 /// One element's term, without lgamma(y + 1).
-#[derive(Clone)]
 struct NegbinTerm;
 
 impl Term for NegbinTerm {
     fn value(&self, y: f32, log_mu: f32, log_r: f32) -> f32 {
-        let (log_mu, log_r) = (log_mu.clamp(-10.0, 10.0), log_r.clamp(-10.0, 10.0));
+        let ((log_mu, _), (log_r, _)) = (clamp_log_scale(log_mu), clamp_log_scale(log_r));
         let r = log_r.exp();
         lgamma_value(y + r) - lgamma_value(r) + r * log_r + y * log_mu
             - (y + r) * (r + log_mu.exp()).ln()
@@ -60,15 +51,15 @@ impl Term for NegbinTerm {
     /// ∂/∂log μ = y − (y + r) μ / (r + μ);
     /// ∂/∂log r = r [ψ(y + r) − ψ(r) + log r + 1 − log(r + μ) − (y + r)/(r + μ)],
     /// ψ the derivative of the lgamma approximation.
-    fn grad(&self, y: f32, log_mu_raw: f32, log_r_raw: f32) -> [f32; 2] {
-        let log_mu = log_mu_raw.clamp(-10.0, 10.0);
-        let log_r = log_r_raw.clamp(-10.0, 10.0);
+    fn grad(&self, y: f32, log_mu: f32, log_r: f32) -> [f32; 2] {
+        let ((log_mu, mu_factor), (log_r, r_factor)) =
+            (clamp_log_scale(log_mu), clamp_log_scale(log_r));
         let (mu, r) = (log_mu.exp(), log_r.exp());
         let ratio = (y + r) / (r + mu);
         [
-            (y - ratio * mu) * clamp_factor(log_mu_raw, -10.0, 10.0),
+            (y - ratio * mu) * mu_factor,
             r * (lgamma_deriv(y + r) - lgamma_deriv(r) + log_r + 1.0 - (r + mu).ln() - ratio)
-                * clamp_factor(log_r_raw, -10.0, 10.0),
+                * r_factor,
         ]
     }
 }
@@ -78,10 +69,8 @@ impl BlackBoxLikelihood for NegativeBinomialLikelihood {
         let [log_mu, log_r] = etas else {
             candle_core::bail!("the negative binomial needs a log-mean and a log-dispersion");
         };
-        let ll = match fused_log_likelihood(&NegbinTerm, self.observed.as_ref(), etas)? {
-            Some(ll) => ll,
-            None => self.candle_ops(log_mu, log_r)?,
-        };
+        let ll =
+            fused_log_likelihood(NegbinTerm, &self.y, etas, || self.candle_ops(log_mu, log_r))?;
         ll.broadcast_sub(&self.lgamma_y_plus_1)
     }
 }

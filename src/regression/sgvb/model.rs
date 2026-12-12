@@ -89,8 +89,7 @@ impl RegressionSgvb {
         let mut eps = Vec::with_capacity(3);
         if num_samples >= 2 {
             let half = normal(num_samples / 2)?;
-            eps.push(half.neg()?);
-            eps.insert(0, half);
+            eps.extend([half.clone(), half.neg()?]);
         }
         if num_samples % 2 == 1 {
             eps.push(normal(1)?);

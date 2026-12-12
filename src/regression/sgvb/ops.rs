@@ -8,10 +8,10 @@
 //! one back, with gradients in closed form; elsewhere they fall back to
 //! candle's ops, with the same values and gradients.
 
-use std::sync::Arc;
-
 use candle_core::cpu_backend::unary_map;
-use candle_core::{CpuStorage, CustomOp1, CustomOp2, DType, Device, Layout, Result, Shape, Tensor};
+use candle_core::{
+    CpuStorage, CustomOp1, CustomOp2, DType, Device, Layout, Result, Shape, Storage, Tensor,
+};
 use rayon::prelude::*;
 
 /// A constant design X, (n, p), and X ⊙ X, multiplied into coefficients;
@@ -61,28 +61,24 @@ pub fn clamp(t: &Tensor, lo: f32, hi: f32) -> Result<Tensor> {
 
 /// Paul Mineiro's fast lgamma, for x > 0:
 /// −2.081061466 − x + 0.0833333/(x+3) − log(x(1+x)(2+x)) + (2.5+x) log(x+3).
+/// The fused likelihoods use it value by value ([`lgamma_value`]).
 pub fn lgamma(x: &Tensor) -> Result<Tensor> {
-    if fast(x) {
-        x.apply_op1(Lgamma)
-    } else {
-        lgamma_composite(x)
-    }
-}
-
-fn lgamma_composite(x: &Tensor) -> Result<Tensor> {
     let xp3 = (x + 3.0)?;
     let logterm = ((x * (x + 1.0)?)? * (x + 2.0)?)?.log()?;
     let mult_term = ((x + 2.5)? * xp3.log()?)?;
-    ((((xp3.recip()? * 0.0833333)? - 2.081061466)? - x)? - logterm)? + mult_term
+    ((((xp3.recip()? * f64::from(LGAMMA_C1))? - f64::from(LGAMMA_C0))? - x)? - logterm)? + mult_term
 }
+
+const LGAMMA_C0: f32 = 2.081_061_5;
+const LGAMMA_C1: f32 = 0.083_333_3;
 
 /// Draws η = mean + std ⊙ ε of the noise `eps` (S, n, k), for `mean` and
 /// `std` (n, k).
 pub fn reparam(mean: &Tensor, std: &Tensor, eps: &Tensor) -> Result<Tensor> {
-    if fast(mean) && fast(std) && fast(eps) {
+    let fits = std.dims() == mean.dims() && eps.rank() == 3 && eps.dims()[1..] == *mean.dims();
+    if fast(mean) && fast(std) && fast(eps) && fits && mean.elem_count() > 0 {
         let op = Reparam {
-            eps: Arc::new(eps.flatten_all()?.to_vec1()?),
-            shape: eps.shape().clone(),
+            eps: eps.contiguous()?,
         };
         mean.contiguous()?.apply_op2(&std.contiguous()?, op)
     } else {
@@ -94,45 +90,33 @@ pub fn reparam(mean: &Tensor, std: &Tensor, eps: &Tensor) -> Result<Tensor> {
 /// One element's term of a log-likelihood, log p(y | a, b), given the
 /// linear predictors a and b (b = 0 where there is one), and its partial
 /// derivatives in a and b.
-pub trait Term: Send + Sync + Clone + 'static {
+pub trait Term: Send + Sync + 'static {
     fn value(&self, y: f32, a: f32, b: f32) -> f32;
     fn grad(&self, y: f32, a: f32, b: f32) -> [f32; 2];
 }
 
-/// The observations a fused log-likelihood reads: y's values, when y is an
-/// f32 tensor on the CPU.
-pub fn observed(y: &Tensor) -> Result<Option<Arc<Vec<f32>>>> {
-    Ok(if fast(y) {
-        Some(Arc::new(y.flatten_all()?.to_vec1()?))
-    } else {
-        None
-    })
-}
-
 /// Σ over (n, k) of `term` for each of S draws of the linear predictors
-/// `etas` (one or two, each (S, n, k)): (S,), in one fused op on the CPU in
-/// f32; None where that does not apply, for the caller's candle ops.
-pub fn fused_log_likelihood<T: Term>(
-    term: &T,
-    y: Option<&Arc<Vec<f32>>>,
+/// `etas` (one or two, each (S, n, k)) given `y` (n, k): (S,). One fused op
+/// on the CPU in f32; elsewhere `candle_ops`, the same sum in candle's ops.
+pub fn fused_log_likelihood(
+    term: impl Term,
+    y: &Tensor,
     etas: &[&Tensor],
-) -> Result<Option<Tensor>> {
-    let Some(y) = y else { return Ok(None) };
-    let fits = |eta: &Tensor| {
-        fast(eta) && eta.rank() == 3 && eta.elem_count() == eta.dim(0).unwrap_or(0) * y.len()
-    };
-    if !etas.iter().all(|eta| fits(eta)) {
-        return Ok(None);
+    candle_ops: impl FnOnce() -> Result<Tensor>,
+) -> Result<Tensor> {
+    let fits = |eta: &Tensor| fast(eta) && eta.rank() == 3 && eta.dims()[1..] == *y.dims();
+    if !(fast(y) && y.elem_count() > 0 && etas.iter().all(|eta| fits(eta))) {
+        return candle_ops();
     }
     let op = Fused {
-        term: term.clone(),
-        y: y.clone(),
+        term,
+        y: y.contiguous()?,
     };
-    Ok(Some(match etas {
-        [a] => a.contiguous()?.apply_op1(op)?,
-        [a, b] if a.shape() == b.shape() => a.contiguous()?.apply_op2(&b.contiguous()?, op)?,
-        _ => return Ok(None),
-    }))
+    match etas {
+        [a] => a.contiguous()?.apply_op1(op),
+        [a, b] => a.contiguous()?.apply_op2(&b.contiguous()?, op),
+        _ => candle_ops(),
+    }
 }
 
 /// The factor of candle's clamp gradient at `v`: 1 inside [lo, hi], 0
@@ -153,7 +137,7 @@ pub fn clamp_factor(v: f32, lo: f32, hi: f32) -> f32 {
 
 /// Mineiro's lgamma approximation of one value (see [`lgamma`]).
 pub fn lgamma_value(x: f32) -> f32 {
-    -2.081_061_5 - x + 0.083_333_3 / (x + 3.0) - (x * (1.0 + x) * (2.0 + x)).ln()
+    -LGAMMA_C0 - x + LGAMMA_C1 / (x + 3.0) - (x * (1.0 + x) * (2.0 + x)).ln()
         + (2.5 + x) * (x + 3.0).ln()
 }
 
@@ -161,7 +145,7 @@ pub fn lgamma_value(x: f32) -> f32 {
 /// −1 − 0.0833333/(x+3)² − 1/x − 1/(1+x) − 1/(2+x) + log(x+3) + (2.5+x)/(x+3).
 pub fn lgamma_deriv(x: f32) -> f32 {
     let xp3 = x + 3.0;
-    -1.0 - 0.083_333_3 / (xp3 * xp3) - 1.0 / x - 1.0 / (1.0 + x) - 1.0 / (2.0 + x)
+    -1.0 - LGAMMA_C1 / (xp3 * xp3) - 1.0 / x - 1.0 / (1.0 + x) - 1.0 / (2.0 + x)
         + xp3.ln()
         + (2.5 + x) / xp3
 }
@@ -203,10 +187,7 @@ impl CustomOp1 for FixedMatmul {
     }
 
     fn cpu_fwd(&self, storage: &CpuStorage, layout: &Layout) -> Result<(CpuStorage, Shape)> {
-        let Some((start, end)) = layout.contiguous_offsets() else {
-            candle_core::bail!("the design product needs contiguous coefficients");
-        };
-        let theta = &storage.as_slice::<f32>()?[start..end];
+        let theta = contiguous_f32(storage, layout)?;
         let y = self
             .x
             .matmul(&Tensor::from_slice(theta, layout.shape(), &Device::Cpu)?)?;
@@ -243,23 +224,6 @@ impl CustomOp1 for Clamp {
     }
 }
 
-/// [`lgamma`], with derivative [`lgamma_deriv`].
-struct Lgamma;
-
-impl CustomOp1 for Lgamma {
-    fn name(&self) -> &'static str {
-        "lgamma-approx"
-    }
-
-    fn cpu_fwd(&self, storage: &CpuStorage, layout: &Layout) -> Result<(CpuStorage, Shape)> {
-        map_f32(storage, layout, lgamma_value)
-    }
-
-    fn bwd(&self, arg: &Tensor, _res: &Tensor, grad: &Tensor) -> Result<Option<Tensor>> {
-        Ok(Some(map_grad(arg, grad, |x, g| g * lgamma_deriv(x))?))
-    }
-}
-
 /// The values of a contiguous f32 storage.
 fn contiguous_f32<'a>(storage: &'a CpuStorage, layout: &Layout) -> Result<&'a [f32]> {
     match layout.contiguous_offsets() {
@@ -268,12 +232,21 @@ fn contiguous_f32<'a>(storage: &'a CpuStorage, layout: &Layout) -> Result<&'a [f
     }
 }
 
+/// `f` of the values of a contiguous f32 tensor on the CPU, read in place.
+fn with_f32<R>(t: &Tensor, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
+    let (storage, layout) = t.storage_and_layout();
+    match &*storage {
+        Storage::Cpu(cpu) => Ok(f(contiguous_f32(cpu, layout)?)),
+        _ => candle_core::bail!("a fused op runs on the CPU"),
+    }
+}
+
 /// Rows of this many elements or more are split across threads.
 const MIN_PAR_LEN: usize = 4096;
 
+/// η = mean + std ⊙ ε for the constant noise ε (S, n, k).
 struct Reparam {
-    eps: Arc<Vec<f32>>,
-    shape: Shape,
+    eps: Tensor,
 }
 
 impl CustomOp2 for Reparam {
@@ -289,15 +262,15 @@ impl CustomOp2 for Reparam {
         l2: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
         let (mean, std) = (contiguous_f32(s1, l1)?, contiguous_f32(s2, l2)?);
-        let mut out = vec![0f32; self.eps.len()];
-        out.par_chunks_mut(mean.len())
-            .zip(self.eps.par_chunks(mean.len()))
-            .for_each(|(row, eps)| {
-                for (i, o) in row.iter_mut().enumerate() {
-                    *o = mean[i] + std[i] * eps[i];
-                }
-            });
-        Ok((CpuStorage::F32(out), self.shape.clone()))
+        let nk = mean.len();
+        let out = with_f32(&self.eps, |eps| {
+            eps.par_iter()
+                .with_min_len(MIN_PAR_LEN)
+                .enumerate()
+                .map(|(j, e)| mean[j % nk] + std[j % nk] * e)
+                .collect()
+        })?;
+        Ok((CpuStorage::F32(out), self.eps.shape().clone()))
     }
 
     /// ∂/∂mean = Σ_s g, ∂/∂std = Σ_s g ε
@@ -308,17 +281,20 @@ impl CustomOp2 for Reparam {
         _res: &Tensor,
         grad: &Tensor,
     ) -> Result<(Option<Tensor>, Option<Tensor>)> {
-        let g: Vec<f32> = grad.flatten_all()?.to_vec1()?;
         let nk = mean.elem_count();
-        let (d_mean, d_std): (Vec<f32>, Vec<f32>) = (0..nk)
-            .into_par_iter()
-            .with_min_len(MIN_PAR_LEN)
-            .map(|i| {
-                (i..g.len())
-                    .step_by(nk)
-                    .fold((0f32, 0f32), |(m, s), j| (m + g[j], s + g[j] * self.eps[j]))
+        let (d_mean, d_std): (Vec<f32>, Vec<f32>) = with_f32(&grad.contiguous()?, |g| {
+            with_f32(&self.eps, |eps| {
+                (0..nk)
+                    .into_par_iter()
+                    .with_min_len(MIN_PAR_LEN)
+                    .map(|i| {
+                        (i..g.len())
+                            .step_by(nk)
+                            .fold((0f32, 0f32), |(m, s), j| (m + g[j], s + g[j] * eps[j]))
+                    })
+                    .unzip()
             })
-            .unzip();
+        })??;
         Ok((
             Some(Tensor::from_vec(d_mean, mean.shape(), mean.device())?),
             Some(Tensor::from_vec(d_std, mean.shape(), mean.device())?),
@@ -330,47 +306,70 @@ impl CustomOp2 for Reparam {
 /// the terms of each draw, backward gives each element's gradient.
 struct Fused<T> {
     term: T,
-    y: Arc<Vec<f32>>,
+    /// contiguous, f32, on the CPU
+    y: Tensor,
 }
 
 impl<T: Term> Fused<T> {
-    fn forward(&self, a: &[f32], b: Option<&[f32]>) -> (CpuStorage, Shape) {
-        let nk = self.y.len();
-        let draws: Vec<f32> = a
-            .par_chunks(nk)
-            .enumerate()
-            .map(|(s, a)| {
-                (0..nk)
-                    .map(|i| {
-                        let b = b.map_or(0.0, |b| b[s * nk + i]);
-                        f64::from(self.term.value(self.y[i], a[i], b))
-                    })
-                    .sum::<f64>() as f32
-            })
-            .collect();
+    /// Each draw's sum, from partial sums over chunks of each draw, all
+    /// chunks of all draws in parallel, added in a fixed order so the sum
+    /// does not depend on the threads.
+    fn forward(&self, a: &[f32], b: Option<&[f32]>) -> Result<(CpuStorage, Shape)> {
+        let draws: Vec<f32> = with_f32(&self.y, |y| {
+            let nk = y.len();
+            let chunks_per_draw = nk.div_ceil(MIN_PAR_LEN);
+            let partial: Vec<f64> = (0..a.len() / nk * chunks_per_draw)
+                .into_par_iter()
+                .map(|c| {
+                    let (s, start) = (c / chunks_per_draw, c % chunks_per_draw * MIN_PAR_LEN);
+                    (start..nk.min(start + MIN_PAR_LEN))
+                        .map(|i| {
+                            let j = s * nk + i;
+                            let b = b.map_or(0.0, |b| b[j]);
+                            f64::from(self.term.value(y[i], a[j], b))
+                        })
+                        .sum()
+                })
+                .collect();
+            partial
+                .chunks(chunks_per_draw)
+                .map(|draw| draw.iter().sum::<f64>() as f32)
+                .collect()
+        })?;
         let num_draws = draws.len();
-        (CpuStorage::F32(draws), Shape::from(num_draws))
+        Ok((CpuStorage::F32(draws), Shape::from(num_draws)))
     }
 
-    fn backward(&self, a: &Tensor, b: Option<&Tensor>, grad: &Tensor) -> Result<[Tensor; 2]> {
-        let nk = self.y.len();
+    /// The gradients in a and, given b, in b.
+    fn backward(
+        &self,
+        a: &Tensor,
+        b: Option<&Tensor>,
+        grad: &Tensor,
+    ) -> Result<[Option<Tensor>; 2]> {
         let g: Vec<f32> = grad.to_vec1()?;
-        let a_values: Vec<f32> = a.flatten_all()?.to_vec1()?;
-        let b_values: Option<Vec<f32>> = b.map(|b| b.flatten_all()?.to_vec1()).transpose()?;
-        let (d_a, d_b): (Vec<f32>, Vec<f32>) = a_values
-            .par_iter()
-            .with_min_len(MIN_PAR_LEN)
-            .enumerate()
-            .map(|(j, &a)| {
-                let b = b_values.as_ref().map_or(0.0, |b| b[j]);
-                let [d_a, d_b] = self.term.grad(self.y[j % nk], a, b);
-                (g[j / nk] * d_a, g[j / nk] * d_b)
+        let (d_a, d_b) = with_f32(&self.y, |y| {
+            with_f32(a, |a_values| {
+                let nk = y.len();
+                let grad_at = |j: usize, b: f32| {
+                    let [d_a, d_b] = self.term.grad(y[j % nk], a_values[j], b);
+                    (g[j / nk] * d_a, g[j / nk] * d_b)
+                };
+                let indices = (0..a_values.len())
+                    .into_par_iter()
+                    .with_min_len(MIN_PAR_LEN);
+                match b {
+                    None => Ok((indices.map(|j| grad_at(j, 0.0).0).collect(), None)),
+                    Some(b) => with_f32(b, |b_values| {
+                        let (d_a, d_b): (Vec<f32>, Vec<f32>) =
+                            indices.map(|j| grad_at(j, b_values[j])).unzip();
+                        (d_a, Some(d_b))
+                    }),
+                }
             })
-            .unzip();
-        Ok([
-            Tensor::from_vec(d_a, a.shape(), a.device())?,
-            Tensor::from_vec(d_b, a.shape(), a.device())?,
-        ])
+        })???;
+        let tensor = |d: Vec<f32>| Tensor::from_vec(d, a.shape(), a.device());
+        Ok([Some(tensor(d_a)?), d_b.map(tensor).transpose()?])
     }
 }
 
@@ -380,12 +379,12 @@ impl<T: Term> CustomOp1 for Fused<T> {
     }
 
     fn cpu_fwd(&self, storage: &CpuStorage, layout: &Layout) -> Result<(CpuStorage, Shape)> {
-        Ok(self.forward(contiguous_f32(storage, layout)?, None))
+        self.forward(contiguous_f32(storage, layout)?, None)
     }
 
     fn bwd(&self, a: &Tensor, _res: &Tensor, grad: &Tensor) -> Result<Option<Tensor>> {
         let [d_a, _] = self.backward(a, None, grad)?;
-        Ok(Some(d_a))
+        Ok(d_a)
     }
 }
 
@@ -401,7 +400,7 @@ impl<T: Term> CustomOp2 for Fused<T> {
         s2: &CpuStorage,
         l2: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        Ok(self.forward(contiguous_f32(s1, l1)?, Some(contiguous_f32(s2, l2)?)))
+        self.forward(contiguous_f32(s1, l1)?, Some(contiguous_f32(s2, l2)?))
     }
 
     fn bwd(
@@ -412,7 +411,7 @@ impl<T: Term> CustomOp2 for Fused<T> {
         grad: &Tensor,
     ) -> Result<(Option<Tensor>, Option<Tensor>)> {
         let [d_a, d_b] = self.backward(a, Some(b), grad)?;
-        Ok((Some(d_a), Some(d_b)))
+        Ok((d_a, d_b))
     }
 }
 
@@ -454,26 +453,14 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Values and gradients of `f(v)` and `g(v)` agree, through a
-    /// nonlinear loss.
+    /// [`agree_all`] for one variable.
     fn agree(
         v: &Var,
         f: impl Fn(&Tensor) -> Result<Tensor>,
         g: impl Fn(&Tensor) -> Result<Tensor>,
         tol: f64,
     ) -> Result<()> {
-        let (a, b) = (f(v.as_tensor())?, g(v.as_tensor())?);
-        assert!(max_diff(&a, &b)? <= tol, "values differ");
-        let grad = |t: Tensor| -> Result<Tensor> {
-            Ok(t.sqr()?.sum_all()?.backward()?.get(v).unwrap().clone())
-        };
-        let (ga, gb) = (grad(a)?, grad(b)?);
-        let scale: f64 = ga.abs()?.max_all()?.to_dtype(DType::F64)?.to_scalar()?;
-        assert!(
-            max_diff(&ga, &gb)? <= tol * scale.max(1.0),
-            "gradients differ"
-        );
-        Ok(())
+        agree_all(&[v], |t| f(t[0]), |t| g(t[0]), tol)
     }
 
     #[test]
@@ -518,12 +505,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn lgamma_matches_its_composite() -> Result<()> {
-        let v = Var::from_tensor(&(Tensor::rand(0f32, 20., (3, 40, 1), &Device::Cpu)? + 1e-4)?)?;
-        agree(&v, lgamma, lgamma_composite, 1e-4)
-    }
-
-    #[test]
     fn lgamma_is_close() -> Result<()> {
         let x = Tensor::new(&[1f32, 2., 5., 10.], &Device::Cpu)?;
         for x in [x.clone(), x.to_dtype(DType::F64)?] {
@@ -531,6 +512,13 @@ pub(super) mod tests {
             for (v, exact) in vals.iter().zip([0.0, 0.0, 3.178_054, 12.801_827]) {
                 assert!((v - exact).abs() < 1e-3, "{v} vs {exact}");
             }
+        }
+        for (x, exact) in [(1f32, 0f32), (2., 0.), (5., 3.178_054), (10., 12.801_827)] {
+            assert!((lgamma_value(x) - exact).abs() < 1e-3);
+            // a central difference
+            let h = 1e-2;
+            let numeric = (lgamma_value(x + h) - lgamma_value(x - h)) / (2.0 * h);
+            assert!((lgamma_deriv(x) - numeric).abs() < 1e-3, "{x}");
         }
         Ok(())
     }
@@ -565,6 +553,23 @@ pub(super) mod tests {
             t[0].unsqueeze(0)?
                 .broadcast_add(&eps.broadcast_mul(&t[1].unsqueeze(0)?)?)
         };
-        agree_all(&[&mean, &std], |t| reparam(t[0], t[1], &eps), candle, 1e-5)
+        agree_all(&[&mean, &std], |t| reparam(t[0], t[1], &eps), candle, 1e-5)?;
+        // a std of the wrong shape is candle's error, not a panic
+        assert!(reparam(
+            mean.as_tensor(),
+            &Tensor::ones((30, 1), DType::F32, &dev)?.t()?,
+            &eps
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_data_takes_candles_ops() -> Result<()> {
+        let dev = Device::Cpu;
+        let mean = Tensor::zeros((0, 2), DType::F32, &dev)?;
+        let eps = Tensor::zeros((3, 0, 2), DType::F32, &dev)?;
+        assert_eq!(reparam(&mean, &mean, &eps)?.dims(), &[3, 0, 2]);
+        Ok(())
     }
 }
