@@ -12,6 +12,7 @@ use fqtl_rs::linalg::rand::mix_seed;
 use fqtl_rs::simulation::effects::{CausalParams, EffectMode, EffectSizes};
 use fqtl_rs::simulation::genotypes::{simulate_wright_fisher, AdmixtureParams, WrightFisherParams};
 use fqtl_rs::simulation::noise::NoiseModel;
+use fqtl_rs::simulation::observation::TraitType;
 use fqtl_rs::simulation::writer::{
     write_covar, write_genetic_covariance, write_ground_truth, write_mediation, write_pheno,
     write_sumstats, ColliderSelection, SumstatOutputs,
@@ -59,6 +60,19 @@ pub enum ModeArg {
     Additive,
     Dominant,
     Recessive,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TraitTypeArg {
+    /// The simulated liability itself
+    Continuous,
+    /// Cases (1) are the --prevalence of individuals with the highest liability
+    Binary,
+    /// Poisson counts, log rate shifted by the liability (mean about --mean-count)
+    Poisson,
+    /// Negative binomial counts: Poisson's rate, extra variance --dispersion × rate²
+    Negbin,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -128,7 +142,7 @@ Defaults by preset (an explicit flag overrides its preset's value):
 
 Files written under the output prefix:
   .bed/.bim/.fam            the genotypes, when simulated (.bg.bed/.bim/.fam: --num-background-snps)
-  .pheno.tsv.gz             iid, trait1..
+  .pheno.tsv.gz             iid, trait1.. (as --trait-type observes them)
   .covar.tsv.gz             iid, ancestry q1.., confounders conf1.., null covariates null1..
   .ground_truth.tsv.gz      trait, snp_id, chr, pos, causal, mode, effect, theta_cut1, theta_cut2
   .genetic_covariance.tsv.gz  traits × traits, Σ_j β_j β_j' over the causal variants
@@ -347,6 +361,43 @@ pub struct SimArgs {
     )]
     pub vqtl_effect: f64,
 
+    // ── observed trait ──────────────────────────────────────────────────
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = TraitTypeArg::Continuous,
+        help_heading = "Observed trait",
+        help = "How each trait is observed from its simulated liability (ground-truth effects stay on the liability scale)"
+    )]
+    pub trait_type: TraitTypeArg,
+
+    #[arg(
+        long,
+        value_parser = within(0.0..1.0),
+        default_value_t = 0.1,
+        help_heading = "Observed trait",
+        help = "Fraction of cases, --trait-type binary"
+    )]
+    pub prevalence: f64,
+
+    #[arg(
+        long,
+        value_parser = positive::<f64>(),
+        default_value_t = 5.0,
+        help_heading = "Observed trait",
+        help = "Mean count, --trait-type poisson or negbin"
+    )]
+    pub mean_count: f64,
+
+    #[arg(
+        long,
+        value_parser = positive::<f64>(),
+        default_value_t = 0.5,
+        help_heading = "Observed trait",
+        help = "Overdispersion (variance rate + dispersion × rate²), --trait-type negbin"
+    )]
+    pub dispersion: f64,
+
     // ── mediation ───────────────────────────────────────────────────────
     #[arg(
         long,
@@ -522,6 +573,22 @@ impl SimArgs {
         }
     }
 
+    fn trait_type(&self) -> TraitType {
+        match self.trait_type {
+            TraitTypeArg::Continuous => TraitType::Continuous,
+            TraitTypeArg::Binary => TraitType::Binary {
+                prevalence: self.prevalence,
+            },
+            TraitTypeArg::Poisson => TraitType::Poisson {
+                mean: self.mean_count,
+            },
+            TraitTypeArg::Negbin => TraitType::NegativeBinomial {
+                mean: self.mean_count,
+                dispersion: self.dispersion,
+            },
+        }
+    }
+
     fn chromosome(&self) -> Box<str> {
         self.chromosome.clone().unwrap_or_else(|| "1".into())
     }
@@ -632,6 +699,7 @@ pub fn run(args: &SimArgs) -> Result<serde_json::Value> {
         num_hidden_factors: r.num_hidden_factors,
         num_null_covariates: args.num_null_covariates,
         noise: args.noise.into(),
+        trait_type: args.trait_type(),
         num_vqtl: args.num_vqtl,
         vqtl_effect: args.vqtl_effect,
         mediation,
@@ -725,5 +793,35 @@ mod tests {
         assert_eq!(resolve(&["--num-pops", "1"]).pve_ancestry, 0.0);
         let wf = ["--genotypes", "wright-fisher"];
         assert_eq!(resolve(&wf).pve_ancestry, 0.0);
+    }
+
+    #[test]
+    fn trait_types_take_their_parameters() {
+        let parse = |args: &[&str]| {
+            let argv = ["fqtl", "-o", "x"].iter().chain(args);
+            Sim::try_parse_from(argv).unwrap().sim.trait_type()
+        };
+        assert_eq!(parse(&[]), TraitType::Continuous);
+        assert_eq!(
+            parse(&["--trait-type", "binary", "--prevalence", "0.3"]),
+            TraitType::Binary { prevalence: 0.3 }
+        );
+        assert_eq!(
+            parse(&["--trait-type", "negbin", "--mean-count", "2"]),
+            TraitType::NegativeBinomial {
+                mean: 2.0,
+                dispersion: 0.5
+            }
+        );
+        let bad = [
+            "fqtl",
+            "-o",
+            "x",
+            "--trait-type",
+            "poisson",
+            "--mean-count",
+            "0",
+        ];
+        assert!(Sim::try_parse_from(bad).is_err());
     }
 }

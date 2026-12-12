@@ -19,6 +19,10 @@
 //! - `C γ_t`: low-rank confounders, mixed per trait;
 //! - `ε_t`: noise ([`noise`]).
 //!
+//! That sum is each trait's liability; [`observation`] turns it into the
+//! observed trait (continuous, binary or counts). Effects in the ground truth
+//! are on the liability scale.
+//!
 //! A term that is constant on the sample (none of its kind asked for)
 //! contributes nothing. Each part draws from its own random stream, so turning
 //! one part on or off does not change the draws of the others.
@@ -28,6 +32,7 @@ pub mod effects;
 pub mod genotypes;
 pub mod mediation;
 pub mod noise;
+pub mod observation;
 pub mod writer;
 
 use crate::genomics::annotations::GeneAnnotations;
@@ -49,6 +54,7 @@ use mediation::{
 };
 use nalgebra::{DMatrix, DVector};
 use noise::{sample_noise, vqtl_scale, NoiseModel};
+use observation::{observe, TraitType};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
@@ -112,6 +118,8 @@ pub struct SimParams {
     pub num_hidden_factors: usize,
     pub num_null_covariates: usize,
     pub noise: NoiseModel,
+    /// How each trait is observed from its liability.
+    pub trait_type: TraitType,
     /// Variance QTLs, for [`NoiseModel::VarianceQtl`]: one null variant in
     /// each of as many blocks without a causal variant.
     pub num_vqtl: usize,
@@ -133,6 +141,7 @@ impl Default for SimParams {
             num_hidden_factors: 5,
             num_null_covariates: 0,
             noise: NoiseModel::Gaussian,
+            trait_type: TraitType::Continuous,
             num_vqtl: 3,
             vqtl_effect: 0.4,
             mediation: None,
@@ -167,7 +176,7 @@ pub struct MediationSim {
 pub struct Simulation {
     pub geno: GenotypeMatrix,
     pub blocks: Vec<LdBlock>,
-    /// Individuals × traits.
+    /// Individuals × traits, as observed ([`SimParams::trait_type`]).
     pub pheno: DMatrix<f64>,
     pub trait_names: Vec<Box<str>>,
     /// Measured covariates: ancestry `q1..`, confounders `conf1..`, null
@@ -218,6 +227,7 @@ pub mod stream {
     pub const VQTL: u64 = 9;
     pub const COLLIDERS: u64 = 10;
     pub const DISCOVERY: u64 = 11;
+    pub const OBSERVATION: u64 = 12;
 }
 
 /// The random stream of `part` (one of [`stream`]'s) under `seed`.
@@ -437,8 +447,15 @@ pub fn simulate(source: GenotypeSource, params: &SimParams) -> Result<Simulation
             g_scale
         })
         .collect();
+    if params.trait_type != TraitType::Continuous {
+        let mut rng = stream(seed, stream::OBSERVATION);
+        for mut col in pheno.column_iter_mut() {
+            let y = observe(col.as_slice(), params.trait_type, &mut rng)?;
+            col.copy_from_slice(&y);
+        }
+    }
 
-    // effects on the traits' scale, and their cut targets
+    // effects on the traits' (liability) scale, and their cut targets
     let b_y = DMatrix::from_fn(b.nrows(), t, |c, tt| b[(c, tt)] * g_scale[tt]);
     let mut causal = Vec::new();
     for (c, site) in sites.iter().enumerate() {
@@ -616,6 +633,47 @@ mod tests {
         .unwrap();
         let y = sim.trait_values(0);
         assert!((var(&y) - 1.0).abs() < 0.05, "var {}", var(&y));
+    }
+
+    #[test]
+    fn binary_traits_keep_the_causal_signal() {
+        let sim = simulate(
+            GenotypeSource::Admixture(AdmixtureParams {
+                num_individuals: 3000,
+                fst: 0.0,
+                ..Default::default()
+            }),
+            &SimParams {
+                h2: 0.5,
+                pve_ancestry: 0.0,
+                trait_type: TraitType::Binary { prevalence: 0.2 },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let y = sim.trait_values(0);
+        assert_eq!(y.iter().filter(|&&v| v == 1.0).count(), 600);
+        // cases carry more of the genetic value than controls
+        let g: Vec<f64> = (0..y.len())
+            .map(|i| {
+                (sim.causal.iter())
+                    .map(|c| c.effect * c.mode.h(sim.geno.genotypes[(i, c.snp)] as f64))
+                    .sum()
+            })
+            .collect();
+        let mean_in = |case: f64| {
+            let v: Vec<f64> = (0..y.len())
+                .filter(|&i| y[i] == case)
+                .map(|i| g[i])
+                .collect();
+            v.iter().sum::<f64>() / v.len() as f64
+        };
+        assert!(
+            mean_in(1.0) - mean_in(0.0) > 0.5,
+            "{} vs {}",
+            mean_in(1.0),
+            mean_in(0.0)
+        );
     }
 
     #[test]

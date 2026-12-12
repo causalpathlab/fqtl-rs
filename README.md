@@ -29,6 +29,9 @@ cargo build --release --features cuda    # Linux + CUDA
   correlated traits), dense polygenic effects, ancestry and low-rank confounders, noise
   (Gaussian, t3, skewed or variance QTLs), and SNP → expression → phenotype mediation
   (`--mediation`). Each term is scaled to its share of the phenotype variance on the sample.
+  The sum is each trait's liability: `--trait-type continuous|binary|poisson|negbin` observes it
+  as itself, as cases (`--prevalence`) or as counts (`--mean-count`, `--dispersion`); ground-truth
+  effects stay on the liability scale.
   `--preset natto|susie|mediation` sets the defaults of each kind of benchmark, and any flag
   given overrides them (`fqtl sim --help` lists them).
   It writes the genotypes, `{out}.pheno.tsv.gz`, `{out}.covar.tsv.gz`,
