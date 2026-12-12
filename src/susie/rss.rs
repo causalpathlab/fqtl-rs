@@ -14,8 +14,7 @@ use crate::linalg::traits::ConvertMatOps;
 use crate::summary_stats::input::SumstatInput;
 use crate::summary_stats::ld_block::block_genotypes;
 use crate::summary_stats::rss::{fittable_groups, LdscFit, ObservedGroup, RssEigenBasis, RssSvd};
-use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams, IbssResponse};
-use crate::susie::prs::ibss_block_result;
+use crate::susie::ibss::{fit_susie_ibss_traits, ibss_block_result, IbssParams, IbssResponse};
 use anyhow::Result;
 use candle_core::Device;
 use log::info;
@@ -138,20 +137,18 @@ pub struct RssParams {
     /// LDSC h² ([`Self::start_prior_var`]), one per group of traits observing
     /// the same variants, so no block depends on another.
     pub prior_var: Option<f32>,
-    /// The scale of a prior variance: n (the GWAS sample size) for z-scores,
-    /// 1 for phenotypes.
-    pub prior_scale: f32,
     /// The GWAS sample size the z-scores come from (the median over
-    /// variants), for the LDSC h².
+    /// variants): the LDSC h² is from it, and a prior variance on the
+    /// z-score scale is n times one on the phenotype scale.
     pub num_samples: f32,
 }
 
 impl RssParams {
     /// The starting prior variance of one effect in a block of
     /// `num_variants` variants whose z-scores have the LDSC fit `ldsc`
-    /// ([`RssSvd::ldsc`]): the given value, else h²/L ×
-    /// [`Self::prior_scale`], with h² the block's LDSC estimate (from
-    /// [`Self::num_samples`]) averaged over the traits.
+    /// ([`RssSvd::ldsc`]): the given value, else h²/L × n, with h² the
+    /// block's LDSC estimate averaged over the traits and n
+    /// [`Self::num_samples`].
     pub fn start_prior_var(
         &self,
         ldsc: &LdscFit,
@@ -160,18 +157,18 @@ impl RssParams {
     ) -> f32 {
         self.prior_var.unwrap_or_else(|| {
             let h2 = ldsc.h2(num_variants, self.num_samples);
-            compute_block_prior_var(&h2, num_components, self.prior_scale)
+            compute_block_prior_var(&h2, num_components, self.num_samples)
         })
     }
 }
 
 /// Prior variance of one effect: `h2 / num_components`, with `h2` the mean of
 /// one LD block's per-trait heritabilities (each block has its own effects),
-/// at least 1e-4 so that a zero h² estimate leaves the effects a prior.
-/// `scale` is n on the z-score scale, 1 on the phenotype scale.
-pub fn compute_block_prior_var(h2: &[f32], num_components: usize, scale: f32) -> f32 {
+/// at least 1e-4 so that a zero h² estimate leaves the effects a prior,
+/// times `num_samples` (the GWAS n) for the z-score scale.
+pub fn compute_block_prior_var(h2: &[f32], num_components: usize, num_samples: f32) -> f32 {
     let mean = h2.iter().sum::<f32>() / h2.len().max(1) as f32;
-    (mean / num_components as f32).max(1e-4) * scale
+    (mean / num_components as f32).max(1e-4) * num_samples
 }
 
 /// Settings for running a fitter over LD blocks.
@@ -200,7 +197,6 @@ impl RssRunParams {
             lambda: rss_lambda(self.lambda, input.max_rank),
             ldsc_intercept: self.ldsc_intercept,
             prior_var: self.prior_var,
-            prior_scale: input.median_n as f32,
             num_samples: input.median_n as f32,
         }
     }
@@ -358,7 +354,6 @@ mod tests {
             ldsc_intercept: false,
             // z-scale: the causal z is about 0.3 sqrt(n)
             prior_var: Some(25.0),
-            prior_scale: n as f32,
             num_samples: n as f32,
         }
     }

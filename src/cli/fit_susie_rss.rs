@@ -1,27 +1,17 @@
 //! `fit-susie-rss`: SuSiE fine-mapping from GWAS summary statistics and an LD
-//! reference panel, fit by IBSS or MCMC on the RSS likelihood, or by the
-//! ridge-PRS route (`--prs`: predict phenotypes from z-scores, then fit SuSiE on
-//! them with IBSS).
+//! reference panel, fit by IBSS or MCMC on the RSS likelihood.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use clap::{Args, ValueEnum};
 use log::info;
 use nalgebra::DMatrix;
 use serde::Serialize;
 
-use fqtl_rs::linalg::dmatrix::subset_columns;
-
-use fqtl_rs::finemap::blocks::fit_blocks;
 use fqtl_rs::finemap::result::{observed_traits, BlockFitResult};
 use fqtl_rs::summary_stats::input::{read_sumstat_input, SumstatInput, SumstatInputParams};
-use fqtl_rs::summary_stats::ld_block::block_genotypes;
-use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
-use fqtl_rs::summary_stats::rss::RssSvd;
 use fqtl_rs::susie::ibss::IbssParams;
-use fqtl_rs::susie::rss::{
-    compute_block_prior_var, run_blocks, write_sumstat_output, IbssRss, RssParams, RssRunParams,
-};
-use fqtl_rs::susie::{fit_block_ibss, McmcFitParams, McmcSampler};
+use fqtl_rs::susie::rss::{run_blocks, write_sumstat_output, IbssRss, RssRunParams};
+use fqtl_rs::susie::{McmcFitParams, McmcSampler};
 
 use super::common::{
     at_least, non_negative, positive, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, RunArgs,
@@ -29,13 +19,13 @@ use super::common::{
 };
 
 /// Inference algorithm for `fit-susie-rss`.
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(ValueEnum, Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RssAlgorithm {
     /// Coordinate ascent (IBSS), as susieR's susie_rss
     Ibss,
     /// Gibbs sampling of SuSiE's model, each effect on one variant or off,
-    /// with the share of effects off sampled too (not with --prs)
+    /// with the share of effects off sampled too
     Mcmc,
 }
 
@@ -125,22 +115,6 @@ pub struct FitSusieRssArgs {
     pub algorithm: RssAlgorithm,
 
     #[arg(
-        long,
-        help_heading = "Algorithm",
-        help = "Ridge-PRS route: predict phenotypes from z-scores, then fit SuSiE on them"
-    )]
-    pub prs: bool,
-
-    #[arg(
-        long,
-        value_parser = positive::<f32>(),
-        default_value_t = 0.1,
-        help_heading = "Algorithm",
-        help = "Ridge regularization λ for --prs: inv(D + λI)"
-    )]
-    pub ridge_lambda: f32,
-
-    #[arg(
         value_parser = at_least(1),
         long,
         default_value_t = 100,
@@ -200,14 +174,6 @@ pub struct FitSusieRssArgs {
 }
 
 impl FitSusieRssArgs {
-    /// The algorithm to run, after checking it against `--prs`.
-    fn algorithm(&self) -> Result<RssAlgorithm> {
-        if self.prs && self.algorithm == RssAlgorithm::Mcmc {
-            bail!("--prs runs ibss, not mcmc");
-        }
-        Ok(self.algorithm)
-    }
-
     fn input_params(&self) -> SumstatInputParams {
         SumstatInputParams {
             sumstat: self.sumstat.clone(),
@@ -215,23 +181,14 @@ impl FitSusieRssArgs {
             ld_blocks: self.ld.to_params(self.rng.seed),
             max_rank: self.max_rank,
             pve_adjust: !self.no_pve_adjust,
-            ld_svd: self.ld_svd.clone().filter(|_| self.takes_ld_svd()),
+            ld_svd: self.ld_svd.clone(),
         }
-    }
-
-    /// Whether the fit takes an LD SVD: not --prs with a given prior variance.
-    fn takes_ld_svd(&self) -> bool {
-        !(self.prs && self.model.prior_var.is_some())
     }
 }
 
 /// Fit and write the outputs; returns the run summary for the parameters file.
 pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
     args.run.init()?;
-    let algo = args.algorithm()?;
-    if args.ld_svd.is_some() && !args.takes_ld_svd() {
-        log::warn!("--ld-svd is not used: --prs with --prior-var takes no LD SVD");
-    }
     let num_jobs = args.run.num_jobs();
     let run = RssRunParams {
         num_components: args.model.num_components,
@@ -241,12 +198,7 @@ pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
         seed: args.rng.seed,
         num_jobs,
     };
-    info!(
-        "Algorithm: {:?}{}, jobs: {}",
-        algo,
-        if args.prs { " (ridge PRS)" } else { "" },
-        run.num_jobs
-    );
+    info!("Algorithm: {:?}, jobs: {}", args.algorithm, run.num_jobs);
 
     let mut input = read_sumstat_input(&args.input_params())?;
     let skipped = assign_traits_to_blocks(args, &mut input)?;
@@ -268,10 +220,9 @@ pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
         })
         .collect();
     let blocks = args.shard.blocks(&costs);
-    let results = match (algo, args.prs) {
-        (RssAlgorithm::Mcmc, _) => fit_mcmc(args, &input, &blocks, &run)?,
-        (_, true) => fit_prs(args, &input, &blocks, &run)?,
-        (RssAlgorithm::Ibss, false) => fit_ibss(args, &input, &blocks, &run)?,
+    let results = match args.algorithm {
+        RssAlgorithm::Mcmc => fit_mcmc(args, &input, &blocks, &run)?,
+        RssAlgorithm::Ibss => fit_ibss(args, &input, &blocks, &run)?,
     };
 
     let out = args.shard.output(&args.run.output);
@@ -312,29 +263,24 @@ fn assign_traits_to_blocks(
     Ok(assigned.skipped)
 }
 
-/// IBSS settings; each block sets the starting prior variance.
-fn ibss_params(args: &FitSusieRssArgs, run: &RssRunParams) -> IbssParams {
-    info!(
-        "IBSS: L={}, num_iterations={}, tol={}",
-        run.num_components, args.num_iterations, args.tol
-    );
-    IbssParams {
-        num_components: run.num_components,
-        max_iter: args.num_iterations,
-        tol: args.tol,
-        ..IbssParams::default()
-    }
-}
-
-/// IBSS on the RSS likelihood.
+/// IBSS on the RSS likelihood; each block sets the starting prior variance.
 fn fit_ibss(
     args: &FitSusieRssArgs,
     input: &SumstatInput,
     blocks: &[usize],
     run: &RssRunParams,
 ) -> Result<BlockResults> {
+    info!(
+        "IBSS: L={}, num_iterations={}, tol={}",
+        run.num_components, args.num_iterations, args.tol
+    );
     let fitter = IbssRss {
-        params: ibss_params(args, run),
+        params: IbssParams {
+            num_components: run.num_components,
+            max_iter: args.num_iterations,
+            tol: args.tol,
+            ..IbssParams::default()
+        },
     };
     run_blocks(input, blocks, &fitter, run)
 }
@@ -359,97 +305,4 @@ fn fit_mcmc(
     });
 
     run_blocks(input, blocks, &fitter, run)
-}
-
-/// Ridge-PRS route: predict phenotypes from z-scores, then fit SuSiE on them.
-fn fit_prs(
-    args: &FitSusieRssArgs,
-    input: &SumstatInput,
-    blocks: &[usize],
-    run: &RssRunParams,
-) -> Result<BlockResults> {
-    let t = input.zscores.ncols();
-    // a missing z-score counts as no association
-    let z0 = input.zscores.map(|z| if z.is_nan() { 0.0 } else { z });
-    let yhat = compute_all_polygenic_scores_ridge(
-        &input.geno.genotypes,
-        &z0,
-        &input.blocks,
-        args.ridge_lambda,
-    )?;
-    info!(
-        "Ridge PRS: {} x {} (ridge_λ={})",
-        yhat.nrows(),
-        yhat.ncols(),
-        args.ridge_lambda,
-    );
-    let params = ibss_params(args, run);
-    // the predicted phenotypes are on the phenotype scale
-    let rss = RssParams {
-        prior_scale: 1.0,
-        ..run.rss_params(input)
-    };
-    info!(
-        "Fitting individual-level SuSiE for {} of {} blocks ({} jobs)",
-        blocks.len(),
-        input.blocks.len(),
-        run.num_jobs,
-    );
-
-    let results = fit_blocks(
-        &input.blocks,
-        blocks,
-        t,
-        run.num_jobs,
-        |block_idx, block| {
-            // only the traits with z-scores in this block (all, without --genes)
-            let traits = observed_traits(&input.zscores.rows(block.snp_start, block.num_snps()));
-            let y = subset_columns(&yhat, traits.iter().copied())?;
-            let x_block = block_genotypes(&input.geno, block);
-            // on the phenotype scale: h²/L from this block's own LDSC h²
-            // the h² only sets where IBSS starts: a failed SVD leaves the floor
-            let prior_variance = match rss.prior_var {
-                Some(v) => v,
-                None => match input.cached_basis(block_idx).and_then(|basis| {
-                    RssSvd::from_basis_or_genotypes(basis, &x_block, rss.max_rank, rss.lambda)
-                }) {
-                    Ok(svd) => {
-                        // missing z-scores count as no association, as in the PRS
-                        let z = z0
-                            .rows(block.snp_start, block.num_snps())
-                            .select_columns(&traits);
-                        rss.start_prior_var(
-                            &svd.ldsc(&svd.rotate(&z)),
-                            z.nrows(),
-                            run.num_components,
-                        )
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "block {}: no LD SVD ({e:#}); prior starts at the floor",
-                            block.block_idx
-                        );
-                        compute_block_prior_var(&[], run.num_components, 1.0)
-                    }
-                },
-            };
-            log::debug!("block {}: prior_var {prior_variance}", block.block_idx);
-            let params = IbssParams {
-                prior_variance: prior_variance.into(),
-                // already on the phenotype scale
-                scale_prior_variance: false,
-                ..params.clone()
-            };
-            let fit = fit_block_ibss(&x_block, &y, &params)?;
-            // back to every trait's column; the others stay zero
-            let mut full = BlockFitResult::zeros(block.num_snps(), t, fit.avg_elbo);
-            let variants: Vec<usize> = (0..block.num_snps()).collect();
-            full.absorb(fit, &variants, &traits);
-            Ok(full)
-        },
-    )?;
-
-    input.report_top_hits(&results);
-
-    Ok(results)
 }

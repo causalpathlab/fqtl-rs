@@ -149,7 +149,7 @@ const NUM_SHARDS: usize = 3;
 fn every_fit_command_sharded_and_merged_equals_the_whole_run() {
     let data = Data::new();
     let p = |f: &str| data.p(f);
-    let commands: [(&str, &[&str]); 5] = [
+    let commands: [(&str, &[&str]); 4] = [
         ("natto", &["fit-natto"]),
         ("susie", &["fit-susie"]),
         ("ibss", &["fit-susie-rss"]),
@@ -165,7 +165,6 @@ fn every_fit_command_sharded_and_merged_equals_the_whole_run() {
                 "20",
             ],
         ),
-        ("prs", &["fit-susie-rss", "--prs"]),
     ];
     for (name, command) in commands {
         let whole = p(&format!("{name}.whole"));
@@ -279,22 +278,12 @@ fn cached_ld_bases_give_the_fits_of_computed_ones_and_shard_like_a_fit() {
     assert_eq!(file("ld"), file("ldm"));
 
     let cache = p("ld.ld_svd.safetensors");
-    for (name, extra) in [("ibss", vec![]), ("prs", vec!["--prs"])] {
-        let fit = |out: &str, cached: bool| {
-            let mut args = extra.clone();
-            args.extend(["-o", out]);
-            if cached {
-                args.extend(["--ld-svd", &cache]);
-            }
-            data.run(&["fit-susie-rss"], &args);
-        };
-        let (computed, cached) = (p(&format!("{name}.computed")), p(&format!("{name}.cached")));
-        fit(&computed, false);
-        fit(&cached, true);
-        for table in ["results.parquet", "credible_sets.parquet"] {
-            let read = |out: &str| format!("{:?}", read_table(&format!("{out}.{table}")).unwrap());
-            assert_eq!(read(&computed), read(&cached), "{name}: {table}");
-        }
+    let (computed, cached) = (p("ibss.computed"), p("ibss.cached"));
+    data.run(&["fit-susie-rss"], &["-o", &computed]);
+    data.run(&["fit-susie-rss"], &["-o", &cached, "--ld-svd", &cache]);
+    for table in ["results.parquet", "credible_sets.parquet"] {
+        let read = |out: &str| format!("{:?}", read_table(&format!("{out}.{table}")).unwrap());
+        assert_eq!(read(&computed), read(&cached), "{table}");
     }
     // another rank than the cache's: refused
     let rank_out = p("rank");

@@ -114,7 +114,7 @@ pub struct ShardArgs {
         long_help = "Fit shard I of N (written I/N, I from 1 to N).\n\
                      A shard fits a stretch of consecutive LD blocks; the N stretches have about equal expected cost.\n\
                      What the blocks share still comes from the whole input: the blocks themselves, the traits of each block, NATTO's default cutoff.\n\
-                     So every shard repeats that work: estimated LD blocks (give --ld-blocks to skip it), fit-natto's --pc-bed PCs, fit-susie-rss --prs's ridge PRS.\n\
+                     So every shard repeats that work: estimated LD blocks (give --ld-blocks to skip it) and fit-natto's --pc-bed PCs.\n\
                      Outputs go to {output}.shard-I-of-N.*.\n\
                      `fqtl merge -o {output} {output}.shard-*-of-N` joins them into the outputs of one run."
     )]
@@ -507,7 +507,7 @@ pub struct SusieModelArgs {
                      IBSS starts each effect there and then estimates its own prior variance, as susieR (an effect estimated at 0 is inactive).\n\
                      MCMC starts there and samples it, by a conjugate inverse-gamma Gibbs step (prior InvGamma(1, 0.01) on the z-score scale).\n\
                      Default: fit-susie uses 0.2, of the phenotype variance.\n\
-                     fit-susie-rss uses h²/L in each LD block, on the z-score scale (with --prs, on the phenotype scale).\n\
+                     fit-susie-rss uses h²/L in each LD block, on the z-score scale.\n\
                      There h² is that block's own LDSC estimate: the mean over the traits observing the same variants, fitted together."
     )]
     pub prior_var: Option<f32>,

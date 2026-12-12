@@ -79,8 +79,7 @@ leave-one-out PCs.
   genotypes (the finemapping vignette's recipe), then `susie()` at its defaults (checked
   against susieR 0.14.2 in `tests/susier_reference.rs`)
 - **`fit-susie-rss`** — SuSiE from GWAS z-scores and an LD reference panel
-  (`--algorithm ibss|mcmc`, IBSS as susieR's `susie_rss`; `--prs` predicts phenotypes by
-  ridge PRS, then fits SuSiE on them with IBSS). `--ld-svd FILE` reads each block's LD
+  (`--algorithm ibss|mcmc`, IBSS as susieR's `susie_rss`). `--ld-svd FILE` reads each block's LD
   eigen basis from `ld-svd` instead of computing it
 - **`ld-svd`** — each LD block's eigen basis of the reference panel (`D`, `V` of the
   standardized genotypes, rank `--max-rank`), written once to `{out}.ld_svd.safetensors` for
@@ -138,7 +137,7 @@ fqtl merge -o run run.shard-{1,2,3,4}-of-4
 ```
 
 Whatever the blocks share is still computed in every shard: estimated LD blocks (give
-`--ld-blocks` to skip that), `fit-natto --pc-bed` PCs, and `fit-susie-rss --prs`'s ridge PRS.
+`--ld-blocks` to skip that) and `fit-natto --pc-bed` PCs.
 `merge` refuses shards of different runs (another `run_key`: other arguments, inputs or
 version), a shard given twice, or a missing one.
 
