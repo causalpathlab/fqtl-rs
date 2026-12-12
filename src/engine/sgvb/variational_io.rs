@@ -1,233 +1,123 @@
-use anyhow::Result;
-use candle_core::Tensor;
-use parquet::basic::{Compression, ConvertedType, Type as ParquetType, ZstdLevel};
-use parquet::data_type::{ByteArray, ByteArrayType, FloatType};
-use parquet::file::properties::WriterProperties;
-use parquet::file::writer::SerializedFileWriter;
-use parquet::schema::types::Type;
-use std::fs::File;
-use std::sync::Arc;
+use anyhow::{ensure, Result};
+use candle_core::{Device, Tensor};
 
 use super::traits::VariationalDistribution;
+use crate::io::parquet::{Column, TableWriter};
 
-//
-// Traits
-//
-
-/// Trait for outputting variational distribution parameters.
+/// A fitted q written as a long parquet table: one row per coefficient,
+/// named by its `row` (feature) and `column` (output), with its posterior
+/// `mean`, `std` and any further statistics of the family.
 pub trait VariationalOutput {
-    /// Write to parquet in melted (long) format with row/column names.
+    /// Write to `path`; rows and columns without names are numbered from 0.
     fn to_melted_parquet(
         &self,
-        file_path: &str,
-        row_names: (Option<&[Box<str>]>, Option<&str>),
-        column_names: (Option<&[Box<str>]>, Option<&str>),
+        path: &str,
+        row_names: Option<&[Box<str>]>,
+        column_names: Option<&[Box<str>]>,
     ) -> Result<()>;
 }
-
-//
-// Helper functions
-//
-
-fn melt_tensor(tensor: &Tensor) -> Result<(Vec<f32>, Vec<usize>, Vec<usize>)> {
-    let tensor = tensor.to_device(&candle_core::Device::Cpu)?;
-    let dims = tensor.dims();
-    let (nrows, ncols) = (dims[0], dims[1]);
-
-    let data: Vec<f32> = tensor.flatten_all()?.to_vec1()?;
-
-    let mut row_idx = Vec::with_capacity(data.len());
-    let mut col_idx = Vec::with_capacity(data.len());
-
-    for i in 0..nrows {
-        for j in 0..ncols {
-            row_idx.push(i);
-            col_idx.push(j);
-        }
-    }
-
-    Ok((data, row_idx, col_idx))
-}
-
-fn indices_to_names(indices: &[usize], names: Option<&[Box<str>]>) -> Vec<ByteArray> {
-    indices
-        .iter()
-        .map(|&i| {
-            if let Some(names) = names {
-                ByteArray::from(names[i].as_ref())
-            } else {
-                ByteArray::from(i.to_string().as_bytes())
-            }
-        })
-        .collect()
-}
-
-/// Write melted data to parquet file.
-fn write_melted_parquet(
-    file_path: &str,
-    schema_name: &str,
-    row_title: &str,
-    col_title: &str,
-    rows: &[ByteArray],
-    cols: &[ByteArray],
-    value_columns: &[(&str, &[f32])],
-) -> Result<()> {
-    let mut fields: Vec<(&str, ParquetType, ConvertedType)> = vec![
-        (row_title, ParquetType::BYTE_ARRAY, ConvertedType::UTF8),
-        (col_title, ParquetType::BYTE_ARRAY, ConvertedType::UTF8),
-    ];
-    for (name, _) in value_columns {
-        fields.push((name, ParquetType::FLOAT, ConvertedType::NONE));
-    }
-
-    let schema = Arc::new(
-        Type::group_type_builder(schema_name)
-            .with_fields(
-                fields
-                    .iter()
-                    .map(|(name, ptype, ctype)| {
-                        Ok(Arc::new(
-                            Type::primitive_type_builder(name, *ptype)
-                                .with_repetition(parquet::basic::Repetition::REQUIRED)
-                                .with_converted_type(*ctype)
-                                .build()?,
-                        ))
-                    })
-                    .collect::<Result<_>>()?,
-            )
-            .build()?,
-    );
-
-    let file = File::create(file_path)?;
-    let zstd_level = ZstdLevel::try_new(5)?;
-    let props = Arc::new(
-        WriterProperties::builder()
-            .set_compression(Compression::ZSTD(zstd_level))
-            .build(),
-    );
-    let mut writer = SerializedFileWriter::new(file, schema, props)?;
-    let mut row_group = writer.next_row_group()?;
-
-    // Write string columns
-    for data in [rows, cols] {
-        if let Some(mut col_writer) = row_group.next_column()? {
-            col_writer
-                .typed::<ByteArrayType>()
-                .write_batch(data, None, None)?;
-            col_writer.close()?;
-        }
-    }
-
-    // Write value columns
-    for (_, values) in value_columns {
-        if let Some(mut col_writer) = row_group.next_column()? {
-            col_writer
-                .typed::<FloatType>()
-                .write_batch(values, None, None)?;
-            col_writer.close()?;
-        }
-    }
-
-    row_group.close()?;
-    writer.close()?;
-    Ok(())
-}
-
-//
-// GaussianVar implementation
-//
 
 impl VariationalOutput for super::GaussianVar {
     fn to_melted_parquet(
         &self,
-        file_path: &str,
-        row_names: (Option<&[Box<str>]>, Option<&str>),
-        column_names: (Option<&[Box<str>]>, Option<&str>),
+        path: &str,
+        row_names: Option<&[Box<str>]>,
+        column_names: Option<&[Box<str>]>,
     ) -> Result<()> {
-        let mean = VariationalDistribution::mean(self)?;
-        let std = self.std()?;
-
-        let (mean_vals, row_idx, col_idx) = melt_tensor(&mean)?;
-        let (std_vals, _, _) = melt_tensor(&std)?;
-
-        let rows = indices_to_names(&row_idx, row_names.0);
-        let cols = indices_to_names(&col_idx, column_names.0);
-
-        write_melted_parquet(
-            file_path,
-            "GaussianVar",
-            row_names.1.unwrap_or("row"),
-            column_names.1.unwrap_or("column"),
-            &rows,
-            &cols,
-            &[("mean", &mean_vals), ("std", &std_vals)],
-        )
+        let stats = [("mean", self.mean()?), ("std", self.std()?)];
+        write_melted(path, row_names, column_names, &stats)
     }
 }
-
-//
-// SusieVar implementation
-//
 
 impl VariationalOutput for super::SusieVar {
     fn to_melted_parquet(
         &self,
-        file_path: &str,
-        row_names: (Option<&[Box<str>]>, Option<&str>),
-        column_names: (Option<&[Box<str>]>, Option<&str>),
+        path: &str,
+        row_names: Option<&[Box<str>]>,
+        column_names: Option<&[Box<str>]>,
     ) -> Result<()> {
-        let mean = VariationalDistribution::mean(self)?;
-        let std = VariationalDistribution::var(self)?.sqrt()?;
-        let pip = self.pip()?;
-
-        let (mean_vals, row_idx, col_idx) = melt_tensor(&mean)?;
-        let (std_vals, _, _) = melt_tensor(&std)?;
-        let (pip_vals, _, _) = melt_tensor(&pip)?;
-
-        let rows = indices_to_names(&row_idx, row_names.0);
-        let cols = indices_to_names(&col_idx, column_names.0);
-
-        write_melted_parquet(
-            file_path,
-            "SusieVar",
-            row_names.1.unwrap_or("row"),
-            column_names.1.unwrap_or("column"),
-            &rows,
-            &cols,
-            &[("mean", &mean_vals), ("std", &std_vals), ("pip", &pip_vals)],
-        )
+        let stats = [
+            ("mean", self.mean()?),
+            ("std", self.var()?.sqrt()?),
+            ("pip", self.pip()?),
+        ];
+        write_melted(path, row_names, column_names, &stats)
     }
 }
 
-//
-// Tests
-//
+/// `stats`, each (rows, columns), melted row-major into one table.
+fn write_melted(
+    path: &str,
+    row_names: Option<&[Box<str>]>,
+    column_names: Option<&[Box<str>]>,
+    stats: &[(&str, Tensor)],
+) -> Result<()> {
+    let (num_rows, num_cols) = stats[0].1.dims2()?;
+    let names = |given: Option<&[Box<str>]>, n: usize, what: &str| -> Result<Vec<Box<str>>> {
+        match given {
+            Some(names) => {
+                ensure!(names.len() == n, "{n} {what}s but {} names", names.len());
+                Ok(names.to_vec())
+            }
+            None => Ok((0..n).map(|i| i.to_string().into()).collect()),
+        }
+    };
+    let row_names = names(row_names, num_rows, "row")?;
+    let column_names = names(column_names, num_cols, "column")?;
+    let rows: Vec<Box<str>> = row_names
+        .iter()
+        .flat_map(|r| std::iter::repeat_n(r.clone(), num_cols))
+        .collect();
+    let cols: Vec<Box<str>> = (0..num_rows).flat_map(|_| column_names.clone()).collect();
+    let values = stats
+        .iter()
+        .map(|(_, t)| t.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>())
+        .collect::<candle_core::Result<Vec<_>>>()?;
+
+    let mut columns = vec![("row", Column::Str(&rows)), ("column", Column::Str(&cols))];
+    columns.extend(
+        stats
+            .iter()
+            .zip(&values)
+            .map(|((n, _), v)| (*n, Column::F32(v))),
+    );
+    let schema: Vec<_> = columns.iter().map(|(n, c)| (*n, c.column_type())).collect();
+    let mut writer = TableWriter::create(path, &schema, &[])?;
+    writer.write_row_group(&columns.iter().map(|(_, c)| *c).collect::<Vec<_>>())?;
+    writer.close()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::{DType, Device};
+    use crate::engine::sgvb::SusieVar;
+    use crate::io::parquet::{read_table, ColumnData};
+    use candle_core::DType;
     use candle_nn::{VarBuilder, VarMap};
-    use tempfile::tempdir;
 
     #[test]
-    fn test_parquet_with_names() -> Result<()> {
+    fn a_susie_posterior_melts_into_named_rows() -> Result<()> {
         let varmap = VarMap::new();
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
-        let susie = super::super::SusieVar::new(vb, 2, 5, 2)?;
+        let susie = SusieVar::new(vb, 2, 3, 2)?;
+        let rows: Vec<Box<str>> = vec!["a".into(), "b".into(), "c".into()];
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("q.parquet");
+        let path = path.to_str().unwrap();
+        susie.to_melted_parquet(path, Some(&rows), None)?;
 
-        let row_names: Vec<Box<str>> = (0..5).map(|i| format!("gene_{}", i).into()).collect();
-        let col_names: Vec<Box<str>> = vec!["output_0".into(), "output_1".into()];
-
-        let dir = tempdir()?;
-        let pq_path = dir.path().join("named.parquet");
-        susie.to_melted_parquet(
-            pq_path.to_str().unwrap(),
-            (Some(&row_names), Some("row")),
-            (Some(&col_names), None),
-        )?;
-        assert!(pq_path.exists());
-
+        let table = read_table(path)?;
+        let names: Vec<&str> = table.iter().map(|(n, _)| n.as_ref()).collect();
+        assert_eq!(names, ["row", "column", "mean", "std", "pip"]);
+        let strs = |i: usize| match &table[i].1 {
+            ColumnData::Str(v) => v.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            other => panic!("not text: {other:?}"),
+        };
+        assert_eq!(strs(0), ["a", "a", "b", "b", "c", "c"]);
+        assert_eq!(strs(1), ["0", "1", "0", "1", "0", "1"]);
+        assert!(susie
+            .to_melted_parquet(path, Some(&rows[..2]), None)
+            .is_err());
         Ok(())
     }
 }

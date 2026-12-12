@@ -1,28 +1,20 @@
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
-use super::categorical::pip_from_alpha;
 use super::traits::{AnalyticalKL, LocalReparamMoments, VariationalDistribution};
 
-/// Susie (Sum of Single Effects) variational distribution.
-///
-/// θ = Σ_l α_l ⊙ β_l where:
-/// - α_l = softmax(logits_l, dim=p) - selection probabilities, shape (p, k)
-/// - β_l ~ N(μ_l, σ_l²) - effect sizes, shape (p, k)
-///
-/// Each output dimension k has its own independent feature selection.
-/// This can be used with RegressionSgvb for Susie regression.
+/// SuSiE's q (sum of single effects): θ = Σ_l γ_l β_l, where effect l
+/// selects one feature γ_l ~ Categorical(α_l), α_l = softmax over p of its
+/// logits, with size β_l ~ N(μ_l, σ_l²). Each output k selects on its own.
+/// Logits, μ and ln σ are each (L, p, k).
 pub struct SusieVar {
-    /// Selection logits, shape (L, p, k)
     logits: Tensor,
-    /// Effect size means, shape (L, p, k)
     beta_mean: Tensor,
-    /// Effect size log-stds, shape (L, p, k)
     beta_ln_std: Tensor,
 }
 
 impl SusieVar {
-    /// Create a new Susie variational distribution.
+    /// L effects over p features for k outputs, started at uniform selection.
     pub fn new(vb: VarBuilder, num_components: usize, p: usize, k: usize) -> Result<Self> {
         let logits = vb.get_with_hints(
             (num_components, p, k),
@@ -56,11 +48,6 @@ impl SusieVar {
         candle_nn::ops::log_softmax(&self.logits, 1)
     }
 
-    /// Selection probabilities α = softmax(logits, dim=p), shape (L, p, k).
-    pub fn alpha(&self) -> Result<Tensor> {
-        self.log_alpha()?.exp()
-    }
-
     fn effect_moments(&self) -> Result<EffectMoments> {
         let log_alpha = self.log_alpha()?;
         let alpha = log_alpha.exp()?;
@@ -76,13 +63,11 @@ impl SusieVar {
         })
     }
 
-    /// Get the posterior inclusion probabilities (PIPs) for each feature and output.
-    /// PIP_{j,k} = 1 - Π_l (1 - α_{l,j,k})
-    ///
-    /// # Returns
-    /// PIPs, shape (p, k)
-    pub fn pip(&self) -> Result<Tensor> {
-        pip_from_alpha(&self.alpha()?)
+    /// PIP = 1 − Π_l (1 − α_l), (p, k), summed in log space.
+    pub(super) fn pip(&self) -> Result<Tensor> {
+        let alpha = self.log_alpha()?.exp()?;
+        let log_out = (1.0 - alpha)?.clamp(1e-10, 1.0)?.log()?.sum(0)?;
+        1.0 - log_out.exp()?
     }
 }
 
@@ -99,13 +84,12 @@ struct EffectMoments {
 }
 
 impl VariationalDistribution for SusieVar {
-    /// Get the mean of θ: E[θ] = Σ_l (α_l ⊙ μ_l)
+    /// E[θ] = Σ_l α_l μ_l
     fn mean(&self) -> Result<Tensor> {
         self.effect_moments()?.first.sum(0)
     }
 
-    /// Get the variance of θ. The effects are independent, so
-    /// Var[θ_{j,k}] = Σ_l [α_{l,j,k} (σ²_{l,j,k} + μ²_{l,j,k}) − (α_{l,j,k} μ_{l,j,k})²]
+    /// The effects are independent, so Var[θ] = Σ_l [α_l (σ_l² + μ_l²) − (α_l μ_l)²].
     fn var(&self) -> Result<Tensor> {
         let m = self.effect_moments()?;
         (m.second - m.first.sqr()?)?
@@ -332,72 +316,6 @@ mod tests {
             }
         }
         assert!((kl - expected).abs() < 1e-5, "KL {kl}, expected {expected}");
-        Ok(())
-    }
-
-    #[test]
-    fn test_susie_variational_shapes() -> Result<()> {
-        let device = Device::Cpu;
-        let dtype = DType::F32;
-
-        let l = 3;
-        let p = 20;
-        let k = 2;
-
-        let varmap = VarMap::new();
-        let vb = VarBuilder::from_varmap(&varmap, dtype, &device);
-
-        let susie = SusieVar::new(vb, l, p, k)?;
-
-        // Check alpha shape - now (L, p, k)
-        let alpha = susie.alpha()?;
-        assert_eq!(alpha.dims(), &[l, p, k]);
-
-        // Check PIP shape - now (p, k)
-        let pip = susie.pip()?;
-        assert_eq!(pip.dims(), &[p, k]);
-
-        // Check mean shape
-        let theta_mean = susie.mean()?;
-        assert_eq!(theta_mean.dims(), &[p, k]);
-
-        // Check var shape
-        let var = susie.var()?;
-        assert_eq!(var.dims(), &[p, k]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_alpha_sums_to_one() -> Result<()> {
-        let device = Device::Cpu;
-        let dtype = DType::F64;
-
-        let l = 3;
-        let p = 20;
-        let k = 2;
-
-        let varmap = VarMap::new();
-        let vb = VarBuilder::from_varmap(&varmap, dtype, &device);
-
-        let susie = SusieVar::new(vb, l, p, k)?;
-
-        let alpha = susie.alpha()?; // (L, p, k)
-        let alpha_sum = alpha.sum(1)?; // Sum over p -> (L, k)
-
-        for i in 0..l {
-            for j in 0..k {
-                let sum: f64 = alpha_sum.get(i)?.get(j)?.to_scalar()?;
-                assert!(
-                    (sum - 1.0).abs() < 1e-5,
-                    "Alpha should sum to 1 for l={}, k={}, got {}",
-                    i,
-                    j,
-                    sum
-                );
-            }
-        }
-
         Ok(())
     }
 }

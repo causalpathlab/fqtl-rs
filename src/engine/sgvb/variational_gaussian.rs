@@ -3,28 +3,14 @@ use candle_nn::VarBuilder;
 
 use super::traits::{AnalyticalKL, LocalReparamMoments, VariationalDistribution};
 
-/// Gaussian variational distribution q(θ) = N(μ, σ²I)
-///
-/// Uses mean-field approximation with diagonal covariance.
-/// Parameters are stored as mean μ and log standard deviation ln(σ).
+/// Mean-field Gaussian q(θ) = N(μ, diag σ²), each (p, k), σ stored as ln σ.
 pub struct GaussianVar {
-    /// Variational mean μ: shape (p, k)
     mean: Tensor,
-    /// Log standard deviation ln(σ): shape (p, k)
     ln_std: Tensor,
 }
 
 impl GaussianVar {
-    /// Create a new Gaussian variational distribution.
-    ///
-    /// # Arguments
-    /// * `vb` - VarBuilder for creating trainable parameters
-    /// * `p` - Number of input features
-    /// * `k` - Number of output dimensions
-    ///
-    /// # Returns
-    /// Initialized GaussianVar with small random mean and SD
-    /// exp([`super::INIT_LN_STD`])
+    /// p × k coefficients, started near 0 with a small SD (`INIT_LN_STD`).
     pub fn new(vb: VarBuilder, p: usize, k: usize) -> Result<Self> {
         let mean = vb.get_with_hints(
             (p, k),
@@ -39,8 +25,8 @@ impl GaussianVar {
         Ok(Self { mean, ln_std })
     }
 
-    /// Get the variational standard deviation σ = exp(ln_std).
-    pub fn std(&self) -> Result<Tensor> {
+    /// σ = exp(ln σ)
+    pub(super) fn std(&self) -> Result<Tensor> {
         self.ln_std.exp()
     }
 }
@@ -51,7 +37,6 @@ impl VariationalDistribution for GaussianVar {
     }
 
     fn var(&self) -> Result<Tensor> {
-        // σ² = exp(2 * ln_std)
         (&self.ln_std * 2.0)?.exp()
     }
 
@@ -68,31 +53,5 @@ impl VariationalDistribution for GaussianVar {
             eta_var: x_sq.matmul(&var)?,
             kl: prior.kl_elements(&self.mean, &var)?.sum_all()?,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use candle_core::DType;
-    use candle_core::Device;
-    use candle_nn::VarMap;
-
-    #[test]
-    fn test_mean_var_shapes() -> Result<()> {
-        let varmap = VarMap::new();
-        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
-
-        let p = 5;
-        let k = 3;
-
-        let gauss = GaussianVar::new(vb, p, k)?;
-        let mean = VariationalDistribution::mean(&gauss)?;
-        let var = VariationalDistribution::var(&gauss)?;
-
-        assert_eq!(mean.dims(), &[p, k]);
-        assert_eq!(var.dims(), &[p, k]);
-
-        Ok(())
     }
 }

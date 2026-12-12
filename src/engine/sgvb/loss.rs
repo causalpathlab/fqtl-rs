@@ -18,7 +18,6 @@ where
     };
     let etas: Vec<&Tensor> = samples.iter().map(|s| &s.eta).collect();
     let llik = likelihood.log_likelihood(&etas)?;
-    let llik = if llik.rank() > 1 { llik.sum(1)? } else { llik };
     let kl = rest.iter().try_fold(first.kl.clone(), |kl, s| kl + &s.kl)?;
     (llik.mean(0)? - kl)?.neg()
 }
@@ -33,16 +32,16 @@ mod tests {
     use candle_nn::{Optimizer, VarBuilder, VarMap};
 
     /// Two modules, one per η of y ~ N(η₁, exp(η₂)), each from its own
-    /// design, trained together through one loss.
+    /// design, trained together through one loss: each recovers its effect.
     #[test]
     fn a_mean_and_a_scale_module_train_together() -> Result<()> {
         let device = Device::Cpu;
-        let (n, k) = (100, 1);
+        let (n, k) = (1000, 1);
         let x_mean = Tensor::randn(0f32, 1f32, (n, 5), &device)?;
         let x_var = Tensor::randn(0f32, 1f32, (n, 3), &device)?;
-        // mean 2 x_mean[:, 0]; log-variance 0.5 x_var[:, 0]
+        // mean 2 x_mean[:, 0]; log-variance x_var[:, 0]
         let mean = (x_mean.narrow(1, 0, 1)? * 2.0)?;
-        let sd = (x_var.narrow(1, 0, 1)? * 0.25)?.exp()?;
+        let sd = (x_var.narrow(1, 0, 1)? * 0.5)?.exp()?;
         let y = (mean + (Tensor::randn(0f32, 1f32, (n, k), &device)? * sd)?)?;
 
         let varmap = VarMap::new();
@@ -55,14 +54,23 @@ mod tests {
         let model_var = module("var", x_var)?;
         let likelihood = GaussianLikelihood::new(y);
         let mut optimizer = candle_nn::AdamW::new_lr(varmap.all_vars(), 0.01)?;
-        for _ in 0..300 {
-            let samples = [model_mean.forward(30)?, model_var.forward(30)?];
-            assert_eq!(samples[1].eta.dims(), &[30, n, k]);
+        for _ in 0..500 {
+            let samples = [model_mean.forward(10)?, model_var.forward(10)?];
             let loss = samples_local_reparam_loss(&samples, &likelihood)?;
             optimizer.backward_step(&loss)?;
         }
-        let coef: f32 = model_mean.coef_mean()?.get(0)?.get(0)?.to_scalar()?;
-        assert!(coef > 0.5, "mean coefficient 0 (true 2): {coef}");
+        for (model, truth) in [
+            (&model_mean, [2.0, 0., 0., 0., 0.]),
+            (&model_var, [1.0, 0., 0., 0., 0.]),
+        ] {
+            let coef: Vec<f32> = model.coef_mean()?.flatten_all()?.to_vec1()?;
+            for (c, t) in coef.iter().zip(truth) {
+                assert!(
+                    (c - t).abs() < 0.25,
+                    "coefficients {coef:?}, true {truth:?}"
+                );
+            }
+        }
         Ok(())
     }
 

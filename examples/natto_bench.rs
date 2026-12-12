@@ -4,7 +4,7 @@
 //!
 //! Suite `estimator` compares NATTO's AIPW and Hájek contrasts.
 
-use fqtl_rs::engine::candle_core::{Device, Tensor};
+use candle_core::{Device, Tensor};
 use fqtl_rs::linalg::traits::MatOps;
 use fqtl_rs::natto::{compute_genotype_pcs, fit_natto, Estimator, NattoParams};
 use fqtl_rs::simulation::dosage_confounded::{

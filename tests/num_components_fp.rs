@@ -7,7 +7,7 @@
 //! Run: cargo test -p fqtl-rs --test num_components_fp -- --nocapture
 
 use anyhow::Result;
-use fqtl_rs::engine::candle_core::{Device, Tensor};
+use candle_core::{Device, Tensor};
 use fqtl_rs::linalg::traits::{ConvertMatOps, MatOps};
 use fqtl_rs::susie::ibss::{fit_susie_ibss, IbssParams};
 use fqtl_rs::susie::rss::{IbssRss, RssBlockFitter, RssParams};

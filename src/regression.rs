@@ -8,14 +8,14 @@
 //! posterior for γ; `X_scale` defaults to an intercept. Every model is fitted
 //! by AdamW on the local-reparameterization ELBO.
 
-use crate::engine::candle_core::{DType, Tensor};
-use crate::engine::candle_nn::{AdamW, Optimizer, VarBuilder, VarMap};
 use crate::engine::sgvb::{
     samples_local_reparam_loss, BlackBoxLikelihood, GaussianLikelihood, GaussianPrior,
     GaussianRegressionSgvb, LocalReparamModel, NegativeBinomialLikelihood, PoissonLikelihood,
     RegressionSgvb, SusieVar, VariationalDistribution, VariationalOutput,
 };
 use anyhow::{ensure, Result};
+use candle_core::{DType, Tensor};
+use candle_nn::{AdamW, Optimizer, VarBuilder, VarMap};
 use log::info;
 
 /// Likelihood of the response.
@@ -98,7 +98,7 @@ where
         output_names: Option<&[Box<str>]>,
     ) -> Result<()> {
         self.variational
-            .to_melted_parquet(path, (feature_names, None), (output_names, None))
+            .to_melted_parquet(path, feature_names, output_names)
     }
 }
 
@@ -211,7 +211,7 @@ pub fn fit_regression(
     let likelihood: Box<dyn BlackBoxLikelihood> = match params.likelihood {
         Likelihood::Gaussian => Box::new(GaussianLikelihood::new(y)),
         Likelihood::Poisson => Box::new(PoissonLikelihood::new(y)),
-        Likelihood::Negbin => Box::new(NegativeBinomialLikelihood::new(y)),
+        Likelihood::Negbin => Box::new(NegativeBinomialLikelihood::new(y)?),
     };
     let mut models = vec![mean.as_ref()];
     models.extend(scale.as_ref().map(|s| s.model.as_ref()));
@@ -230,7 +230,7 @@ pub fn fit_regression(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::candle_core::Device;
+    use candle_core::Device;
     use rand::prelude::*;
     use rand_distr::{Normal, Poisson, StandardNormal};
 

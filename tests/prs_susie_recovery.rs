@@ -11,7 +11,7 @@
 //! Run: cargo test -p fqtl-rs --test prs_susie_recovery -- --nocapture
 
 use anyhow::Result;
-use fqtl_rs::engine::candle_core::Device;
+use candle_core::Device;
 use fqtl_rs::linalg::traits::{ConvertMatOps, MatOps, SampleOps};
 use fqtl_rs::simulation::sample_cell_type_genetic_effects;
 use fqtl_rs::summary_stats::polygenic_score::{
@@ -495,7 +495,7 @@ fn run_ibss(
 ) -> Result<Vec<f32>> {
     let x = x_block.to_tensor(&Device::Cpu)?;
     let y: Vec<f32> = yhat.column(0).iter().copied().collect();
-    let y = fqtl_rs::engine::candle_core::Tensor::from_slice(&y, (y.len(),), &Device::Cpu)?;
+    let y = candle_core::Tensor::from_slice(&y, (y.len(),), &Device::Cpu)?;
     let params = IbssParams {
         num_components,
         max_iter: 200,
