@@ -23,4 +23,4 @@ pub use variational_susie::SusieVar;
 /// likelihood swamps the gradient, and a fit of a few hundred steps stops
 /// with SDs several times too wide. Posterior SDs of fitted coefficients are
 /// usually well below 1, so the optimum is closer from a small start.
-pub const INIT_LN_STD: f64 = -3.0;
+const INIT_LN_STD: f64 = -3.0;
