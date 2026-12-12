@@ -228,6 +228,7 @@ mod tests {
             ldsc_intercept: false,
             prior_var: Some(0.1),
             prior_scale: n as f32,
+            num_samples: n as f32,
         };
         let seed = 9;
         let both = sampler.fit_block(&x, &z, None, &rss, seed).unwrap();

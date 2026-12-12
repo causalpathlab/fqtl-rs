@@ -2,7 +2,7 @@
 //! shards of about equal cost.
 
 use crate::finemap::result::BlockFitResult;
-use crate::summary_stats::LdBlock;
+use crate::summary_stats::ld_block::LdBlock;
 use anyhow::Result;
 use log::info;
 use rayon::prelude::*;

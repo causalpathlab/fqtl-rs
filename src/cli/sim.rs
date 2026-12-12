@@ -20,7 +20,7 @@ use fqtl_rs::simulation::writer::{
     write_sumstats, ColliderSelection, SumstatOutputs,
 };
 use fqtl_rs::simulation::{simulate, stream, GenotypeSource, MediationParams, SimParams};
-use fqtl_rs::summary_stats::{select_ld_blocks, write_ld_blocks};
+use fqtl_rs::summary_stats::{ld_block::select_ld_blocks, writer::write_ld_blocks};
 use log::info;
 use serde::Serialize;
 use std::ops::Bound::Excluded;

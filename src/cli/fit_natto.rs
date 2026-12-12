@@ -6,14 +6,12 @@ use fqtl_rs::io::genotype::{filter_individuals, GenotypeReader};
 use fqtl_rs::io::plink::{read_genotypes, BedReader, GenotypeInputParams};
 use fqtl_rs::io::results::{output_path, HISTORY_FILE};
 use fqtl_rs::linalg::dmatrix::subset_columns;
-use fqtl_rs::natto::dosages::block_dosages;
-use fqtl_rs::natto::history::write_history;
-use fqtl_rs::natto::logistic::LogitParams;
-use fqtl_rs::natto::pcs::compute_ancestry_pcs;
-use fqtl_rs::natto::rounds::{bonferroni_cutoff, Estimator};
 use fqtl_rs::natto::{self, NattoParams, NattoResult, TraitFit};
+use fqtl_rs::natto::{
+    block_dosages, bonferroni_cutoff, compute_ancestry_pcs, write_history, Estimator, LogitParams,
+};
 use fqtl_rs::stats::CredibleSet;
-use fqtl_rs::summary_stats::{select_ld_blocks, LdBlock};
+use fqtl_rs::summary_stats::ld_block::{select_ld_blocks, LdBlock};
 use log::{info, warn};
 use nalgebra::DMatrix;
 use serde::Serialize;

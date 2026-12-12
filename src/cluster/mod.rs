@@ -46,7 +46,7 @@ fn is_plain_name(s: &str) -> bool {
 /// What each task gets, as a call gives it; anything left out comes from
 /// `~/.config/fqtl/slurm.json`, then from the defaults.
 #[derive(Deserialize, serde::Serialize, Default, Clone, Debug)]
-pub struct ResourceArgs {
+pub struct ResourceParams {
     pub threads: Option<usize>,
     pub mem_gb: Option<f64>,
     pub time_mins: Option<f64>,
@@ -56,7 +56,7 @@ pub struct ResourceArgs {
     pub max_running: Option<usize>,
 }
 
-impl ResourceArgs {
+impl ResourceParams {
     pub const KEYS: [&'static str; 7] = [
         "threads",
         "mem_gb",
@@ -68,8 +68,8 @@ impl ResourceArgs {
     ];
 
     /// These, with what they leave out taken from `base`.
-    fn over(self, base: ResourceArgs) -> ResourceArgs {
-        ResourceArgs {
+    fn over(self, base: ResourceParams) -> ResourceParams {
+        ResourceParams {
             threads: self.threads.or(base.threads),
             mem_gb: self.mem_gb.or(base.mem_gb),
             time_mins: self.time_mins.or(base.time_mins),
@@ -107,19 +107,19 @@ impl ResourceArgs {
 }
 
 /// The user's defaults, from `$XDG_CONFIG_HOME/fqtl/slurm.json` (or
-/// `~/.config/...`): any of [`ResourceArgs::KEYS`].
-fn config_defaults() -> Result<ResourceArgs> {
+/// `~/.config/...`): any of [`ResourceParams::KEYS`].
+fn config_defaults() -> Result<ResourceParams> {
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")));
     let Some(path) = dir.map(|d| d.join("fqtl/slurm.json")) else {
-        return Ok(ResourceArgs::default());
+        return Ok(ResourceParams::default());
     };
     if !path.exists() {
-        return Ok(ResourceArgs::default());
+        return Ok(ResourceParams::default());
     }
     let value: Value = run::read_json(&path)?;
-    check_keys(&value, &ResourceArgs::KEYS, &path.to_string_lossy())?;
+    check_keys(&value, &ResourceParams::KEYS, &path.to_string_lossy())?;
     serde_json::from_value(value).with_context(|| format!("reading {}", path.display()))
 }
 
@@ -151,7 +151,7 @@ pub struct SubmitRequest {
     pub name: Option<String>,
     pub runs_dir: Option<PathBuf>,
     #[serde(flatten)]
-    pub resources: ResourceArgs,
+    pub resources: ResourceParams,
 }
 
 impl SubmitRequest {
@@ -605,7 +605,7 @@ pub struct ResubmitRequest {
     #[serde(flatten)]
     pub run: RunRef,
     #[serde(flatten)]
-    pub resources: ResourceArgs,
+    pub resources: ResourceParams,
 }
 
 /// Run again every task that did not finish, with the call's resources over
@@ -637,7 +637,7 @@ pub fn resubmit(req: ResubmitRequest) -> Result<Value> {
         .collect();
     ensure!(!rerun.is_empty(), "every task of the run finished");
     // the run's resources as a call would give them, under this call's
-    let current: ResourceArgs = serde_json::from_value(serde_json::to_value(&spec.resources)?)?;
+    let current: ResourceParams = serde_json::from_value(serde_json::to_value(&spec.resources)?)?;
     spec.resources = req.resources.over(current).resolve()?;
     run.write_spec(&spec)?;
     for &i in &rerun {
@@ -714,7 +714,7 @@ mod tests {
             created: 0,
             cwd: "/".into(),
             executor: Executor::Local,
-            resources: ResourceArgs::default().resolve().unwrap(),
+            resources: ResourceParams::default().resolve().unwrap(),
             tasks: needs
                 .iter()
                 .map(|n| TaskSpec {
@@ -739,11 +739,11 @@ mod tests {
 
     #[test]
     fn resources_come_from_the_call_then_the_config_then_the_defaults() {
-        let call = ResourceArgs {
+        let call = ResourceParams {
             threads: Some(8),
             ..Default::default()
         };
-        let config = ResourceArgs {
+        let config = ResourceParams {
             threads: Some(2),
             partition: Some("p".into()),
             ..Default::default()
@@ -753,14 +753,14 @@ mod tests {
             (r.threads, r.partition.as_deref(), r.mem_gb),
             (8, Some("p"), 4.0)
         );
-        let zero = ResourceArgs {
+        let zero = ResourceParams {
             max_running: Some(0),
             ..Default::default()
         };
         assert!(zero.resolve().is_err());
         assert!(check_keys(
             &json!({"threads": 1, "memory": 2}),
-            &ResourceArgs::KEYS,
+            &ResourceParams::KEYS,
             "x"
         )
         .is_err());
@@ -779,14 +779,14 @@ mod tests {
         for bad in ["", ".hidden", "my run", "a/b", "a%j", "a\nb"] {
             assert!(!is_plain_name(bad), "{bad:?}");
         }
-        let resolve = |r: ResourceArgs| r.resolve().map(|_| ()).map_err(|e| e.to_string());
-        assert!(resolve(ResourceArgs {
+        let resolve = |r: ResourceParams| r.resolve().map(|_| ()).map_err(|e| e.to_string());
+        assert!(resolve(ResourceParams {
             time_mins: Some(1e18),
             ..Default::default()
         })
         .unwrap_err()
         .contains("at most"));
-        assert!(resolve(ResourceArgs {
+        assert!(resolve(ResourceParams {
             mem_gb: Some(f64::INFINITY),
             ..Default::default()
         })

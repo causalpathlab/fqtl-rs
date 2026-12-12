@@ -1,7 +1,7 @@
 use crate::io::genotype::GenotypeMatrix;
 use crate::linalg::masked::{center_scale_observed, fill_missing_with_means};
 use crate::linalg::traits::{MatOps, RandomizedAlgs};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::info;
 use nalgebra::DMatrix;
 use rand::seq::index::sample;
@@ -195,26 +195,23 @@ pub fn read_ld_blocks(
     snp_positions: &[u64],
     snp_chromosomes: &[Box<str>],
 ) -> Result<Vec<LdBlock>> {
-    use crate::io::text::open_buf_reader;
-    use std::io::BufRead;
+    use crate::io::text::read_lines_of_words_delim;
 
-    let reader = open_buf_reader(path)?;
     let mut regions: Vec<(Box<str>, u64, u64)> = Vec::new();
-
-    for line in reader.lines() {
-        let line = line?;
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    for fields in read_lines_of_words_delim(path, &['\t'], -1)?.lines {
+        if fields.iter().all(|f| f.is_empty()) {
             continue;
         }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 3 {
-            anyhow::bail!("LD block file must have at least 3 columns (chr, start, end)");
-        }
-        let chr = Box::from(fields[0]);
-        let start: u64 = fields[1].parse()?;
-        let end: u64 = fields[2].parse()?;
-        regions.push((chr, start, end));
+        let line = fields.join("\t");
+        anyhow::ensure!(
+            fields.len() >= 3,
+            "{path}: an LD block line needs 3 columns (chr, start, end): {line}"
+        );
+        let coordinate = |f: &str| {
+            (f.parse::<u64>()).with_context(|| format!("{path}: bad coordinate in line: {line}"))
+        };
+        let (start, end) = (coordinate(&fields[1])?, coordinate(&fields[2])?);
+        regions.push((fields[0].clone(), start, end));
     }
 
     info!("Loaded {} LD block regions from {}", regions.len(), path);

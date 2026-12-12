@@ -85,7 +85,7 @@ pub struct MediationEffectParams<'a> {
     pub genes: &'a GeneAnnotations,
     pub snp_positions: &'a [u64],
     pub snp_chromosomes: &'a [Box<str>],
-    pub n_eqtl_per_gene: usize,
+    pub num_eqtl_per_gene: usize,
     pub num_causal: usize,
     pub num_observed_causal: usize,
     pub num_collider: usize,
@@ -102,7 +102,7 @@ pub fn sample_mediation_effects(
     let genes = params.genes;
     let snp_positions = params.snp_positions;
     let snp_chromosomes = params.snp_chromosomes;
-    let n_eqtl_per_gene = params.n_eqtl_per_gene;
+    let num_eqtl_per_gene = params.num_eqtl_per_gene;
     let num_genes = genes.genes.len();
     let num_causal = params.num_causal.min(num_genes);
     let num_observed_causal = params.num_observed_causal.min(num_causal);
@@ -112,7 +112,7 @@ pub fn sample_mediation_effects(
 
     info!(
         "Sampling mediation effects: {} genes, {} eQTLs/gene, {} causal ({} observed), {} collider",
-        num_genes, n_eqtl_per_gene, num_causal, num_observed_causal, num_collider,
+        num_genes, num_eqtl_per_gene, num_causal, num_observed_causal, num_collider,
     );
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(params.seed);
@@ -145,7 +145,7 @@ pub fn sample_mediation_effects(
 
         let mut cis_copy = cis_snps;
         cis_copy.shuffle(&mut rng);
-        let n_eqtl = n_eqtl_per_gene.min(cis_copy.len());
+        let n_eqtl = num_eqtl_per_gene.min(cis_copy.len());
         let eqtl_snp_indices: Vec<usize> = cis_copy.into_iter().take(n_eqtl).collect();
 
         let alpha: Vec<f32> = (0..eqtl_snp_indices.len())
@@ -219,7 +219,7 @@ pub struct ExpressionParams<'a> {
 /// For **collider** genes, γ_m_g = ρ·γ_y + √(1-ρ²)·γ_random,
 /// so Cor(C·γ_m_g, C·γ_y) ≈ ρ.
 /// For other genes, γ_m_g ~ N(0, 1/L) independently.
-pub fn generate_gene_expressions(params: &ExpressionParams) -> Result<Vec<DVector<f32>>> {
+pub fn simulate_gene_expressions(params: &ExpressionParams) -> Result<Vec<DVector<f32>>> {
     let genotypes = params.genotypes;
     let effects = params.effects;
     let confounders = params.confounders;
@@ -353,7 +353,7 @@ pub fn split_discovery_replication(
 
 // ── Utilities ───────────────────────────────────────────────────────────────
 
-/// Standardize a DVector to mean 0, variance 1 ([`crate::stats::standardize`];
+/// Standardize a DVector to mean 0, variance 1 ([`crate::stats::standardize()`];
 /// a near-constant input becomes zeros).
 pub fn standardize_dvector(v: &DVector<f32>) -> DVector<f32> {
     let mut out = v.clone();
@@ -452,7 +452,7 @@ mod tests {
             genes,
             snp_positions: positions,
             snp_chromosomes: chromosomes,
-            n_eqtl_per_gene: n_eqtl,
+            num_eqtl_per_gene: n_eqtl,
             num_causal: n_causal,
             num_observed_causal: n_obs,
             num_collider: n_collider,
@@ -500,7 +500,7 @@ mod tests {
         let confounders = make_confounders(x.nrows());
         let gamma_y = mixing_y(confounders.ncols());
 
-        let expressions = generate_gene_expressions(&ExpressionParams {
+        let expressions = simulate_gene_expressions(&ExpressionParams {
             genotypes: &x,
             effects: &effects,
             confounders: &confounders,
@@ -530,7 +530,7 @@ mod tests {
         let gamma_y = mixing_y(confounders.ncols());
 
         let rho = 0.9;
-        let expressions = generate_gene_expressions(&ExpressionParams {
+        let expressions = simulate_gene_expressions(&ExpressionParams {
             genotypes: &x,
             effects: &effects,
             confounders: &confounders,
@@ -573,12 +573,6 @@ mod tests {
             collider_corrs.iter().sum::<f32>() / collider_corrs.len().max(1) as f32;
         let mean_null_corr = null_corrs.iter().sum::<f32>() / null_corrs.len().max(1) as f32;
 
-        eprintln!(
-            "Mean |corr| with C·γ_y: collider={:.3}, null={:.3}",
-            mean_collider_corr.abs(),
-            mean_null_corr.abs(),
-        );
-
         assert!(
             mean_collider_corr.abs() > 0.5,
             "Collider genes should have high correlation with C·γ_y, got {:.3}",
@@ -612,7 +606,7 @@ mod tests {
         let effects = sample_effects(&genes, &positions, &chromosomes, [3, 5, 5, 0], 42);
         let c = DMatrix::zeros(x.nrows(), 0);
 
-        let result = generate_gene_expressions(&ExpressionParams {
+        let result = simulate_gene_expressions(&ExpressionParams {
             genotypes: &x,
             effects: &effects,
             confounders: &c,

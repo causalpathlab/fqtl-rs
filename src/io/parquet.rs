@@ -26,17 +26,19 @@ impl ParquetReader {
     /// * `row_name_index`: if `None`, no column is treated as row names
     ///   (row names will be generated as "0", "1", "2", ...)
     ///
-    /// * `select_column_index`: if `None`, use all the other columns
+    /// * `select_columns_index`: if `None`, use all the other columns
     ///
-    /// * `select_column_names`: if `None`, use all the other columns
+    /// * `select_columns_names`: if `None`, use all the other columns
     pub fn new(
         file_path: &str,
         row_name_index: Option<usize>,
         select_columns_index: Option<&[usize]>,
         select_columns_names: Option<&[Box<str>]>,
     ) -> anyhow::Result<Self> {
-        let file = File::open(file_path)?;
-        let reader = SerializedFileReader::new(file)?;
+        use anyhow::Context;
+        let file = File::open(file_path).with_context(|| format!("opening {file_path}"))?;
+        let reader =
+            SerializedFileReader::new(file).with_context(|| format!("reading {file_path}"))?;
         let metadata = reader.metadata();
         let nrows = metadata.file_metadata().num_rows() as usize;
         let fields = metadata.file_metadata().schema().get_fields();
@@ -146,9 +148,8 @@ impl ParquetReader {
                             parquet::basic::Type::FLOAT => row.get_float(j)? as f64,
                             parquet::basic::Type::INT32 => row.get_int(j)? as f64,
                             parquet::basic::Type::INT64 => row.get_long(j)? as f64,
-                            _ => {
-                                unimplemented!("we just support integer and float/double for now")
-                            }
+                            // the column filter keeps numeric columns only
+                            _ => unreachable!("non-numeric column {j} passed the filter"),
                         };
                         acc.push(x);
                         Ok(acc)

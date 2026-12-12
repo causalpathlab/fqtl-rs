@@ -8,7 +8,7 @@ use crate::io::results::{
     CREDIBLE_SETS_FILE, RESULTS_FILE,
 };
 use crate::stats::set_of_each_variable;
-use crate::summary_stats::LdBlock;
+use crate::summary_stats::ld_block::LdBlock;
 use anyhow::{ensure, Result};
 use log::info;
 

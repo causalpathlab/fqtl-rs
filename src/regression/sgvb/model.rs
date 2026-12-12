@@ -69,7 +69,7 @@ impl RegressionSgvb {
     }
 
     /// The local reparameterization trick: η is drawn in n-space from its
-    /// moments under q, η = E[η] ± √V[η] ⊙ ε, instead of drawing θ in
+    /// moments under q, η = E\[η\] ± √V\[η\] ⊙ ε, instead of drawing θ in
     /// p-space. Draws come in antithetic pairs (ε, −ε), so the noise of an
     /// even number of draws has mean exactly zero; an odd count adds one
     /// unpaired draw. Returns the draws, (S, n, k), and KL(q || prior).

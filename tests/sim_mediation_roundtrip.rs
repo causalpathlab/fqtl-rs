@@ -21,7 +21,8 @@ use fqtl_rs::simulation::writer::{
 };
 use fqtl_rs::simulation::{simulate, GenotypeSource, MediationParams, SimParams, Simulation};
 use fqtl_rs::summary_stats::{
-    compute_block_sumstats, compute_uniform_ld_blocks, compute_yty_diagonal,
+    ld_block::compute_uniform_ld_blocks,
+    marginal_ols::{compute_block_sumstats, compute_yty_diagonal},
 };
 use nalgebra::{DMatrix, DVector};
 

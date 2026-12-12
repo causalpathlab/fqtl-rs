@@ -39,7 +39,7 @@ use crate::genomics::annotations::GeneAnnotations;
 use crate::io::genotype::GenotypeMatrix;
 use crate::linalg::rand::mix_seed;
 use crate::stats::{is_degenerate, mean_sd};
-use crate::summary_stats::{compute_uniform_ld_blocks, LdBlock};
+use crate::summary_stats::ld_block::{compute_uniform_ld_blocks, LdBlock};
 use anyhow::{ensure, Result};
 use confounders::{ancestry_effect, sample_confounders, sample_mixing, sample_null_covariates};
 use effects::{
@@ -49,8 +49,8 @@ use effects::{
 use genotypes::{simulate_admixture, AdmixtureParams};
 use log::{info, warn};
 use mediation::{
-    generate_gene_expressions, mediated_values, sample_mediation_effects,
-    simulate_gene_annotations, ExpressionParams, MediationEffectParams, MediationGeneEffects,
+    mediated_values, sample_mediation_effects, simulate_gene_annotations,
+    simulate_gene_expressions, ExpressionParams, MediationEffectParams, MediationGeneEffects,
 };
 use nalgebra::{DMatrix, DVector};
 use noise::{sample_noise, vqtl_scale, NoiseModel};
@@ -189,7 +189,7 @@ pub struct Simulation {
     pub causal: Vec<CausalEffect>,
     /// Variance-QTL variants (none unless [`NoiseModel::VarianceQtl`]).
     pub vqtl: Vec<usize>,
-    /// Background variants for ancestry PCs ([`Admixed::background`]);
+    /// Background variants for ancestry PCs ([`genotypes::Admixed::background`]);
     /// admixed genotypes only.
     pub background: Option<GenotypeMatrix>,
     /// `Σ_j β_j β_j'` over the causal variants, traits × traits.
@@ -216,7 +216,7 @@ impl Simulation {
 
 /// Random streams, one per part.
 /// The parts that draw random numbers, each from its own stream
-/// ([`stream`]), so changing one part leaves the others' draws alone.
+/// ([`mod@stream`]), so changing one part leaves the others' draws alone.
 pub mod stream {
     pub const SITES: u64 = 1;
     pub const GENOTYPES: u64 = 2;
@@ -232,7 +232,7 @@ pub mod stream {
     pub const OBSERVATION: u64 = 12;
 }
 
-/// The random stream of `part` (one of [`stream`]'s) under `seed`.
+/// The random stream of `part` (one of [`mod@stream`]'s) under `seed`.
 pub fn stream(seed: u64, part: u64) -> StdRng {
     StdRng::seed_from_u64(mix_seed(seed, part))
 }
@@ -609,14 +609,14 @@ fn simulate_mediation(
         genes: &genes,
         snp_positions: &geno.positions,
         snp_chromosomes: &geno.chromosomes,
-        n_eqtl_per_gene: m.num_eqtl_per_gene,
+        num_eqtl_per_gene: m.num_eqtl_per_gene,
         num_causal: m.num_mediator_genes,
         num_observed_causal: m.num_observed_mediators.unwrap_or(m.num_mediator_genes),
         num_collider: m.num_collider_genes,
         seed: rng.random(),
     })?;
     let gamma_y: Vec<f64> = gamma.column(0).iter().copied().collect();
-    let expression = generate_gene_expressions(&ExpressionParams {
+    let expression = simulate_gene_expressions(&ExpressionParams {
         genotypes: &geno.genotypes,
         effects: &effects,
         confounders: conf,

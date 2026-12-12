@@ -404,10 +404,6 @@ impl Folds {
     pub fn len(&self) -> usize {
         self.test.len()
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.test.is_empty()
-    }
 }
 
 /// The dense block of a propensity design: intercept and the numeric

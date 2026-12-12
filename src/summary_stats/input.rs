@@ -6,7 +6,8 @@ use crate::io::plink::{read_genotypes, GenotypeInputParams};
 use crate::summary_stats::ld_svd::{read_ld_svd, LdSvdBlocks};
 use crate::summary_stats::rss::RssEigenBasis;
 use crate::summary_stats::{
-    read_sumstat_zscores_with_n, select_ld_blocks, LdBlock, LdBlockInputParams, SumstatZscores,
+    ld_block::{select_ld_blocks, LdBlock, LdBlockInputParams},
+    reader::{read_sumstat_zscores_with_n, SumstatZscores},
 };
 use anyhow::Result;
 use log::info;
@@ -48,7 +49,7 @@ impl SumstatInput {
     /// a cache was given and has it.
     pub fn cached_basis(&self, block_idx: usize) -> Result<Option<RssEigenBasis>> {
         match &self.ld_svd {
-            Some(cache) => cache.load(block_idx),
+            Some(cache) => cache.read_block(block_idx),
             None => Ok(None),
         }
     }

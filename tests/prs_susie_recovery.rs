@@ -16,10 +16,10 @@ use fqtl_rs::linalg::traits::{ConvertMatOps, MatOps, SampleOps};
 use fqtl_rs::simulation::effects::{
     sample_effect_sizes, sample_sites, CausalParams, EffectMode, EffectSizes,
 };
+use fqtl_rs::summary_stats::ld_block::LdBlock;
 use fqtl_rs::summary_stats::polygenic_score::{
     compute_all_polygenic_scores_ridge, compute_block_polygenic_scores_ridge,
 };
-use fqtl_rs::summary_stats::LdBlock;
 use fqtl_rs::susie::ibss::{fit_susie_ibss, IbssParams};
 use fqtl_rs::susie::rss::{IbssRss, RssBlockFitter, RssParams};
 use nalgebra::DMatrix;
@@ -558,6 +558,7 @@ fn run_rss_ibss(
         ldsc_intercept: false,
         prior_var: Some(prior_variance as f32),
         prior_scale: n as f32,
+        num_samples: n as f32,
     };
     let fit = fitter.fit_block(&x, z_block, None, &rss, 0)?;
     Ok(fit.pip.column(0).iter().copied().collect())

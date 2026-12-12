@@ -9,8 +9,8 @@
 use crate::finemap::result::{BlockFitResult, ElboMean};
 use crate::linalg::traits::ConvertMatOps;
 use crate::stats::mean_sd_sample;
+use crate::summary_stats::marginal_ols::{compute_block_sumstats, compute_yty_diagonal};
 use crate::summary_stats::rss::{observed_groups, ObservedGroup};
-use crate::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
 use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams};
 use crate::susie::prs::ibss_block_result;
 use anyhow::{anyhow, ensure, Result};
@@ -211,7 +211,7 @@ fn fit_group(
 /// `x` the block's dosages (individuals × variants, NaN = missing call), `y`
 /// its traits (NaN = missing), `w` the covariates. Each group of traits
 /// observing the same individuals is fitted on those, with the covariates
-/// regressed out of the traits and the genotypes there ([`prepare`]).
+/// regressed out of the traits and the genotypes there (`prepare`).
 /// Returns the block result (posterior means and sds per allele, as susieR's
 /// `coef` and `susie_get_posterior_sd`; credible sets pure in the residual
 /// genotypes) and the marginal z-scores (variants × traits) of the residual

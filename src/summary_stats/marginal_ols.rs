@@ -105,7 +105,8 @@ pub fn compute_block_sumstats(
 
             // Two-sided p-value from Student's t
             let pvalue = if z.is_finite() {
-                2.0 * (1.0 - t_dist.cdf(z.abs() as f64))
+                // the upper tail directly: 1 − cdf rounds to 0 past |t| ≈ 8
+                2.0 * t_dist.sf(z.abs() as f64)
             } else {
                 1.0
             };
@@ -205,6 +206,8 @@ mod tests {
         // First SNP should have large |z|
         let z_first = records[0].z.abs();
         assert!(z_first > 5.0, "Causal SNP z-score too small: {}", z_first);
+        // far past |t| ≈ 8, the p-value stays positive (no 1 − cdf underflow)
+        assert!(records[0].pvalue > 0.0, "p-value {}", records[0].pvalue);
 
         // SNP index should have correct offset
         assert_eq!(records[0].snp_idx, 100);
@@ -221,7 +224,11 @@ mod tests {
         let x = DMatrix::<f32>::from_fn(n, m, |_, _| {
             (rng.random::<f32>() < 0.3) as u8 as f32 + (rng.random::<f32>() < 0.3) as u8 as f32
         });
-        let y = DMatrix::<f32>::rnorm(n, 2).add_scalar(3.0);
+        // seeded: with two traits the z² of all variants share their noise
+        let y = DMatrix::<f32>::from_fn(n, 2, |_, _| {
+            let v: f32 = rng.sample(rand_distr::StandardNormal);
+            v + 3.0
+        });
         let records = compute_block_sumstats(x.as_view(), &y, &compute_yty_diagonal(&y), 0);
         let mean_z2 =
             records.iter().map(|r| (r.z * r.z) as f64).sum::<f64>() / records.len() as f64;

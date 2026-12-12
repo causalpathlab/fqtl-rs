@@ -92,10 +92,9 @@ existing code in line with them; new code follows them from the start.
       effect l (NATTO; with `--estimator aipw`, the default, from one
       expected outcome shared by both arms, as are the selection z and every
       per-round statistic in NATTO's history table).
-      `posterior_se` is, for SuSiE, susieR's
-      `susie_get_posterior_sd`, √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − (αₗⱼbₗⱼ)²) (the
-      effects independent a posteriori); for NATTO,
-      √(Σₗ αₗⱼ(bₗⱼ² + sₗⱼ²) − posterior_mean²).
+      `posterior_se` is susieR's `susie_get_posterior_sd` for both methods:
+      √(Σₗ [αₗⱼ(bₗⱼ² + sₗⱼ²) − (αₗⱼbₗⱼ)²]) (the effects independent a
+      posteriori).
     - fit-susie reports them per allele (susieR's `coef`); fit-susie-rss per
       sd of the genotype.
     - NATTO adds `theta theta_se`: the final round's unshrunk adjusted

@@ -27,6 +27,7 @@ use super::abf::{aggregate, Aggregate};
 use super::expected::{Features, KernelRidge};
 use super::ipw::{estimate_aipw, z_score, Contrast};
 use super::logistic::{crossfit_propensities, round6, CrossFit, FoldDesigns, Folds, LogitParams};
+use crate::genomics::alleles::exposed;
 use crate::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
 use crate::linalg::rand::mix_seed;
 use crate::linalg::traits::MatOps;
@@ -153,7 +154,8 @@ pub struct RoundStats {
     /// cut out, and is 0 when no cut is left).
     pub z_cut: [Vec<f64>; NUM_CUTS],
     pub w_cut: [Vec<f64>; NUM_CUTS],
-    /// Prior still positive at the start of the round.
+    /// Prior still positive at the start of the round, and a usable cut
+    /// (finite se).
     pub selectable: Vec<bool>,
 }
 
@@ -325,12 +327,6 @@ type Baseline = [Option<Vec<usize>>; NUM_CUTS];
 
 /// No baseline: round 1, or a variant without a round 1.
 const NO_BASELINE: Baseline = [None, None];
-
-/// Exposure of cut `c` (0-based): `G >= c + 1`.
-#[inline]
-pub fn exposed(g: f64, cut: usize) -> bool {
-    g >= cut as f64 + 0.5
-}
 
 /// One variant's propensity coefficients: per cut, per fold.
 type Starts = [Option<Vec<DVector<f64>>>; NUM_CUTS];
@@ -763,10 +759,14 @@ impl Ctx<'_> {
         KernelRidge::fit_predict(&features, rows, sh.base.folds(), &self.out.y_all)
     }
 
-    /// Single-effect selection from the Wald z-scores of a round.
+    /// Single-effect selection from the Wald z-scores of a round, over its
+    /// selectable variants only.
     fn select(&self, stats: &RoundStats, prior: &[f64]) -> Effect {
         let sh = self.shared;
-        let alpha = softmax_alpha(&stats.z_wald, prior);
+        let prior: Vec<f64> = (prior.iter().zip(&stats.selectable))
+            .map(|(&p, &ok)| if ok { p } else { 0.0 })
+            .collect();
+        let alpha = softmax_alpha(&stats.z_wald, &prior);
         let cs = credible_set(&alpha, sh.params.coverage);
         let (theta, se) = (stats.theta.clone(), stats.se.clone());
         let pred = Prediction::new(sh, &alpha, &theta);
@@ -1256,7 +1256,10 @@ fn round_stats(fits: &[VariantFit], prior: &[f64]) -> RoundStats {
         se_cut: std::array::from_fn(|c| per_cut(c, &|&(_, v)| v.sqrt())),
         z_cut: std::array::from_fn(|c| per_cut(c, &|&(t, v)| z_score(t, v))),
         w_cut: std::array::from_fn(|c| fits.iter().map(|f| f.agg.weights[c]).collect()),
-        selectable: prior.iter().map(|&x| x > 0.0).collect(),
+        // a variant without a usable cut has no estimate to select
+        selectable: (prior.iter().zip(fits))
+            .map(|(&x, f)| x > 0.0 && f.agg.var.is_finite())
+            .collect(),
     }
 }
 
