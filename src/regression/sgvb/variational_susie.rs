@@ -126,12 +126,8 @@ impl VariationalDistribution for SusieVar {
         })
     }
 
-    fn stats(&self) -> Result<Vec<(&'static str, Tensor)>> {
-        Ok(vec![
-            ("mean", self.mean()?),
-            ("std", self.var()?.sqrt()?),
-            ("pip", self.pip()?),
-        ])
+    fn extra_stats(&self) -> Result<Vec<(&'static str, Tensor)>> {
+        Ok(vec![("pip", self.pip()?)])
     }
 }
 

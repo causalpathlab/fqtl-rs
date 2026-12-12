@@ -50,11 +50,4 @@ impl VariationalDistribution for GaussianVar {
             kl: prior.kl_elements(&self.mean, &var)?.sum_all()?,
         })
     }
-
-    fn stats(&self) -> Result<Vec<(&'static str, Tensor)>> {
-        Ok(vec![
-            ("mean", self.mean.clone()),
-            ("std", self.ln_std.exp()?),
-        ])
-    }
 }

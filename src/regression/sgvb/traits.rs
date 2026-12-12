@@ -28,9 +28,11 @@ pub trait VariationalDistribution {
         prior: &GaussianPrior,
     ) -> Result<LocalReparamMoments>;
 
-    /// The posterior's statistics by name, each (p, k): `mean`, `std`, and
-    /// any the family adds.
-    fn stats(&self) -> Result<Vec<(&'static str, Tensor)>>;
+    /// Statistics of the posterior beyond its mean and SD, by name, each
+    /// (p, k).
+    fn extra_stats(&self) -> Result<Vec<(&'static str, Tensor)>> {
+        Ok(vec![])
+    }
 }
 
 /// What the local reparameterization trick needs from q: η = Xθ's mean and
@@ -38,11 +40,5 @@ pub trait VariationalDistribution {
 pub struct LocalReparamMoments {
     pub eta_mean: Tensor,
     pub eta_var: Tensor,
-    pub kl: Tensor,
-}
-
-/// Draws of η, (S, n, k), and KL(q || prior), a scalar.
-pub struct LocalReparamSample {
-    pub eta: Tensor,
     pub kl: Tensor,
 }

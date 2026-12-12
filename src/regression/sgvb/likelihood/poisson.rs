@@ -16,7 +16,9 @@ impl PoissonLikelihood {
 
 impl BlackBoxLikelihood for PoissonLikelihood {
     fn log_likelihood(&self, etas: &[&Tensor]) -> Result<Tensor> {
-        let eta = etas[0];
+        let [eta] = etas else {
+            candle_core::bail!("the Poisson likelihood takes one linear predictor");
+        };
         (eta.broadcast_mul(&self.y)? - eta.exp()?)?.sum((1, 2))
     }
 }
