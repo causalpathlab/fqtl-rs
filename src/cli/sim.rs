@@ -12,6 +12,9 @@ use fqtl_rs::linalg::rand::mix_seed;
 use fqtl_rs::simulation::effects::{CausalParams, EffectMode, EffectSizes};
 use fqtl_rs::simulation::genotypes::{simulate_wright_fisher, AdmixtureParams, WrightFisherParams};
 use fqtl_rs::simulation::noise::NoiseModel;
+use fqtl_rs::simulation::observation::{
+    TraitType, DEFAULT_DISPERSION, DEFAULT_MEAN_COUNT, DEFAULT_PREVALENCE,
+};
 use fqtl_rs::simulation::writer::{
     write_covar, write_genetic_covariance, write_ground_truth, write_mediation, write_pheno,
     write_sumstats, ColliderSelection, SumstatOutputs,
@@ -20,6 +23,7 @@ use fqtl_rs::simulation::{simulate, stream, GenotypeSource, MediationParams, Sim
 use fqtl_rs::summary_stats::{select_ld_blocks, write_ld_blocks};
 use log::info;
 use serde::Serialize;
+use std::ops::Bound::Excluded;
 
 use super::common::{at_least, positive, within, LdBlockArgs, RunArgs, SeedArgs};
 
@@ -59,6 +63,19 @@ pub enum ModeArg {
     Additive,
     Dominant,
     Recessive,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TraitTypeArg {
+    /// The simulated liability itself
+    Continuous,
+    /// Cases (1) are the --prevalence of individuals with the highest liability
+    Binary,
+    /// Poisson counts, log rate shifted by the liability (mean about --mean-count)
+    Poisson,
+    /// Negative binomial counts: Poisson's rate, extra variance --dispersion × rate²
+    Negbin,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -128,7 +145,7 @@ Defaults by preset (an explicit flag overrides its preset's value):
 
 Files written under the output prefix:
   .bed/.bim/.fam            the genotypes, when simulated (.bg.bed/.bim/.fam: --num-background-snps)
-  .pheno.tsv.gz             iid, trait1..
+  .pheno.tsv.gz             iid, trait1.. (as --trait-type observes them)
   .covar.tsv.gz             iid, ancestry q1.., confounders conf1.., null covariates null1..
   .ground_truth.tsv.gz      trait, snp_id, chr, pos, causal, mode, effect, theta_cut1, theta_cut2
   .genetic_covariance.tsv.gz  traits × traits, Σ_j β_j β_j' over the causal variants
@@ -347,6 +364,40 @@ pub struct SimArgs {
     )]
     pub vqtl_effect: f64,
 
+    // ── observed trait ──────────────────────────────────────────────────
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = TraitTypeArg::Continuous,
+        help_heading = "Observed trait",
+        help = "How each trait is observed from its simulated liability (ground truth: effect on the liability scale, theta_cut on the observed scale)"
+    )]
+    pub trait_type: TraitTypeArg,
+
+    #[arg(
+        long,
+        value_parser = within((Excluded(0.0), Excluded(1.0))),
+        help_heading = "Observed trait",
+        help = format!("Fraction of cases, --trait-type binary [default: {DEFAULT_PREVALENCE}]")
+    )]
+    pub prevalence: Option<f64>,
+
+    #[arg(
+        long,
+        value_parser = positive::<f64>(),
+        help_heading = "Observed trait",
+        help = format!("Mean count, --trait-type poisson or negbin [default: {DEFAULT_MEAN_COUNT}]")
+    )]
+    pub mean_count: Option<f64>,
+
+    #[arg(
+        long,
+        value_parser = positive::<f64>(),
+        help_heading = "Observed trait",
+        help = format!("Overdispersion (variance rate + dispersion × rate²), --trait-type negbin [default: {DEFAULT_DISPERSION}]")
+    )]
+    pub dispersion: Option<f64>,
+
     // ── mediation ───────────────────────────────────────────────────────
     #[arg(
         long,
@@ -522,6 +573,46 @@ impl SimArgs {
         }
     }
 
+    /// The trait type with its parameters; a parameter the type does not
+    /// use is an error, not silently ignored.
+    fn trait_type(&self) -> Result<TraitType> {
+        use TraitTypeArg::*;
+        let tt = self.trait_type;
+        let unused = |given: bool, flag: &str, types: &str| {
+            ensure!(!given, "{flag} applies to --trait-type {types} only");
+            Ok(())
+        };
+        unused(
+            self.prevalence.is_some() && tt != Binary,
+            "--prevalence",
+            "binary",
+        )?;
+        let counts = matches!(tt, Poisson | Negbin);
+        unused(
+            self.mean_count.is_some() && !counts,
+            "--mean-count",
+            "poisson or negbin",
+        )?;
+        unused(
+            self.dispersion.is_some() && tt != Negbin,
+            "--dispersion",
+            "negbin",
+        )?;
+        let mean = self.mean_count.unwrap_or(DEFAULT_MEAN_COUNT);
+        let kind = match tt {
+            Continuous => TraitType::Continuous,
+            Binary => TraitType::Binary {
+                prevalence: self.prevalence.unwrap_or(DEFAULT_PREVALENCE),
+            },
+            Poisson => TraitType::Poisson { mean },
+            Negbin => TraitType::NegativeBinomial {
+                mean,
+                dispersion: self.dispersion.unwrap_or(DEFAULT_DISPERSION),
+            },
+        };
+        Ok(kind)
+    }
+
     fn chromosome(&self) -> Box<str> {
         self.chromosome.clone().unwrap_or_else(|| "1".into())
     }
@@ -533,6 +624,7 @@ pub fn run(args: &SimArgs) -> Result<serde_json::Value> {
     let out = args.run.output.as_ref();
     let r = args.resolve();
     let seed = args.seed.seed;
+    let trait_type = args.trait_type()?;
     ensure!(
         !(args.induce_collider_bias || args.num_discovery.is_some()) || (r.mediation && r.sumstat),
         "--induce-collider-bias and --num-discovery need --mediation and --sumstat"
@@ -632,6 +724,7 @@ pub fn run(args: &SimArgs) -> Result<serde_json::Value> {
         num_hidden_factors: r.num_hidden_factors,
         num_null_covariates: args.num_null_covariates,
         noise: args.noise.into(),
+        trait_type,
         num_vqtl: args.num_vqtl,
         vqtl_effect: args.vqtl_effect,
         mediation,
@@ -670,15 +763,17 @@ pub fn run(args: &SimArgs) -> Result<serde_json::Value> {
         .map(|c| geno.snp_ids[c.snp].as_ref())
         .collect();
     info!(
-        "sim: {} individuals × {} variants in {} LD blocks, {} trait(s); {} causal effects; wrote {out}.*",
+        "sim: {} individuals × {} variants in {} LD blocks, {} {} trait(s); {} causal effects; wrote {out}.*",
         geno.num_individuals(),
         geno.num_snps(),
         sim.blocks.len(),
         r.num_traits,
+        trait_type.name(),
         causal.len()
     );
     Ok(serde_json::json!({
         "settings": r,
+        "trait_type": trait_type,
         "num_individuals": geno.num_individuals(),
         "num_snps": geno.num_snps(),
         "num_blocks": sim.blocks.len(),
@@ -725,5 +820,35 @@ mod tests {
         assert_eq!(resolve(&["--num-pops", "1"]).pve_ancestry, 0.0);
         let wf = ["--genotypes", "wright-fisher"];
         assert_eq!(resolve(&wf).pve_ancestry, 0.0);
+    }
+
+    #[test]
+    fn trait_types_take_their_parameters() {
+        let parse = |args: &[&str]| {
+            let argv = ["fqtl", "-o", "x"].iter().chain(args);
+            Sim::try_parse_from(argv).unwrap().sim.trait_type()
+        };
+        assert_eq!(parse(&[]).unwrap(), TraitType::Continuous);
+        assert_eq!(
+            parse(&["--trait-type", "binary", "--prevalence", "0.3"]).unwrap(),
+            TraitType::Binary { prevalence: 0.3 }
+        );
+        assert_eq!(
+            parse(&["--trait-type", "negbin", "--mean-count", "2"]).unwrap(),
+            TraitType::NegativeBinomial {
+                mean: 2.0,
+                dispersion: 0.5
+            }
+        );
+        // a parameter of another type, or out of range
+        assert!(parse(&["--prevalence", "0.3"]).is_err());
+        assert!(parse(&["--trait-type", "poisson", "--dispersion", "1"]).is_err());
+        for bad in [
+            ["binary", "--prevalence", "0"],
+            ["poisson", "--mean-count", "0"],
+        ] {
+            let argv = ["fqtl", "-o", "x", "--trait-type"].into_iter().chain(bad);
+            assert!(Sim::try_parse_from(argv).is_err(), "{bad:?}");
+        }
     }
 }
