@@ -60,7 +60,7 @@ leave-one-out PCs.
 
 ### Fine-mapping and regression
 
-- **`fit-natto`** — NATTO: nuisance-adjusted causal selection of 0/1/2 variants (individual-level).
+- **`fit-natto`** — NATTO (Nuisance effect Accumulator to Test Treatment Outcome): causal selection of 0/1/2 variants (individual-level).
   Each cut's contrast is AIPW by default, with cross-fitted kernel-ridge expected outcomes on the
   confounders and the selected effects; `--estimator hajek` gives the Hájek contrast
 - **`fit-susie`** — SuSiE on individual-level genotypes and a phenotype, per LD block,

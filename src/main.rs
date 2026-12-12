@@ -74,7 +74,7 @@ enum Commands {
     LdSvd(LdSvdArgs),
     /// Missing genotype calls filled from LD, block by block, written as a PLINK BED
     Impute(ImputeArgs),
-    /// NATTO: Nuisance-Adjusted Treatment-To-Outcome causal selection of 0/1/2 variants
+    /// NATTO (Nuisance effect Accumulator to Test Treatment Outcome): causal selection of 0/1/2 variants
     FitNatto(FitNattoArgs),
     /// SuSiE fine-mapping on individual-level genotypes and a phenotype (IBSS)
     FitSusie(FitSusieArgs),
