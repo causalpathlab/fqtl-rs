@@ -3,6 +3,7 @@ use candle_core::{Device, Tensor};
 use candle_nn::VarBuilder;
 
 use super::super::CoefPrior;
+use super::ops::{reparam, Design};
 use super::traits::{LocalReparamMoments, VariationalDistribution};
 use super::variational_gaussian::GaussianVar;
 use super::variational_susie::SusieVar;
@@ -16,9 +17,7 @@ pub struct RegressionSgvb {
     q: Box<dyn VariationalDistribution + Send + Sync>,
     prior: GaussianPrior,
     /// X, (n, p)
-    x_design: Tensor,
-    /// X ⊙ X, for the variance of η
-    x_sq: Tensor,
+    design: Design,
 }
 
 impl RegressionSgvb {
@@ -41,8 +40,7 @@ impl RegressionSgvb {
         Ok(Self {
             q,
             prior: GaussianPrior::new(vb.pp("prior"), 1.0)?,
-            x_sq: x_design.sqr()?,
-            x_design,
+            design: Design::new(x_design)?,
         })
     }
 
@@ -83,27 +81,22 @@ impl RegressionSgvb {
             eta_mean,
             eta_var,
             kl,
-        } = self
-            .q
-            .local_reparam(&self.x_design, &self.x_sq, &self.prior)?;
+        } = self.q.local_reparam(&self.design, &self.prior)?;
         let (n, k) = eta_mean.dims2()?;
-        let eta_std = (eta_var + 1e-8)?.sqrt()?.unsqueeze(0)?;
-        let eta_mean = eta_mean.unsqueeze(0)?;
-        let noise = |s: usize| -> candle_core::Result<Tensor> {
-            Tensor::randn(0f32, 1f32, (s, n, k), eta_mean.device())?
-                .to_dtype(eta_mean.dtype())?
-                .broadcast_mul(&eta_std)
+        let normal = |s: usize| -> candle_core::Result<Tensor> {
+            Tensor::randn(0f32, 1f32, (s, n, k), eta_mean.device())?.to_dtype(eta_mean.dtype())
         };
-        let mut draws = Vec::with_capacity(3);
+        let mut eps = Vec::with_capacity(3);
         if num_samples >= 2 {
-            let half = noise(num_samples / 2)?;
-            draws.push(eta_mean.broadcast_add(&half)?);
-            draws.push(eta_mean.broadcast_sub(&half)?);
+            let half = normal(num_samples / 2)?;
+            eps.extend([half.clone(), half.neg()?]);
         }
         if num_samples % 2 == 1 {
-            draws.push(eta_mean.broadcast_add(&noise(1)?)?);
+            eps.push(normal(1)?);
         }
-        Ok((Tensor::cat(&draws, 0)?, kl))
+        let eta_std = (eta_var + 1e-8)?.sqrt()?;
+        let eta = reparam(&eta_mean, &eta_std, &Tensor::cat(&eps, 0)?)?;
+        Ok((eta, kl))
     }
 }
 

@@ -1,5 +1,6 @@
 use candle_core::{Result, Tensor};
 
+use super::ops::Design;
 use super::GaussianPrior;
 
 /// log p(y | η₁, η₂, …), evaluated on sampled linear predictors.
@@ -17,16 +18,10 @@ pub trait VariationalDistribution {
     /// The variance of θ under q, (p, k)
     fn var(&self) -> Result<Tensor>;
 
-    /// The moments of η = Xθ for the design `x` (n, p), whose elementwise
-    /// square is `x_sq`, and KL(q || prior). Each q works these out from its
+    /// The moments of η = Xθ for the design X (n, p), and KL(q || prior). Each q works these out from its
     /// own form: treating θ as Gaussian with `mean` and `var` is exact only
     /// for a mean-field Gaussian q.
-    fn local_reparam(
-        &self,
-        x: &Tensor,
-        x_sq: &Tensor,
-        prior: &GaussianPrior,
-    ) -> Result<LocalReparamMoments>;
+    fn local_reparam(&self, design: &Design, prior: &GaussianPrior) -> Result<LocalReparamMoments>;
 
     /// Statistics of the posterior beyond its mean and SD, by name, each
     /// (p, k).
