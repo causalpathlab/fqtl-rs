@@ -21,5 +21,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
+      # release: the numerical tests (NATTO rounds, recovery, shard/merge) take
+      # over an hour in debug and a few minutes optimized
       - name: test
-        run: cargo test
+        run: cargo test --release
