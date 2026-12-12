@@ -9,9 +9,11 @@ pub fn fqtl() -> Command {
     Command::new(env!("CARGO_BIN_EXE_fqtl"))
 }
 
-/// `sim-geno` flags for a command still going seconds later.
+/// `sim` flags for a command still going seconds later (a long
+/// Wright–Fisher simulation).
 pub fn slow_flags() -> Value {
-    json!({"num-individuals": 2000, "num-snps": 200000, "ne": 2000, "num-generations": 2000})
+    json!({"genotypes": "wright-fisher", "num-individuals": 2000, "num-snps": 200000,
+           "ne": 2000, "num-generations": 2000})
 }
 
 pub struct Client {

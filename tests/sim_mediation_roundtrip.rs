@@ -1,707 +1,416 @@
-//! Integration test: sim-mediation end-to-end roundtrip
+//! Mediation in `fqtl sim`: SNP → expression → phenotype, with confounders,
+//! collider genes and a discovery/replication split.
 //!
-//! 1. Generate synthetic PLINK genotypes
-//! 2. Run sim_mediation with small parameters
-//! 3. Verify all output files exist and parse correctly
-//! 4. Check that causal eQTL SNPs have larger |z| in GWAS than non-causal
+//! 1. Genotypes written as PLINK, read back, and simulated on.
+//! 2. Every output file written and read back.
+//! 3. Null calibration, collider correlation, collider selection and
+//!    winner's curse checked on the simulated data.
 //!
 //! Run: cargo test -p fqtl-rs --test sim_mediation_roundtrip -- --nocapture
 
 use anyhow::Result;
 use fqtl_rs::io::genotype::GenotypeMatrix;
-use fqtl_rs::io::plink::write_plink;
-use fqtl_rs::simulation::{
-    generate_confounder_matrix, generate_gene_expressions, generate_mediated_phenotype,
-    sample_confounder_mixing_y, sample_mediation_effects, simulate_gene_annotations,
-    split_discovery_replication, subset_dvector, subset_rows, ConfounderParams, ExpressionParams,
-    GeneRole, MediationEffectParams, PhenotypeParams,
+use fqtl_rs::io::plink::{read_genotypes, write_plink, GenotypeInputParams};
+use fqtl_rs::io::text::read_id_table;
+use fqtl_rs::simulation::effects::CausalParams;
+use fqtl_rs::simulation::mediation::{
+    simulate_gene_annotations, split_discovery_replication, standardize_dvector, GeneRole,
 };
-use fqtl_rs::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
-use nalgebra::DMatrix;
+use fqtl_rs::simulation::writer::{
+    write_mediation, write_pheno, write_sumstats, ColliderSelection, SumstatOutputs,
+};
+use fqtl_rs::simulation::{simulate, GenotypeSource, MediationParams, SimParams, Simulation};
+use fqtl_rs::summary_stats::{
+    compute_block_sumstats, compute_uniform_ld_blocks, compute_yty_diagonal,
+};
+use nalgebra::{DMatrix, DVector};
 
-/// Create a synthetic GenotypeMatrix (N individuals × M SNPs) with positions on chr22.
+/// Synthetic 0/1/2 genotypes (n × m) on chr22, 5 kb apart.
 fn make_test_genotypes(n: usize, m: usize, seed: u64) -> GenotypeMatrix {
     use rand::SeedableRng;
     use rand_distr::{Distribution, Uniform};
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let unif = Uniform::new(0.0f32, 1.0).unwrap();
-
-    // Simulate genotypes: 0, 1, 2 with HWE-like frequencies
     let mut genotypes = DMatrix::zeros(n, m);
     for j in 0..m {
-        let maf = 0.05 + unif.sample(&mut rng) * 0.4; // MAF in [0.05, 0.45]
+        let maf = 0.05 + unif.sample(&mut rng) * 0.4;
         for i in 0..n {
             let r = unif.sample(&mut rng);
-            let g = if r < (1.0 - maf).powi(2) {
+            genotypes[(i, j)] = if r < (1.0 - maf).powi(2) {
                 0.0
             } else if r < (1.0 - maf).powi(2) + 2.0 * maf * (1.0 - maf) {
                 1.0
             } else {
                 2.0
             };
-            genotypes[(i, j)] = g;
         }
     }
-
-    let individual_ids: Vec<Box<str>> = (0..n).map(|i| Box::from(format!("IND{:04}", i))).collect();
-    let snp_ids: Vec<Box<str>> = (0..m).map(|j| Box::from(format!("rs{:06}", j))).collect();
-    let chromosomes: Vec<Box<str>> = vec![Box::from("22"); m];
-    let positions: Vec<u64> = (0..m).map(|j| 20_000_000 + (j as u64) * 5000).collect();
-    let allele1: Vec<Box<str>> = vec![Box::from("A"); m];
-    let allele2: Vec<Box<str>> = vec![Box::from("G"); m];
-
     GenotypeMatrix {
         genotypes,
-        individual_ids,
-        snp_ids,
-        chromosomes,
-        positions,
-        allele1,
-        allele2,
+        individual_ids: (0..n).map(|i| format!("IND{i:04}").into()).collect(),
+        snp_ids: (0..m).map(|j| format!("rs{j:06}").into()).collect(),
+        chromosomes: vec!["22".into(); m],
+        positions: (0..m).map(|j| 20_000_000 + (j as u64) * 5000).collect(),
+        allele1: vec!["A".into(); m],
+        allele2: vec!["G".into(); m],
     }
 }
 
-#[test]
-fn test_sim_mediation_roundtrip() -> Result<()> {
-    let tmp_dir = tempfile::tempdir()?;
-    let bed_prefix = tmp_dir.path().join("test_geno");
-    let n = 300;
-    let m = 200;
-
-    // Step 1: Write synthetic PLINK files
-    let geno = make_test_genotypes(n, m, 42);
-    write_plink(bed_prefix.to_str().unwrap(), &geno)?;
-
-    // Step 2: Run mediation simulation directly (not via CLI)
-    use fqtl_rs::io::genotype::{GenomicRegion, GenotypeReader};
-    use fqtl_rs::io::plink::BedReader;
-
-    let mut reader = BedReader::new(bed_prefix.to_str().unwrap())?;
-    let region = GenomicRegion::new(Some(Box::from("22")), None, None);
-    let loaded = reader.read(None, Some(region))?;
-
-    assert_eq!(loaded.num_individuals(), n);
-    assert_eq!(loaded.num_snps(), m);
-
-    // Gene annotations
-    let genes = simulate_gene_annotations(
-        20,
-        "22",
-        20_000_000,
-        20_000_000 + (m as u64) * 5000,
-        100_000,
-        42,
-    );
-
-    // Sample mediation effects: 5 mediator, 3 observed, 2 collider
-    let effects = sample_mediation_effects(&MediationEffectParams {
-        genes: &genes,
-        snp_positions: &loaded.positions,
-        snp_chromosomes: &loaded.chromosomes,
-        n_eqtl_per_gene: 3,
-        num_causal: 5,
-        num_observed_causal: 3,
-        num_collider: 2,
-        seed: 342,
-    })?;
-
-    assert_eq!(effects.len(), 20);
-    let n_mediator = effects.iter().filter(|e| e.is_mediator()).count();
-    assert_eq!(n_mediator, 5);
-    let n_collider = effects.iter().filter(|e| e.is_collider()).count();
-    assert_eq!(n_collider, 2);
-
-    // Generate confounders
-    let conf_params = ConfounderParams {
-        num_confounders: 5,
-        num_hidden_factors: 3,
-        pve_confounders: 0.1,
-    };
-    let confounders = generate_confounder_matrix(n, &conf_params, 100)?;
-
-    // Generate γ_y (shared confounder mixing for Y)
-    let gamma_y = sample_confounder_mixing_y(confounders.ncols(), 150);
-
-    let expressions = generate_gene_expressions(&ExpressionParams {
-        genotypes: &loaded.genotypes,
-        effects: &effects,
-        confounders: &confounders,
-        gamma_y: &gamma_y,
-        h2_eqtl: 0.3,
-        h2_conf_m: 0.1,
-        collider_correlation: 0.8,
-        seed: 400,
-    })?;
-    assert_eq!(expressions.len(), 20);
-
-    let y = generate_mediated_phenotype(&PhenotypeParams {
-        expressions: &expressions,
-        effects: &effects,
-        genotypes: &loaded.genotypes,
-        confounders: &confounders,
-        gamma_y: &gamma_y,
-        h2_mediated: 0.2,
-        h2_direct: 0.0,
-        h2_conf_y: 0.1,
-        seed: 200,
-    })?;
-    assert_eq!(y.len(), n);
-
-    // Step 3: Compute GWAS summary stats and check signal
-    let y_matrix = DMatrix::from_column_slice(n, 1, y.as_slice());
-    let yty = compute_yty_diagonal(&y_matrix);
-    let sumstats = compute_block_sumstats(&loaded.genotypes, &y_matrix, &yty, 0);
-
-    // Collect causal eQTL SNP indices (from mediator genes)
-    let causal_snps: std::collections::HashSet<usize> = effects
-        .iter()
-        .filter(|e| e.is_mediator())
-        .flat_map(|e| e.eqtl_snp_indices.iter().copied())
-        .collect();
-
-    let causal_z: Vec<f32> = sumstats
-        .iter()
-        .filter(|r| causal_snps.contains(&r.snp_idx))
-        .map(|r| r.z.abs())
-        .collect();
-
-    let null_z: Vec<f32> = sumstats
-        .iter()
-        .filter(|r| !causal_snps.contains(&r.snp_idx))
-        .map(|r| r.z.abs())
-        .collect();
-
-    if !causal_z.is_empty() && !null_z.is_empty() {
-        let mean_causal = causal_z.iter().sum::<f32>() / causal_z.len() as f32;
-        let mean_null = null_z.iter().sum::<f32>() / null_z.len() as f32;
-
-        eprintln!(
-            "Mean |z|: mediator={:.3} (n={}), null={:.3} (n={})",
-            mean_causal,
-            causal_z.len(),
-            mean_null,
-            null_z.len(),
-        );
-    }
-
-    // Step 4: Check eQTL summary stats for observed genes
-    for eff in &effects {
-        if !eff.is_observed || eff.eqtl_snp_indices.is_empty() {
-            continue;
-        }
-
-        let cis_snps = genes.cis_snp_indices(eff.gene_idx, &loaded.positions, &loaded.chromosomes);
-        if cis_snps.is_empty() {
-            continue;
-        }
-
-        // Build cis submatrix
-        let n_cis = cis_snps.len();
-        let mut x_cis = DMatrix::zeros(n, n_cis);
-        for (local_j, &global_j) in cis_snps.iter().enumerate() {
-            let col = loaded.genotypes.column(global_j);
-            for i in 0..n {
-                x_cis[(i, local_j)] = col[i];
-            }
-        }
-
-        let m_g = DMatrix::from_column_slice(n, 1, expressions[eff.gene_idx].as_slice());
-        let mty = compute_yty_diagonal(&m_g);
-        let eqtl_stats = compute_block_sumstats(&x_cis, &m_g, &mty, 0);
-
-        // eQTL SNPs should have significant z-scores
-        let eqtl_local: std::collections::HashSet<usize> = eff
-            .eqtl_snp_indices
-            .iter()
-            .filter_map(|&global| cis_snps.iter().position(|&c| c == global))
-            .collect();
-
-        let eqtl_z: Vec<f32> = eqtl_stats
-            .iter()
-            .filter(|r| eqtl_local.contains(&r.snp_idx))
-            .map(|r| r.z.abs())
-            .collect();
-
-        if !eqtl_z.is_empty() {
-            let max_eqtl_z = eqtl_z.iter().cloned().fold(0.0f32, f32::max);
-            eprintln!(
-                "Gene {}: max eQTL |z| = {:.3} (n_eqtl={})",
-                eff.gene_idx,
-                max_eqtl_z,
-                eqtl_z.len(),
-            );
-        }
-    }
-
-    Ok(())
+/// The settings of one mediation scenario.
+struct Scenario {
+    num_genes: usize,
+    cis_window: u64,
+    num_mediators: usize,
+    num_observed: usize,
+    num_colliders: usize,
+    collider_rho: f32,
+    h2_eqtl: f32,
+    pve_conf_expression: f32,
+    h2_mediated: f64,
+    pve_confounders: f64,
+    num_confounders: usize,
+    num_hidden_factors: usize,
+    seed: u64,
 }
 
-#[test]
-fn test_null_calibration() -> Result<()> {
-    // With h2_eqtl=0 and h2_mediated=0, GWAS z-scores should be ~N(0,1)
-    let n = 500;
-    let m = 100;
-
-    let geno = make_test_genotypes(n, m, 99);
-    let genes = simulate_gene_annotations(
-        10,
-        "22",
-        20_000_000,
-        20_000_000 + (m as u64) * 5000,
-        50_000,
-        99,
-    );
-
-    let effects = sample_mediation_effects(&MediationEffectParams {
-        genes: &genes,
-        snp_positions: &geno.positions,
-        snp_chromosomes: &geno.chromosomes,
-        n_eqtl_per_gene: 2,
-        num_causal: 3,
-        num_observed_causal: 3,
-        num_collider: 0,
-        seed: 199,
-    })?;
-
-    let confounders = DMatrix::zeros(n, 0);
-
-    let expressions = generate_gene_expressions(&ExpressionParams {
-        genotypes: &geno.genotypes,
-        effects: &effects,
-        confounders: &confounders,
-        gamma_y: &[],
-        h2_eqtl: 0.0,
-        h2_conf_m: 0.0,
-        collider_correlation: 0.0,
-        seed: 299,
-    })?;
-
-    let y = generate_mediated_phenotype(&PhenotypeParams {
-        expressions: &expressions,
-        effects: &effects,
-        genotypes: &geno.genotypes,
-        confounders: &confounders,
-        gamma_y: &[],
-        h2_mediated: 0.0,
-        h2_direct: 0.0,
-        h2_conf_y: 0.0,
-        seed: 399,
-    })?;
-
-    let y_mat = DMatrix::from_column_slice(n, 1, y.as_slice());
-    let yty = compute_yty_diagonal(&y_mat);
-    let stats = compute_block_sumstats(&geno.genotypes, &y_mat, &yty, 0);
-
-    let z_vals: Vec<f32> = stats.iter().map(|r| r.z).collect();
-    let mean_z = z_vals.iter().sum::<f32>() / z_vals.len() as f32;
-    let var_z = z_vals.iter().map(|z| (z - mean_z).powi(2)).sum::<f32>() / z_vals.len() as f32;
-
-    eprintln!(
-        "Null calibration: mean(z)={:.4}, var(z)={:.4}",
-        mean_z, var_z
-    );
-
-    assert!(
-        mean_z.abs() < 0.3,
-        "Mean z under null too large: {}",
-        mean_z,
-    );
-    assert!(
-        (var_z - 1.0).abs() < 0.5,
-        "Var(z) under null too far from 1.0: {}",
-        var_z,
-    );
-
-    Ok(())
-}
-
-#[test]
-fn test_collider_bias_detectable() -> Result<()> {
-    // With collider genes and confounders, conditioning on a collider gene
-    // should reveal spurious SNP→Y association through the opened collider path.
-    let n = 500;
-    let m = 200;
-
-    let geno = make_test_genotypes(n, m, 77);
-    let genes = simulate_gene_annotations(
-        15,
-        "22",
-        20_000_000,
-        20_000_000 + (m as u64) * 5000,
-        100_000,
-        77,
-    );
-
-    // 3 mediators, 5 colliders, 7 null
-    let effects = sample_mediation_effects(&MediationEffectParams {
-        genes: &genes,
-        snp_positions: &geno.positions,
-        snp_chromosomes: &geno.chromosomes,
-        n_eqtl_per_gene: 3,
-        num_causal: 3,
-        num_observed_causal: 3,
-        num_collider: 5,
-        seed: 177,
-    })?;
-
-    let n_collider = effects
-        .iter()
-        .filter(|e| e.role == GeneRole::Collider)
-        .count();
-    assert_eq!(n_collider, 5);
-
-    let conf_params = ConfounderParams {
-        num_confounders: 10,
-        num_hidden_factors: 5,
-        pve_confounders: 0.3,
-    };
-    let confounders = generate_confounder_matrix(n, &conf_params, 100)?;
-    let gamma_y = sample_confounder_mixing_y(confounders.ncols(), 150);
-
-    let rho = 0.9;
-    let expressions = generate_gene_expressions(&ExpressionParams {
-        genotypes: &geno.genotypes,
-        effects: &effects,
-        confounders: &confounders,
-        gamma_y: &gamma_y,
-        h2_eqtl: 0.3,
-        h2_conf_m: 0.3,
-        collider_correlation: rho,
-        seed: 200,
-    })?;
-
-    let y = generate_mediated_phenotype(&PhenotypeParams {
-        expressions: &expressions,
-        effects: &effects,
-        genotypes: &geno.genotypes,
-        confounders: &confounders,
-        gamma_y: &gamma_y,
-        h2_mediated: 0.2,
-        h2_direct: 0.0,
-        h2_conf_y: 0.3,
-        seed: 300,
-    })?;
-
-    // For each collider gene, regress Y on M_collider and check for non-zero coeff
-    // (This is a soft check — collider bias should make M_collider correlated with Y
-    //  even though β=0 for collider genes, because of shared confounders)
-    let mut collider_corrs = Vec::new();
-    let mut null_corrs = Vec::new();
-
-    for eff in &effects {
-        let m_g = &expressions[eff.gene_idx];
-        // Correlation between M_g and Y
-        let m_mean = m_g.sum() / n as f32;
-        let y_mean = y.sum() / n as f32;
-        let mut cov = 0.0f32;
-        let mut var_m = 0.0f32;
-        let mut var_y = 0.0f32;
-        for i in 0..n {
-            let dm = m_g[i] - m_mean;
-            let dy = y[i] - y_mean;
-            cov += dm * dy;
-            var_m += dm * dm;
-            var_y += dy * dy;
-        }
-        let corr = if var_m > 1e-10 && var_y > 1e-10 {
-            cov / (var_m.sqrt() * var_y.sqrt())
-        } else {
-            0.0
-        };
-
-        match eff.role {
-            GeneRole::Collider => collider_corrs.push(corr.abs()),
-            GeneRole::Null => null_corrs.push(corr.abs()),
-            _ => {}
+impl Default for Scenario {
+    fn default() -> Self {
+        Self {
+            num_genes: 20,
+            cis_window: 100_000,
+            num_mediators: 5,
+            num_observed: 5,
+            num_colliders: 0,
+            collider_rho: 0.8,
+            h2_eqtl: 0.3,
+            pve_conf_expression: 0.1,
+            h2_mediated: 0.2,
+            pve_confounders: 0.1,
+            num_confounders: 5,
+            num_hidden_factors: 3,
+            seed: 42,
         }
     }
-
-    let mean_collider = collider_corrs.iter().sum::<f32>() / collider_corrs.len().max(1) as f32;
-    let mean_null = null_corrs.iter().sum::<f32>() / null_corrs.len().max(1) as f32;
-
-    eprintln!(
-        "Cor(M_g, Y): collider mean |r|={:.3} (n={}), null mean |r|={:.3} (n={})",
-        mean_collider,
-        collider_corrs.len(),
-        mean_null,
-        null_corrs.len(),
-    );
-
-    // Collider genes should show higher correlation with Y due to shared confounders
-    assert!(
-        mean_collider > mean_null,
-        "Collider genes should have higher |Cor(M,Y)| than null genes: collider={:.3}, null={:.3}",
-        mean_collider,
-        mean_null,
-    );
-
-    Ok(())
 }
 
-#[test]
-fn test_winner_curse_inflation() -> Result<()> {
-    // Discovery eQTL |z| at selected SNPs should be inflated vs replication |z|
-    let n = 600;
-    let m = 200;
-
-    let geno = make_test_genotypes(n, m, 55);
+/// Simulate a mediated trait on `geno` (no causal variants of its own).
+fn simulate_mediation(geno: GenotypeMatrix, s: &Scenario) -> Simulation {
+    let m = geno.num_snps();
+    let blocks = compute_uniform_ld_blocks(m, 50, &geno.positions, &geno.chromosomes);
+    let lo = geno.positions[0];
     let genes = simulate_gene_annotations(
-        10,
+        s.num_genes,
         "22",
-        20_000_000,
-        20_000_000 + (m as u64) * 5000,
-        100_000,
-        55,
+        lo,
+        lo + m as u64 * 5000,
+        s.cis_window,
+        s.seed,
     );
+    simulate(
+        GenotypeSource::Given { geno, blocks },
+        &SimParams {
+            causal: CausalParams {
+                num_causal_blocks: 0,
+                ..Default::default()
+            },
+            h2: 0.0,
+            pve_ancestry: 0.0,
+            pve_confounders: s.pve_confounders,
+            num_confounders: s.num_confounders,
+            num_hidden_factors: s.num_hidden_factors,
+            mediation: Some(MediationParams {
+                genes: Some(genes),
+                cis_window: s.cis_window,
+                num_eqtl_per_gene: 3,
+                num_mediator_genes: s.num_mediators,
+                num_observed_mediators: Some(s.num_observed),
+                num_collider_genes: s.num_colliders,
+                collider_confounder_correlation: s.collider_rho,
+                h2_eqtl: s.h2_eqtl,
+                pve_confounders_expression: s.pve_conf_expression,
+                h2_mediated: s.h2_mediated,
+                ..Default::default()
+            }),
+            seed: s.seed,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
 
-    let effects = sample_mediation_effects(&MediationEffectParams {
-        genes: &genes,
-        snp_positions: &geno.positions,
-        snp_chromosomes: &geno.chromosomes,
-        n_eqtl_per_gene: 3,
-        num_causal: 5,
-        num_observed_causal: 5,
-        num_collider: 0,
-        seed: 155,
-    })?;
-
-    let conf_params = ConfounderParams {
-        num_confounders: 5,
-        num_hidden_factors: 3,
-        pve_confounders: 0.1,
-    };
-    let confounders = generate_confounder_matrix(n, &conf_params, 100)?;
-    let gamma_y = sample_confounder_mixing_y(confounders.ncols(), 150);
-
-    let expressions = generate_gene_expressions(&ExpressionParams {
-        genotypes: &geno.genotypes,
-        effects: &effects,
-        confounders: &confounders,
-        gamma_y: &gamma_y,
-        h2_eqtl: 0.4,
-        h2_conf_m: 0.1,
-        collider_correlation: 0.0,
-        seed: 200,
-    })?;
-
-    // Discovery/replication split
-    let n_disc = 300;
-    let (disc_idx, rep_idx) = split_discovery_replication(n, n_disc, 500);
-    assert_eq!(disc_idx.len(), 300);
-    assert_eq!(rep_idx.len(), 300);
-
-    let mut disc_z_selected = Vec::new();
-    let mut rep_z_selected = Vec::new();
-
-    let pval_threshold = 0.05; // generous threshold for small sample
-
-    for eff in &effects {
-        if eff.eqtl_snp_indices.is_empty() {
-            continue;
-        }
-
-        let cis_snps = genes.cis_snp_indices(eff.gene_idx, &geno.positions, &geno.chromosomes);
-        if cis_snps.is_empty() {
-            continue;
-        }
-
-        let n_cis = cis_snps.len();
-        let mut x_cis = DMatrix::zeros(n, n_cis);
-        for (local_j, &global_j) in cis_snps.iter().enumerate() {
-            let col = geno.genotypes.column(global_j);
-            for i in 0..n {
-                x_cis[(i, local_j)] = col[i];
-            }
-        }
-
-        let x_disc = subset_rows(&x_cis, &disc_idx);
-        let x_rep = subset_rows(&x_cis, &rep_idx);
-        let m_disc = subset_dvector(&expressions[eff.gene_idx], &disc_idx);
-        let m_rep = subset_dvector(&expressions[eff.gene_idx], &rep_idx);
-
-        let m_disc_mat = DMatrix::from_column_slice(disc_idx.len(), 1, m_disc.as_slice());
-        let m_rep_mat = DMatrix::from_column_slice(rep_idx.len(), 1, m_rep.as_slice());
-
-        let mty_disc = compute_yty_diagonal(&m_disc_mat);
-        let mty_rep = compute_yty_diagonal(&m_rep_mat);
-
-        let disc_stats = compute_block_sumstats(&x_disc, &m_disc_mat, &mty_disc, 0);
-        let rep_stats = compute_block_sumstats(&x_rep, &m_rep_mat, &mty_rep, 0);
-
-        // Select instruments from discovery at threshold
-        for d_rec in &disc_stats {
-            if d_rec.pvalue < pval_threshold {
-                disc_z_selected.push(d_rec.z.abs());
-                // Find the same SNP in replication
-                if let Some(r_rec) = rep_stats.iter().find(|r| r.snp_idx == d_rec.snp_idx) {
-                    rep_z_selected.push(r_rec.z.abs());
-                }
-            }
-        }
+fn cor(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len() as f32;
+    let (ma, mb) = (a.iter().sum::<f32>() / n, b.iter().sum::<f32>() / n);
+    let (mut c, mut va, mut vb) = (0.0, 0.0, 0.0);
+    for (x, y) in a.iter().zip(b) {
+        c += (x - ma) * (y - mb);
+        va += (x - ma) * (x - ma);
+        vb += (y - mb) * (y - mb);
     }
-
-    if !disc_z_selected.is_empty() {
-        let mean_disc = disc_z_selected.iter().sum::<f32>() / disc_z_selected.len() as f32;
-        let mean_rep = rep_z_selected.iter().sum::<f32>() / rep_z_selected.len() as f32;
-
-        eprintln!(
-            "Winner's curse: discovery mean |z|={:.3} (n={}), replication mean |z|={:.3} (n={})",
-            mean_disc,
-            disc_z_selected.len(),
-            mean_rep,
-            rep_z_selected.len(),
-        );
-
-        // Discovery z-scores should be inflated relative to replication
-        // (winner's curse: we selected by significance, so discovery is biased upward)
-        assert!(
-            mean_disc >= mean_rep,
-            "Discovery |z| should be >= replication |z| (winner's curse): disc={:.3}, rep={:.3}",
-            mean_disc,
-            mean_rep,
-        );
+    if va < 1e-10 || vb < 1e-10 {
+        0.0
     } else {
-        eprintln!(
-            "No instruments selected at p < {} — skipping winner's curse check",
-            pval_threshold
-        );
+        c / (va.sqrt() * vb.sqrt())
     }
+}
 
+fn trait_f32(sim: &Simulation) -> Vec<f32> {
+    sim.trait_values(0).iter().map(|&v| v as f32).collect()
+}
+
+#[test]
+fn mediation_roundtrip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let prefix = dir.path().join("geno");
+    let prefix = prefix.to_str().unwrap();
+    let (n, m) = (300, 200);
+    write_plink(prefix, &make_test_genotypes(n, m, 42))?;
+    let geno = read_genotypes(&GenotypeInputParams {
+        bed_prefix: prefix.into(),
+        chromosome: Some("22".into()),
+        left_bound: None,
+        right_bound: None,
+        max_individuals: None,
+        keep: None,
+        remove: None,
+        fill_missing_by_mean: true,
+    })?;
+    assert_eq!((geno.num_individuals(), geno.num_snps()), (n, m));
+
+    let sim = simulate_mediation(
+        geno,
+        &Scenario {
+            num_observed: 3,
+            num_colliders: 2,
+            ..Default::default()
+        },
+    );
+    let med = sim.mediation.as_ref().unwrap();
+    assert_eq!(med.effects.len(), 20);
+    assert_eq!(med.effects.iter().filter(|e| e.is_mediator()).count(), 5);
+    assert_eq!(med.effects.iter().filter(|e| e.is_collider()).count(), 2);
+    let unobserved = med.effects.iter().filter(|e| !e.is_observed).count();
+    assert_eq!(unobserved, 2);
+
+    let out = dir.path().join("sim");
+    let out = out.to_str().unwrap();
+    write_pheno(&format!("{out}.pheno.tsv.gz"), &sim)?;
+    write_mediation(out, &sim)?;
+    let counts = write_sumstats(
+        out,
+        &sim,
+        &SumstatOutputs {
+            collider: Some(ColliderSelection {
+                num_conditioned: 1,
+                quantile: 0.5,
+            }),
+            num_discovery: Some(150),
+            eqtl_pvalue_threshold: 0.05,
+            seed: 7,
+        },
+    )?;
+    assert!(counts.collider_selected.unwrap() >= n / 2);
+
+    let pheno = read_id_table(&format!("{out}.pheno.tsv.gz"))?;
+    assert_eq!((pheno.ids.len(), pheno.names.len()), (n, 1));
+    let expr = read_id_table(&format!("{out}.expression.tsv.gz"))?;
+    // the unobserved mediators' expression is not written
+    assert_eq!((expr.ids.len(), expr.names.len()), (n, 20 - unobserved));
+    let text = |name: &str| -> String {
+        let path = format!("{out}.{name}");
+        let mut text = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::MultiGzDecoder::new(std::fs::File::open(&path).unwrap()),
+            &mut text,
+        )
+        .unwrap();
+        text
+    };
+    let lines = |name: &str| text(name).lines().count();
+    // traits named as in the phenotype table
+    let sumstats = text("sumstats.bed.gz");
+    let mut rows = sumstats.lines().map(|l| l.split('\t').nth(6).unwrap());
+    assert_eq!(rows.next(), Some("trait"));
+    assert!(rows.all(|t| t == &*pheno.names[0]));
+    let num_eqtl: usize = med.effects.iter().map(|e| e.eqtl_snp_indices.len()).sum();
+    assert_eq!(lines("mediation_truth.tsv.gz"), 1 + num_eqtl);
+    assert_eq!(lines("genes.bed.gz"), 1 + 20);
+    assert_eq!(lines("sumstats.bed.gz"), 1 + m);
+    assert_eq!(lines("collider_biased.sumstats.bed.gz"), 1 + m);
+    assert_eq!(
+        lines("eqtl.discovery.sumstats.bed.gz"),
+        lines("eqtl.replication.sumstats.bed.gz")
+    );
+    assert!(lines("eqtl.discovery.sumstats.bed.gz") > 1);
     Ok(())
 }
 
 #[test]
-fn test_collider_selection_changes_gwas() -> Result<()> {
-    // Selecting individuals on collider expression should inflate GWAS z-scores
-    // at collider eQTL SNPs compared to the full-sample GWAS.
-    let n = 1000;
-    let m = 200;
-
-    let geno = make_test_genotypes(n, m, 77);
-    let genes = simulate_gene_annotations(
-        20,
-        "22",
-        20_000_000,
-        20_000_000 + (m as u64) * 5000,
-        100_000,
-        77,
+fn null_gwas_is_calibrated() {
+    // no eQTL signal and nothing mediated: the trait is noise
+    let sim = simulate_mediation(
+        make_test_genotypes(500, 100, 99),
+        &Scenario {
+            num_genes: 10,
+            cis_window: 50_000,
+            num_mediators: 3,
+            num_observed: 3,
+            h2_eqtl: 0.0,
+            pve_conf_expression: 0.0,
+            h2_mediated: 0.0,
+            pve_confounders: 0.0,
+            num_confounders: 0,
+            seed: 199,
+            ..Default::default()
+        },
     );
-
-    let effects = sample_mediation_effects(&MediationEffectParams {
-        genes: &genes,
-        snp_positions: &geno.positions,
-        snp_chromosomes: &geno.chromosomes,
-        n_eqtl_per_gene: 3,
-        num_causal: 3,
-        num_observed_causal: 3,
-        num_collider: 5,
-        seed: 177,
-    })?;
-
-    let conf_params = ConfounderParams {
-        num_confounders: 10,
-        num_hidden_factors: 5,
-        pve_confounders: 0.3,
-    };
-    let confounders = generate_confounder_matrix(n, &conf_params, 100)?;
-    let gamma_y = sample_confounder_mixing_y(confounders.ncols(), 150);
-
-    let expressions = generate_gene_expressions(&ExpressionParams {
-        genotypes: &geno.genotypes,
-        effects: &effects,
-        confounders: &confounders,
-        gamma_y: &gamma_y,
-        h2_eqtl: 0.3,
-        h2_conf_m: 0.3,
-        collider_correlation: 0.9,
-        seed: 200,
-    })?;
-
-    let y = generate_mediated_phenotype(&PhenotypeParams {
-        expressions: &expressions,
-        effects: &effects,
-        genotypes: &geno.genotypes,
-        confounders: &confounders,
-        gamma_y: &gamma_y,
-        h2_mediated: 0.2,
-        h2_direct: 0.0,
-        h2_conf_y: 0.3,
-        seed: 300,
-    })?;
-
-    // Condition on first collider gene via liability threshold
-    let cond_gene = effects.iter().find(|e| e.is_collider()).unwrap();
-    let std_expr = fqtl_rs::simulation::standardize_dvector(&expressions[cond_gene.gene_idx]);
-
-    // Select top 50% (above median)
-    let mut scratch: Vec<f32> = std_expr.iter().copied().collect();
-    let mid = n / 2;
-    scratch.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap());
-    let threshold = scratch[mid];
-
-    let selected_idx: Vec<usize> = (0..n).filter(|&i| std_expr[i] >= threshold).collect();
-    let n_sel = selected_idx.len();
-    eprintln!(
-        "Selected {}/{} individuals for collider bias test",
-        n_sel, n
+    let y = sim.pheno.map(|v| v as f32);
+    let stats = compute_block_sumstats(
+        sim.geno.genotypes.as_view(),
+        &y,
+        &compute_yty_diagonal(&y),
+        0,
     );
+    let z: Vec<f32> = stats.iter().map(|r| r.z).collect();
+    let mean = z.iter().sum::<f32>() / z.len() as f32;
+    let var = z.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / z.len() as f32;
+    eprintln!("null: mean z {mean:.4}, var z {var:.4}");
+    assert!(mean.abs() < 0.3, "mean z {mean}");
+    assert!((var - 1.0).abs() < 0.5, "var z {var}");
+}
 
-    // Direct collider bias test: genetically predicted expression (Xα) for the
-    // conditioned collider gene should become correlated with Y after selection,
-    // even though β=0 (no causal mediation effect).
-    //
-    // In the full sample: Cor(Xα, Y) ≈ 0 (no causal path from this gene to Y)
-    // In the selected sample: Cor(Xα, Y) ≠ 0 (selection opens backdoor through U)
-    let mut xalpha = nalgebra::DVector::<f32>::zeros(n);
-    for (j, &snp_idx) in cond_gene.eqtl_snp_indices.iter().enumerate() {
-        let col = geno.genotypes.column(snp_idx);
-        for i in 0..n {
-            xalpha[i] += col[i] * cond_gene.alpha[j];
+#[test]
+fn colliders_correlate_with_the_trait() {
+    // shared confounders make collider expression track the trait, though
+    // collider genes have no effect on it
+    let sim = simulate_mediation(
+        make_test_genotypes(500, 200, 77),
+        &Scenario {
+            num_genes: 15,
+            num_mediators: 3,
+            num_observed: 3,
+            num_colliders: 5,
+            collider_rho: 0.9,
+            pve_conf_expression: 0.3,
+            pve_confounders: 0.3,
+            num_confounders: 10,
+            num_hidden_factors: 5,
+            seed: 177,
+            ..Default::default()
+        },
+    );
+    let med = sim.mediation.as_ref().unwrap();
+    let y = trait_f32(&sim);
+    let (mut collider, mut null) = (Vec::new(), Vec::new());
+    for eff in &med.effects {
+        let r = cor(med.expression[eff.gene_idx].as_slice(), &y).abs();
+        match eff.role {
+            GeneRole::Collider => collider.push(r),
+            GeneRole::Null => null.push(r),
+            GeneRole::Mediator => {}
         }
     }
-
-    // Full sample correlation
-    let cor = |a: &[f32], b: &[f32]| -> f32 {
-        let nn = a.len() as f32;
-        let ma = a.iter().sum::<f32>() / nn;
-        let mb = b.iter().sum::<f32>() / nn;
-        let mut cov = 0.0f32;
-        let mut va = 0.0f32;
-        let mut vb = 0.0f32;
-        for i in 0..a.len() {
-            let da = a[i] - ma;
-            let db = b[i] - mb;
-            cov += da * db;
-            va += da * da;
-            vb += db * db;
-        }
-        if va < 1e-10 || vb < 1e-10 {
-            0.0
-        } else {
-            cov / (va.sqrt() * vb.sqrt())
-        }
-    };
-
-    let full_cor = cor(xalpha.as_slice(), y.as_slice()).abs();
-
-    // Selected sample correlation
-    let xalpha_sel = subset_dvector(&xalpha, &selected_idx);
-    let y_sel_vec = subset_dvector(&y, &selected_idx);
-    let sel_cor = cor(xalpha_sel.as_slice(), y_sel_vec.as_slice()).abs();
-
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
     eprintln!(
-        "Cor(Xα_collider, Y): full={:.4}, selected={:.4}",
-        full_cor, sel_cor,
+        "|cor(M, y)|: collider {:.3}, null {:.3}",
+        mean(&collider),
+        mean(&null)
     );
+    assert_eq!(collider.len(), 5);
+    assert!(mean(&collider) > mean(&null));
+}
 
-    // Selection should induce a spurious correlation
-    assert!(
-        sel_cor > full_cor,
-        "Selection on collider should induce Cor(Xα, Y): full={:.4}, selected={:.4}",
-        full_cor,
-        sel_cor,
+#[test]
+fn discovery_overstates_selected_eqtls() {
+    let n = 600;
+    let sim = simulate_mediation(
+        make_test_genotypes(n, 200, 55),
+        &Scenario {
+            num_genes: 10,
+            h2_eqtl: 0.4,
+            seed: 155,
+            ..Default::default()
+        },
     );
+    let med = sim.mediation.as_ref().unwrap();
+    let g = &sim.geno;
+    let (disc, rep) = split_discovery_replication(n, 300, 500);
+    assert_eq!((disc.len(), rep.len()), (300, 300));
+    let stats = |cis: &[usize], gi: usize, rows: &[usize]| {
+        let x = DMatrix::from_fn(rows.len(), cis.len(), |i, j| g.genotypes[(rows[i], cis[j])]);
+        let e = DMatrix::from_fn(rows.len(), 1, |i, _| med.expression[gi][rows[i]]);
+        compute_block_sumstats(x.as_view(), &e, &compute_yty_diagonal(&e), 0)
+    };
+    let (mut d_sel, mut r_sel) = (Vec::new(), Vec::new());
+    for eff in med
+        .effects
+        .iter()
+        .filter(|e| !e.eqtl_snp_indices.is_empty())
+    {
+        let cis = med
+            .genes
+            .cis_snp_indices(eff.gene_idx, &g.positions, &g.chromosomes);
+        if cis.is_empty() {
+            continue;
+        }
+        let (d, r) = (
+            stats(&cis, eff.gene_idx, &disc),
+            stats(&cis, eff.gene_idx, &rep),
+        );
+        for (dr, rr) in d.iter().zip(&r) {
+            if dr.pvalue < 0.05 {
+                d_sel.push(dr.z.abs());
+                r_sel.push(rr.z.abs());
+            }
+        }
+    }
+    assert!(!d_sel.is_empty(), "no eQTL selected in discovery");
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    eprintln!(
+        "winner's curse: discovery |z| {:.3}, replication |z| {:.3} ({} selected)",
+        mean(&d_sel),
+        mean(&r_sel),
+        d_sel.len()
+    );
+    assert!(mean(&d_sel) >= mean(&r_sel));
+}
 
-    Ok(())
+#[test]
+fn collider_selection_opens_a_path() {
+    // genetically predicted collider expression is unrelated to the trait in
+    // everyone, and related to it among those selected on that expression
+    let n = 1000;
+    let sim = simulate_mediation(
+        make_test_genotypes(n, 200, 77),
+        &Scenario {
+            num_mediators: 3,
+            num_observed: 3,
+            num_colliders: 5,
+            collider_rho: 0.9,
+            pve_conf_expression: 0.3,
+            pve_confounders: 0.3,
+            num_confounders: 10,
+            num_hidden_factors: 5,
+            seed: 177,
+            ..Default::default()
+        },
+    );
+    let med = sim.mediation.as_ref().unwrap();
+    let y = trait_f32(&sim);
+    let gene = med.effects.iter().find(|e| e.is_collider()).unwrap();
+    let liability = standardize_dvector(&med.expression[gene.gene_idx]);
+    let mut sorted: Vec<f32> = liability.iter().copied().collect();
+    sorted.select_nth_unstable_by(n / 2, |a, b| a.total_cmp(b));
+    let selected: Vec<usize> = (0..n).filter(|&i| liability[i] >= sorted[n / 2]).collect();
+
+    let mut xalpha = DVector::<f32>::zeros(n);
+    for (&j, &a) in gene.eqtl_snp_indices.iter().zip(&gene.alpha) {
+        xalpha += sim.geno.genotypes.column(j) * a;
+    }
+    let full = cor(xalpha.as_slice(), &y).abs();
+    let pick = |v: &[f32]| selected.iter().map(|&i| v[i]).collect::<Vec<f32>>();
+    let sel = cor(&pick(xalpha.as_slice()), &pick(&y)).abs();
+    eprintln!("cor(Xα, y): everyone {full:.4}, selected {sel:.4}");
+    assert!(sel > full);
 }

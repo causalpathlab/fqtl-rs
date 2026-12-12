@@ -11,7 +11,7 @@ use std::io::{BufRead, Write};
 fn slow(out: &str) -> Value {
     let mut flags = common::slow_flags();
     flags["output"] = out.into();
-    json!({"command": "sim-geno", "flags": flags})
+    json!({"command": "sim", "flags": flags})
 }
 
 /// Whether process `pid` still exists (Linux; CI runs there).
@@ -43,7 +43,7 @@ fn simulate_fit_and_read_results_over_mcp() {
     // a run the caller waits for
     let sim = client.tool(
         "run",
-        json!({"command": "sim-natto", "background": false,
+        json!({"command": "sim", "background": false,
         "flags": {"output": p("sim"), "num-individuals": 600, "seed": 3}}),
     );
     assert_eq!(sim["state"], "succeeded", "{sim}");
@@ -57,7 +57,7 @@ fn simulate_fit_and_read_results_over_mcp() {
     let fit = client.tool(
         "run",
         json!({"command": "fit-natto", "flags": {
-        "bed-prefix": p("sim"), "pheno": p("sim.pheno.tsv"), "covar": p("sim.covar.tsv"),
+        "bed-prefix": p("sim"), "pheno": p("sim.pheno.tsv.gz"), "covar": p("sim.covar.tsv.gz"),
         // the protocol, not NATTO, is under test: forward rounds only
         "backfit-sweeps": 0, "output": p("natto")}}),
     );
@@ -82,7 +82,7 @@ fn simulate_fit_and_read_results_over_mcp() {
     // the same output again is refused
     let again = client.tool_error(
         "run",
-        json!({"command": "sim-natto", "flags": {"output": p("sim")}}),
+        json!({"command": "sim", "flags": {"output": p("sim")}}),
     );
     assert!(again.contains("never overwritten"), "{again}");
 

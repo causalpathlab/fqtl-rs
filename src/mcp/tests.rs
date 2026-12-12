@@ -128,7 +128,7 @@ fn commands_come_from_the_command_line_definition() {
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"fit-susie") && names.contains(&"sim-natto"));
+    assert!(names.contains(&"fit-susie") && names.contains(&"sim"));
     assert!(!names.contains(&"mcp"));
 
     let one = call("commands", json!({"command": "fit-susie-rss"}));
@@ -184,7 +184,7 @@ fn a_run_is_checked_before_anything_starts() {
     // clap's own message
     let got = call(
         "run",
-        json!({"command": "sim-natto", "flags": {"output": out, "num-individuals": 0}}),
+        json!({"command": "sim", "flags": {"output": out, "num-individuals": 0}}),
     );
     assert_eq!(got["isError"], true);
     let text = got["content"][0]["text"].as_str().unwrap();
@@ -197,10 +197,7 @@ fn a_run_is_checked_before_anything_starts() {
 
     // outputs are never overwritten
     std::fs::write(format!("{out}.bed"), "").unwrap();
-    let got = call(
-        "run",
-        json!({"command": "sim-natto", "flags": {"output": out}}),
-    );
+    let got = call("run", json!({"command": "sim", "flags": {"output": out}}));
     assert_eq!(got["isError"], true);
     assert!(got["content"][0]["text"]
         .as_str()

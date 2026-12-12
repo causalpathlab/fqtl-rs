@@ -170,7 +170,7 @@ fn prepare(
 /// f32.
 fn marginal_z_into(g: &Prepared, x32: &DMatrix<f32>, cols: &[usize], z: &mut DMatrix<f32>) {
     let y = g.y.map(|v| v as f32);
-    for rec in compute_block_sumstats(x32, &y, &compute_yty_diagonal(&y), 0) {
+    for rec in compute_block_sumstats(x32.as_view(), &y, &compute_yty_diagonal(&y), 0) {
         z[(g.kept[rec.snp_idx], cols[rec.trait_idx])] = rec.z;
     }
 }

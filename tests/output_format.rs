@@ -36,7 +36,7 @@ fn natto_and_susie_share_the_output_format() {
     let dir = tempfile::tempdir().unwrap();
     let p = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
     run(&[
-        "sim-natto",
+        "sim",
         "-o",
         &p("sim"),
         "--num-individuals",
@@ -44,7 +44,7 @@ fn natto_and_susie_share_the_output_format() {
         "--seed",
         "3",
     ]);
-    let (bed, pheno, covar) = (p("sim"), p("sim.pheno.tsv"), p("sim.covar.tsv"));
+    let (bed, pheno, covar) = (p("sim"), p("sim.pheno.tsv.gz"), p("sim.covar.tsv.gz"));
     let fit = |cmd: &[&str], out: &str| {
         let out = p(out);
         let mut args = cmd.to_vec();
@@ -112,7 +112,7 @@ fn natto_and_susie_share_the_output_format() {
     // every command writes {out}.parameters.json: command, version, and its
     // arguments keyed by flag name, defaults included
     for (out, command) in [
-        ("sim", "sim-natto"),
+        ("sim", "sim"),
         ("natto", "fit-natto"),
         ("susie", "fit-susie"),
     ] {

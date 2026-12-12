@@ -7,9 +7,9 @@
 use candle_core::{Device, Tensor};
 use fqtl_rs::linalg::traits::MatOps;
 use fqtl_rs::natto::{compute_genotype_pcs, fit_natto, Estimator, NattoParams};
-use fqtl_rs::simulation::dosage_confounded::{
-    simulate_dosage_confounded, DosageSimParams, NoiseModel,
-};
+use fqtl_rs::simulation::genotypes::AdmixtureParams;
+use fqtl_rs::simulation::noise::NoiseModel;
+use fqtl_rs::simulation::{simulate, GenotypeSource, SimParams};
 use fqtl_rs::susie::ibss::{fit_susie_ibss, IbssParams};
 use nalgebra::{DMatrix, DVector};
 use std::io::Write;
@@ -156,32 +156,38 @@ fn main() {
     };
     for (label, fst, conf, ld_rho, noise) in scenarios {
         for r in 0..reps {
-            let sim = simulate_dosage_confounded(&DosageSimParams {
-                num_individuals: 3000,
-                num_snps: 100,
-                block_size: 10,
-                num_causal: 3,
-                h2: 0.15,
-                pve_conf: conf,
-                fst,
-                ld_rho,
-                noise,
-                num_background_snps: 2000,
-                seed: 1000 + r,
-                ..Default::default()
-            })
+            let sim = simulate(
+                GenotypeSource::Admixture(AdmixtureParams {
+                    num_individuals: 3000,
+                    num_snps: 100,
+                    block_snps: 10,
+                    fst,
+                    ld_rho,
+                    num_background_snps: 2000,
+                    ..Default::default()
+                }),
+                &SimParams {
+                    h2: 0.15,
+                    pve_ancestry: conf,
+                    noise,
+                    seed: 1000 + r,
+                    ..Default::default()
+                },
+            )
             .unwrap();
+            let (y, causal) = (sim.trait_values(0), sim.causal_snps(0));
             let g = sim.geno.genotypes.map(|x| x as f64);
             let p = g.ncols();
             let empty = DMatrix::zeros(g.nrows(), 0);
             let np = NattoParams::default();
-            let pcs = compute_genotype_pcs(&sim.background, 5).unwrap();
+            let bg = sim.background.as_ref().unwrap().genotypes.map(f64::from);
+            let pcs = compute_genotype_pcs(&bg, 5).unwrap();
             let bf = NattoParams {
                 backfit_sweeps: 5,
                 ..np.clone()
             };
             let run = |w: &DMatrix<f64>, prm: &NattoParams| -> Fit {
-                let res = fit_natto(&sim.y, &g, w, prm).unwrap();
+                let res = fit_natto(&y, &g, w, prm).unwrap();
                 let effect = (0..p)
                     .map(|j| {
                         (0..res.alpha.len())
@@ -202,7 +208,7 @@ fn main() {
                 zlast: vec![f64::NAN; p],
                 effect: vec![None; p],
             };
-            let r2 = r2_causal(&g, &sim.causal);
+            let r2 = r2_causal(&g, &causal);
             let hajek = NattoParams {
                 estimator: Estimator::Hajek,
                 ..np.clone()
@@ -222,14 +228,14 @@ fn main() {
                     ("NATTO | 5 PCs | backfit", run(&pcs, &bf)),
                     ("NATTO | empty W", run(&empty, &np)),
                     ("NATTO | empty W | backfit", run(&empty, &bf)),
-                    ("SuSiE | empty W", susie(susie_pip(&g, &sim.y))),
+                    ("SuSiE | empty W", susie(susie_pip(&g, &y))),
                     (
                         "SuSiE | true W",
-                        susie(susie_pip(&g, &residualize(&sim.y, &sim.covar))),
+                        susie(susie_pip(&g, &residualize(&y, &sim.covar))),
                     ),
                     (
                         "SuSiE | 5 PCs",
-                        susie(susie_pip(&g, &residualize(&sim.y, &pcs))),
+                        susie(susie_pip(&g, &residualize(&y, &pcs))),
                     ),
                 ]
             };
@@ -244,7 +250,7 @@ fn main() {
             ) in methods
             {
                 for (j, v) in pip.iter().enumerate().take(p) {
-                    let c = sim.causal.iter().position(|&k| k == j);
+                    let c = sim.causal.iter().find(|c| c.snp == j);
                     writeln!(
                         f,
                         "{label}\t{r}\t{m}\t{}\t{}\t{}\t{v:.6}\t{:.6}\t{:.6}\t{}\t{:.4}",
@@ -256,7 +262,7 @@ fn main() {
                             } else {
                                 "null"
                             },
-                            |c| sim.modes[c].name()
+                            |c| c.mode.name()
                         ),
                         z1[j],
                         zlast[j],

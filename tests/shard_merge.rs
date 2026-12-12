@@ -52,14 +52,14 @@ impl Data {
         };
         let p = |f: &str| data.p(f);
         ok(&[
-            "sim-natto",
+            "sim",
             "-o",
             &p("sim"),
             "--num-individuals",
             "600",
             "--num-snps",
             "80",
-            "--block-size",
+            "--block-snps",
             "20",
             "--seed",
             "3",
@@ -76,19 +76,17 @@ impl Data {
             .collect();
         std::fs::write(p("blocks.bed"), blocks).unwrap();
         // a second, null phenotype: the first, individuals reversed
-        let pheno = std::fs::read_to_string(p("sim.pheno.tsv")).unwrap();
-        let rows: Vec<&str> = pheno.lines().collect();
-        let values: Vec<&str> = rows[1..]
-            .iter()
-            .map(|r| r.split('\t').nth(1).unwrap())
-            .collect();
-        let mut two = format!("{}\ty2\n", rows[0]);
-        for (r, v) in rows[1..].iter().zip(values.iter().rev()) {
-            two.push_str(&format!("{r}\t{v}\n"));
+        let pheno = fqtl_rs::io::text::read_id_table(&p("sim.pheno.tsv.gz")).unwrap();
+        let values: Vec<f64> = pheno.ids.iter().map(|id| pheno.rows[id][0]).collect();
+        let mut two = String::from("iid\ttrait1\ty2\n");
+        for (id, (v, w)) in pheno.ids.iter().zip(values.iter().zip(values.iter().rev())) {
+            two.push_str(&format!("{id}\t{v}\t{w}\n"));
         }
         std::fs::write(p("pheno2.tsv"), two).unwrap();
         ok(&[
-            "sim-sumstat",
+            "sim",
+            "--preset",
+            "susie",
             "--bed-prefix",
             &p("sim"),
             "--chromosome",
@@ -97,7 +95,7 @@ impl Data {
             "3",
             "--num-causal-blocks",
             "2",
-            "--ld-block-file",
+            "--ld-blocks",
             &p("blocks.bed"),
             "--seed",
             "4",
@@ -132,7 +130,7 @@ impl Data {
                     args.extend(["--chromosome".into(), "1".into()]);
                 }
                 args.extend(["--pheno".into(), self.p("pheno2.tsv")]);
-                args.extend(["--covar".into(), self.p("sim.covar.tsv")]);
+                args.extend(["--covar".into(), self.p("sim.covar.tsv.gz")]);
             }
         }
         args

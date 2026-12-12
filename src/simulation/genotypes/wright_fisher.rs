@@ -6,6 +6,7 @@ use rand_distr::{Distribution, Poisson, Uniform};
 use crate::io::genotype::GenotypeMatrix;
 
 /// Parameters for Wright-Fisher forward simulation.
+#[derive(Debug, Clone)]
 pub struct WrightFisherParams {
     /// Number of diploid individuals to sample from the final generation
     pub num_individuals: usize,
