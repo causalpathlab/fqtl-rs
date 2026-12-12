@@ -30,8 +30,9 @@ cargo build --release --features cuda    # Linux + CUDA
   (Gaussian, t3, skewed or variance QTLs), and SNP → expression → phenotype mediation
   (`--mediation`). Each term is scaled to its share of the phenotype variance on the sample.
   The sum is each trait's liability: `--trait-type continuous|binary|poisson|negbin` observes it
-  as itself, as cases (`--prevalence`) or as counts (`--mean-count`, `--dispersion`); ground-truth
-  effects stay on the liability scale.
+  as itself, as cases (`--prevalence`) or as counts (`--mean-count`, `--dispersion`). In the ground
+  truth, `effect` is on the liability scale and `theta_cut1/2` (each cut's target contrast) on the
+  observed trait's scale: a risk difference for a binary trait, a difference in mean count for counts.
   `--preset natto|susie|mediation` sets the defaults of each kind of benchmark, and any flag
   given overrides them (`fqtl sim --help` lists them).
   It writes the genotypes, `{out}.pheno.tsv.gz`, `{out}.covar.tsv.gz`,

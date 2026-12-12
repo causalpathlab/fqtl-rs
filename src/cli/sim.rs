@@ -367,36 +367,33 @@ pub struct SimArgs {
         value_enum,
         default_value_t = TraitTypeArg::Continuous,
         help_heading = "Observed trait",
-        help = "How each trait is observed from its simulated liability (ground-truth effects stay on the liability scale)"
+        help = "How each trait is observed from its simulated liability (ground truth: effect on the liability scale, theta_cut on the observed scale)"
     )]
     pub trait_type: TraitTypeArg,
 
     #[arg(
         long,
         value_parser = within(0.0..1.0),
-        default_value_t = 0.1,
         help_heading = "Observed trait",
-        help = "Fraction of cases, --trait-type binary"
+        help = "Fraction of cases, --trait-type binary [default: 0.1]"
     )]
-    pub prevalence: f64,
+    pub prevalence: Option<f64>,
 
     #[arg(
         long,
         value_parser = positive::<f64>(),
-        default_value_t = 5.0,
         help_heading = "Observed trait",
-        help = "Mean count, --trait-type poisson or negbin"
+        help = "Mean count, --trait-type poisson or negbin [default: 5]"
     )]
-    pub mean_count: f64,
+    pub mean_count: Option<f64>,
 
     #[arg(
         long,
         value_parser = positive::<f64>(),
-        default_value_t = 0.5,
         help_heading = "Observed trait",
-        help = "Overdispersion (variance rate + dispersion × rate²), --trait-type negbin"
+        help = "Overdispersion (variance rate + dispersion × rate²), --trait-type negbin [default: 0.5]"
     )]
-    pub dispersion: f64,
+    pub dispersion: Option<f64>,
 
     // ── mediation ───────────────────────────────────────────────────────
     #[arg(
@@ -573,20 +570,45 @@ impl SimArgs {
         }
     }
 
-    fn trait_type(&self) -> TraitType {
-        match self.trait_type {
-            TraitTypeArg::Continuous => TraitType::Continuous,
-            TraitTypeArg::Binary => TraitType::Binary {
-                prevalence: self.prevalence,
+    /// The trait type with its parameters; a parameter the type does not
+    /// use is an error, not silently ignored.
+    fn trait_type(&self) -> Result<TraitType> {
+        use TraitTypeArg::*;
+        let tt = self.trait_type;
+        let unused = |given: bool, flag: &str, types: &str| {
+            ensure!(!given, "{flag} applies to --trait-type {types} only");
+            Ok(())
+        };
+        unused(
+            self.prevalence.is_some() && tt != Binary,
+            "--prevalence",
+            "binary",
+        )?;
+        let counts = matches!(tt, Poisson | Negbin);
+        unused(
+            self.mean_count.is_some() && !counts,
+            "--mean-count",
+            "poisson or negbin",
+        )?;
+        unused(
+            self.dispersion.is_some() && tt != Negbin,
+            "--dispersion",
+            "negbin",
+        )?;
+        let mean = self.mean_count.unwrap_or(5.0);
+        let kind = match tt {
+            Continuous => TraitType::Continuous,
+            Binary => TraitType::Binary {
+                prevalence: self.prevalence.unwrap_or(0.1),
             },
-            TraitTypeArg::Poisson => TraitType::Poisson {
-                mean: self.mean_count,
+            Poisson => TraitType::Poisson { mean },
+            Negbin => TraitType::NegativeBinomial {
+                mean,
+                dispersion: self.dispersion.unwrap_or(0.5),
             },
-            TraitTypeArg::Negbin => TraitType::NegativeBinomial {
-                mean: self.mean_count,
-                dispersion: self.dispersion,
-            },
-        }
+        };
+        kind.check()?;
+        Ok(kind)
     }
 
     fn chromosome(&self) -> Box<str> {
@@ -600,6 +622,7 @@ pub fn run(args: &SimArgs) -> Result<serde_json::Value> {
     let out = args.run.output.as_ref();
     let r = args.resolve();
     let seed = args.seed.seed;
+    let trait_type = args.trait_type()?;
     ensure!(
         !(args.induce_collider_bias || args.num_discovery.is_some()) || (r.mediation && r.sumstat),
         "--induce-collider-bias and --num-discovery need --mediation and --sumstat"
@@ -699,7 +722,7 @@ pub fn run(args: &SimArgs) -> Result<serde_json::Value> {
         num_hidden_factors: r.num_hidden_factors,
         num_null_covariates: args.num_null_covariates,
         noise: args.noise.into(),
-        trait_type: args.trait_type(),
+        trait_type,
         num_vqtl: args.num_vqtl,
         vqtl_effect: args.vqtl_effect,
         mediation,
@@ -738,15 +761,17 @@ pub fn run(args: &SimArgs) -> Result<serde_json::Value> {
         .map(|c| geno.snp_ids[c.snp].as_ref())
         .collect();
     info!(
-        "sim: {} individuals × {} variants in {} LD blocks, {} trait(s); {} causal effects; wrote {out}.*",
+        "sim: {} individuals × {} variants in {} LD blocks, {} {} trait(s); {} causal effects; wrote {out}.*",
         geno.num_individuals(),
         geno.num_snps(),
         sim.blocks.len(),
         r.num_traits,
+        trait_type.name(),
         causal.len()
     );
     Ok(serde_json::json!({
         "settings": r,
+        "trait_type": trait_type,
         "num_individuals": geno.num_individuals(),
         "num_snps": geno.num_snps(),
         "num_blocks": sim.blocks.len(),
@@ -801,18 +826,22 @@ mod tests {
             let argv = ["fqtl", "-o", "x"].iter().chain(args);
             Sim::try_parse_from(argv).unwrap().sim.trait_type()
         };
-        assert_eq!(parse(&[]), TraitType::Continuous);
+        assert_eq!(parse(&[]).unwrap(), TraitType::Continuous);
         assert_eq!(
-            parse(&["--trait-type", "binary", "--prevalence", "0.3"]),
+            parse(&["--trait-type", "binary", "--prevalence", "0.3"]).unwrap(),
             TraitType::Binary { prevalence: 0.3 }
         );
         assert_eq!(
-            parse(&["--trait-type", "negbin", "--mean-count", "2"]),
+            parse(&["--trait-type", "negbin", "--mean-count", "2"]).unwrap(),
             TraitType::NegativeBinomial {
                 mean: 2.0,
                 dispersion: 0.5
             }
         );
+        // a parameter of another type, or out of range
+        assert!(parse(&["--prevalence", "0.3"]).is_err());
+        assert!(parse(&["--trait-type", "poisson", "--dispersion", "1"]).is_err());
+        assert!(parse(&["--trait-type", "binary", "--prevalence", "0"]).is_err());
         let bad = [
             "fqtl",
             "-o",

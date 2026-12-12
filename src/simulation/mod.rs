@@ -54,7 +54,7 @@ use mediation::{
 };
 use nalgebra::{DMatrix, DVector};
 use noise::{sample_noise, vqtl_scale, NoiseModel};
-use observation::{observe, TraitType};
+use observation::{Observer, TraitType};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
@@ -158,9 +158,10 @@ pub struct CausalEffect {
     pub mode: EffectMode,
     /// Per unit of `mode.h(G)`, on the trait's scale.
     pub effect: f64,
-    /// Hájek targets of the two cuts (`G ≥ 1`, `G ≥ 2`) under Hardy–Weinberg:
-    /// given each individual's ancestry for admixed genotypes, else at the
-    /// sample allele frequency.
+    /// Hájek targets of the two cuts (`G ≥ 1`, `G ≥ 2`) on the observed
+    /// trait's scale, under Hardy–Weinberg: given each individual's ancestry
+    /// for admixed genotypes, else at the sample allele frequency. (`effect`
+    /// is on the liability scale.)
     pub theta_cut: [f64; 2],
 }
 
@@ -253,18 +254,31 @@ fn add_term(y: &mut [f64], v: &[f64], share: f64, what: &str) -> f64 {
     f
 }
 
-/// The two cuts' Hájek targets for an effect `b` of mode `mode`, under
-/// Hardy–Weinberg at the allele frequencies `freq` (one per individual).
-fn cut_targets(mode: EffectMode, b: f64, freq: impl Iterator<Item = f64>) -> [f64; 2] {
-    let (f0, f1, f2) = (mode.h(0.0), mode.h(1.0), mode.h(2.0));
-    let (mut t1, mut t2, mut n) = (0.0, 0.0, 0usize);
-    for p in freq {
+/// The two cuts' Hájek targets for an effect `b` of mode `mode` on the
+/// observed trait's scale: each individual's liability with the variant set
+/// to 0, 1 or 2 (the rest unchanged), through `obs`'s expected trait, then
+/// the cut contrasts under Hardy–Weinberg at the individual's frequency
+/// `freq[i]`, averaged over individuals. For a continuous trait this is `b`
+/// times the contrasts of `h`.
+fn cut_targets(
+    mode: EffectMode,
+    b: f64,
+    freq: &[f64],
+    dosage: &[f32],
+    liability: &[f64],
+    obs: &Observer,
+) -> [f64; 2] {
+    let h = [mode.h(0.0), mode.h(1.0), mode.h(2.0)];
+    let (mut t1, mut t2) = (0.0, 0.0);
+    for ((&p, &g), &l) in freq.iter().zip(dosage).zip(liability) {
         let (p0, p1, p2) = ((1.0 - p).powi(2), 2.0 * p * (1.0 - p), p * p);
+        let rest = l - b * mode.h(g as f64);
+        let [f0, f1, f2] = h.map(|hk| obs.expected(rest + b * hk));
         t1 += (p1 * f1 + p2 * f2) / (p1 + p2) - f0;
         t2 += f2 - (p0 * f0 + p1 * f1) / (p0 + p1);
-        n += 1;
     }
-    [b * t1 / n as f64, b * t2 / n as f64]
+    let n = liability.len().max(1) as f64;
+    [t1 / n, t2 / n]
 }
 
 /// One null variant in each of `count` blocks holding no causal variant.
@@ -296,6 +310,7 @@ fn sample_vqtl(
 
 pub fn simulate(source: GenotypeSource, params: &SimParams) -> Result<Simulation> {
     let t = params.causal.num_traits;
+    params.trait_type.check()?;
     // the shares of the terms the phenotype has
     let h2_mediated = params.mediation.as_ref().map_or(0.0, |m| m.h2_mediated);
     let pve_confounders = if params.num_confounders > 0 {
@@ -447,10 +462,15 @@ pub fn simulate(source: GenotypeSource, params: &SimParams) -> Result<Simulation
             g_scale
         })
         .collect();
+    // each trait observed from its liability
+    let liability = pheno.clone();
+    let observers: Vec<Observer> = (liability.column_iter())
+        .map(|l| Observer::new(l.as_slice(), params.trait_type))
+        .collect::<Result<_>>()?;
     if params.trait_type != TraitType::Continuous {
         let mut rng = stream(seed, stream::OBSERVATION);
-        for mut col in pheno.column_iter_mut() {
-            let y = observe(col.as_slice(), params.trait_type, &mut rng)?;
+        for (mut col, obs) in pheno.column_iter_mut().zip(&observers) {
+            let y = obs.observe(col.as_slice(), &mut rng)?;
             col.copy_from_slice(&y);
         }
     }
@@ -464,9 +484,10 @@ pub fn simulate(source: GenotypeSource, params: &SimParams) -> Result<Simulation
             None => {
                 let p =
                     (geno.genotypes.column(site.snp).mean() as f64 / 2.0).clamp(1e-6, 1.0 - 1e-6);
-                vec![p]
+                vec![p; n]
             }
         };
+        let dosage = geno.genotypes.column(site.snp);
         for &tt in &site.traits {
             let effect = b_y[(c, tt)];
             causal.push(CausalEffect {
@@ -474,7 +495,14 @@ pub fn simulate(source: GenotypeSource, params: &SimParams) -> Result<Simulation
                 snp: site.snp,
                 mode: site.mode,
                 effect,
-                theta_cut: cut_targets(site.mode, effect, freq.iter().copied()),
+                theta_cut: cut_targets(
+                    site.mode,
+                    effect,
+                    &freq,
+                    dosage.as_slice(),
+                    liability.column(tt).as_slice(),
+                    &observers[tt],
+                ),
             });
         }
     }
@@ -633,6 +661,55 @@ mod tests {
         .unwrap();
         let y = sim.trait_values(0);
         assert!((var(&y) - 1.0).abs() < 0.05, "var {}", var(&y));
+    }
+
+    #[test]
+    fn continuous_cut_targets_are_the_effect_times_the_mode_contrasts() {
+        // the closed form: b times the Hardy–Weinberg contrasts of h,
+        // averaged over the individuals' frequencies
+        let freq = [0.1, 0.3, 0.5, 0.2];
+        let dosage = [0.0f32, 1.0, 2.0, 1.0];
+        let liability = [0.3, -1.0, 2.0, 0.5];
+        let obs = Observer::new(&liability, TraitType::Continuous).unwrap();
+        for mode in [
+            EffectMode::Additive,
+            EffectMode::Dominant,
+            EffectMode::Recessive,
+        ] {
+            let b = 0.7;
+            let got = cut_targets(mode, b, &freq, &dosage, &liability, &obs);
+            let h = [mode.h(0.0), mode.h(1.0), mode.h(2.0)];
+            let mut want = [0.0, 0.0];
+            for &p in &freq {
+                let (p0, p1, p2) = ((1.0 - p) * (1.0 - p), 2.0 * p * (1.0 - p), p * p);
+                want[0] += b * ((p1 * h[1] + p2 * h[2]) / (p1 + p2) - h[0]) / 4.0;
+                want[1] += b * (h[2] - (p0 * h[0] + p1 * h[1]) / (p0 + p1)) / 4.0;
+            }
+            for k in 0..2 {
+                assert!(
+                    (got[k] - want[k]).abs() < 1e-12,
+                    "{}: {got:?} vs {want:?}",
+                    mode.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn binary_cut_targets_are_risk_differences() {
+        // cases are the top half of liabilities 0..10 (5 and up); a variant
+        // of additive effect 3 at no copies in anyone
+        let liability: Vec<f64> = (0..10).map(f64::from).collect();
+        let dosage = [0.0f32; 10];
+        let freq = [0.5; 10];
+        let obs = Observer::new(&liability, TraitType::Binary { prevalence: 0.5 }).unwrap();
+        let [t1, t2] = cut_targets(EffectMode::Additive, 3.0, &freq, &dosage, &liability, &obs);
+        assert!(t1 > 0.0 && t1 <= 1.0 && t2 > 0.0 && t2 <= 1.0, "{t1} {t2}");
+        // everyone at 0 copies: 5 cases; at 1 copy (+3): 8; at 2 (+6): 10
+        let (r0, r1, r2) = (0.5, 0.8, 1.0);
+        let (p0, p1, p2) = (0.25, 0.5, 0.25);
+        assert!((t1 - ((p1 * r1 + p2 * r2) / (p1 + p2) - r0)).abs() < 1e-12);
+        assert!((t2 - (r2 - (p0 * r0 + p1 * r1) / (p0 + p1))).abs() < 1e-12);
     }
 
     #[test]
