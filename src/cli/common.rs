@@ -1,8 +1,8 @@
 //! Argument groups shared by the commands, and their conversion into library settings.
 
 use anyhow::{bail, ensure, Context, Result};
+use candle_core::Device;
 use clap::{Args, ValueEnum};
-use fqtl_rs::engine::candle_core::Device;
 use fqtl_rs::finemap::blocks::compute_block_shards;
 use fqtl_rs::genomics::annotations::read_gene_annotations;
 use fqtl_rs::genomics::impute::{impute_ld_blocks, ImputeCounts, LdImputeParams};

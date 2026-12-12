@@ -7,7 +7,6 @@
 //! block, [`run_blocks`] fits the selected blocks of a [`SumstatInput`], and
 //! [`write_sumstat_output`] writes the shared fine-mapping output.
 
-use crate::engine::candle_core::Device;
 use crate::finemap::blocks::fit_blocks;
 use crate::finemap::output::{report_top_hits, write_fine_mapping};
 use crate::finemap::result::{observed_results, BlockFitResult, ElboMean};
@@ -18,6 +17,7 @@ use crate::summary_stats::rss::{fittable_groups, ObservedGroup, RssEigenBasis, R
 use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams, IbssResponse};
 use crate::susie::prs::ibss_block_result;
 use anyhow::Result;
+use candle_core::Device;
 use log::info;
 use nalgebra::DMatrix;
 

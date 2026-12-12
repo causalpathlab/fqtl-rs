@@ -6,7 +6,6 @@
 //! phenotype alone would let a variant correlated with a covariate (an
 //! ancestry-informative one) pick up the covariate's effect.
 
-use crate::engine::candle_core::Device;
 use crate::finemap::result::{BlockFitResult, ElboMean};
 use crate::linalg::traits::ConvertMatOps;
 use crate::stats::mean_sd_sample;
@@ -15,6 +14,7 @@ use crate::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
 use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams};
 use crate::susie::prs::ibss_block_result;
 use anyhow::{anyhow, ensure, Result};
+use candle_core::Device;
 use nalgebra::DMatrix;
 
 /// susieR's `remove.covariate.effects`: the residuals of the columns of `m`

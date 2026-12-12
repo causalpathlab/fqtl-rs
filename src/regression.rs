@@ -8,14 +8,14 @@
 //! posterior for γ; `X_scale` defaults to an intercept. Every model is fitted
 //! by AdamW on the local-reparameterization ELBO.
 
-use crate::engine::candle_core::{DType, Tensor};
-use crate::engine::candle_nn::{AdamW, Optimizer, VarBuilder, VarMap};
 use crate::engine::sgvb::{
     samples_local_reparam_loss, BlackBoxLikelihood, GaussianLikelihood, GaussianPrior,
     GaussianRegressionSgvb, LocalReparamModel, NegativeBinomialLikelihood, PoissonLikelihood,
-    RegressionSgvb, SgvbParams, SusieVar, VariationalDistribution, VariationalOutput,
+    RegressionSgvb, SusieVar, VariationalDistribution, VariationalOutput,
 };
 use anyhow::{ensure, Result};
+use candle_core::{DType, Tensor};
+use candle_nn::{AdamW, Optimizer, VarBuilder, VarMap};
 use log::info;
 
 /// Likelihood of the response.
@@ -98,7 +98,7 @@ where
         output_names: Option<&[Box<str>]>,
     ) -> Result<()> {
         self.variational
-            .to_melted_parquet(path, (feature_names, None), (output_names, None))
+            .to_melted_parquet(path, feature_names, output_names)
     }
 }
 
@@ -124,15 +124,15 @@ fn train(
     likelihood: &dyn BlackBoxLikelihood,
     optimizer: &mut AdamW,
     num_iterations: usize,
-    config: &SgvbParams,
+    num_mc_samples: usize,
 ) -> Result<()> {
     info!("Training for {num_iterations} iterations");
     for i in 0..num_iterations {
         let samples = models
             .iter()
-            .map(|m| m.forward(config.num_samples))
+            .map(|m| m.forward(num_mc_samples))
             .collect::<candle_core::Result<Vec<_>>>()?;
-        let loss = samples_local_reparam_loss(&samples, likelihood, config.kl_weight)?;
+        let loss = samples_local_reparam_loss(&samples, likelihood)?;
         optimizer.backward_step(&loss)?;
         if i % 50 == 0 || i + 1 == num_iterations {
             let loss: f32 = loss.to_scalar()?;
@@ -161,7 +161,6 @@ pub fn fit_regression(
 
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, x.device());
-    let config = SgvbParams::new(params.num_mc_samples);
 
     let mean: Box<dyn CoefPosterior> = match params.coef_prior {
         CoefPrior::Gaussian => {
@@ -171,7 +170,6 @@ pub fn fit_regression(
                 x,
                 k,
                 GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-                config.clone(),
             )?)
         }
         CoefPrior::Susie { num_components } => {
@@ -182,7 +180,6 @@ pub fn fit_regression(
                 susie,
                 x,
                 GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-                config.clone(),
             )?)
         }
     };
@@ -202,7 +199,6 @@ pub fn fit_regression(
                 x_scale,
                 k,
                 GaussianPrior::new(vb.pp(format!("prior_{name}")), 1.0)?,
-                config.clone(),
             )?;
             Some(ScaleFit {
                 name,
@@ -215,7 +211,7 @@ pub fn fit_regression(
     let likelihood: Box<dyn BlackBoxLikelihood> = match params.likelihood {
         Likelihood::Gaussian => Box::new(GaussianLikelihood::new(y)),
         Likelihood::Poisson => Box::new(PoissonLikelihood::new(y)),
-        Likelihood::Negbin => Box::new(NegativeBinomialLikelihood::new(y)),
+        Likelihood::Negbin => Box::new(NegativeBinomialLikelihood::new(y)?),
     };
     let mut models = vec![mean.as_ref()];
     models.extend(scale.as_ref().map(|s| s.model.as_ref()));
@@ -226,7 +222,7 @@ pub fn fit_regression(
         likelihood.as_ref(),
         &mut optimizer,
         params.num_iterations,
-        &config,
+        params.num_mc_samples,
     )?;
     Ok(RegressionFit { mean, scale })
 }
@@ -234,7 +230,7 @@ pub fn fit_regression(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::candle_core::Device;
+    use candle_core::Device;
     use rand::prelude::*;
     use rand_distr::{Normal, Poisson, StandardNormal};
 

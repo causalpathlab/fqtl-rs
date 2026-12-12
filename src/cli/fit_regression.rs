@@ -1,6 +1,6 @@
 use anyhow::Result;
+use candle_core::{DType, Device, Tensor};
 use clap::{Args, ValueEnum};
-use fqtl_rs::engine::candle_core::{DType, Device, Tensor};
 use fqtl_rs::io::tensor::IoOps;
 use log::info;
 use serde::Serialize;

@@ -1,30 +1,18 @@
 use candle_core::{Result, Tensor};
 
-/// Black-box likelihood trait.
-/// The likelihood function is treated as a black box - no gradients flow through it.
+/// log p(y | η₁, η₂, …), evaluated on sampled linear predictors.
 pub trait BlackBoxLikelihood {
-    /// Evaluate log p(y|η) - NO gradients through this
-    ///
-    /// # Arguments
-    /// * `etas` - Slice of linear predictor tensors, each shape (S, n, k) for S samples
-    ///
-    /// # Returns
-    /// Log-likelihood values, shape (S,) summed over observations, or (S, n) per observation
+    /// `etas`, each (S, n, k) for S draws, give the log-likelihood of each
+    /// draw summed over the data, (S,).
     fn log_likelihood(&self, etas: &[&Tensor]) -> Result<Tensor>;
 }
 
-/// Variational distribution trait for local reparameterization.
+/// A variational family q(θ) of (p, k) coefficients.
 pub trait VariationalDistribution {
-    /// Get the variational mean μ.
-    ///
-    /// # Returns
-    /// Mean tensor, shape (p, k)
+    /// The mean of θ under q, (p, k)
     fn mean(&self) -> Result<Tensor>;
 
-    /// Get the variational variance σ².
-    ///
-    /// # Returns
-    /// Variance tensor, shape (p, k)
+    /// The variance of θ under q, (p, k)
     fn var(&self) -> Result<Tensor>;
 
     /// The moments of η = Xθ for the design `x` (n, p), whose elementwise
@@ -47,37 +35,22 @@ pub struct LocalReparamMoments {
     pub kl: Tensor,
 }
 
-/// Prior distribution trait.
-pub trait Prior {
-    /// Compute log p(θ) under the prior.
-    ///
-    /// # Arguments
-    /// * `theta` - Parameter samples, shape (S, p, k)
-    ///
-    /// # Returns
-    /// Log prior probability, shape (S,) summed over parameter dimensions
-    fn log_prob(&self, theta: &Tensor) -> Result<Tensor>;
-}
-
-/// Trait for priors that support analytical KL divergence from a Gaussian q.
-///
-/// Used by the local reparameterization trick to avoid sampling in p-space.
+/// A prior with a closed-form KL from a Gaussian.
 pub trait AnalyticalKL {
     /// KL(N(mean, var) || prior) of each element, the shape of `mean` and `var`
     /// (the variational mean and variance), over which the prior broadcasts.
     fn kl_elements(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor>;
 }
 
-/// Trait for models that support local reparameterization sampling.
+/// A model whose linear predictor is drawn by the local reparameterization
+/// trick.
 pub trait LocalReparamModel {
-    /// Sample η in n-space using the local reparameterization trick.
+    /// `num_samples` draws of η and KL(q || prior).
     fn forward(&self, num_samples: usize) -> Result<LocalReparamSample>;
 }
 
-/// Sample output from local reparameterization (sampling in n-space, not p-space).
+/// Draws of η, (S, n, k), and KL(q || prior), a scalar.
 pub struct LocalReparamSample {
-    /// Linear predictor samples, shape (S, n, k) — sampled in n-space
     pub eta: Tensor,
-    /// Analytical KL divergence, scalar
     pub kl: Tensor,
 }
