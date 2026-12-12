@@ -148,8 +148,8 @@ pub fn fit_regression(
     };
 
     let likelihood: Box<dyn BlackBoxLikelihood> = match params.likelihood {
-        Likelihood::Gaussian => Box::new(GaussianLikelihood::new(y)),
-        Likelihood::Poisson => Box::new(PoissonLikelihood::new(y)),
+        Likelihood::Gaussian => Box::new(GaussianLikelihood::new(y)?),
+        Likelihood::Poisson => Box::new(PoissonLikelihood::new(y)?),
         Likelihood::Negbin => Box::new(NegativeBinomialLikelihood::new(y)?),
     };
     let mut models = vec![&mean];
