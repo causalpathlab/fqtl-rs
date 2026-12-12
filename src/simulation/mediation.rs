@@ -1,12 +1,18 @@
+//! Mediation: SNP → gene expression → phenotype, with confounders, collider
+//! genes and unobserved mediators. Expression is Gaussian here; each gene's
+//! expression is its genetic, confounder and noise terms, each standardized
+//! and scaled to its share.
+
 use anyhow::Result;
 use log::info;
 use nalgebra::{DMatrix, DVector};
 use rand::seq::SliceRandom;
-use rand::SeedableRng;
+use rand::{RngExt, SeedableRng};
 use rand_distr::{Distribution, Normal};
 use rayon::prelude::*;
 
-use crate::genomics::annotations::GeneAnnotations;
+use crate::genomics::annotations::{Gene, GeneAnnotations, GeneId};
+use crate::genomics::coordinates::Strand;
 
 // ── Gene role classification ────────────────────────────────────────────────
 
@@ -189,31 +195,16 @@ pub fn sample_mediation_effects(
     Ok(effects)
 }
 
-// ── Confounder mixing vector ────────────────────────────────────────────────
-
-/// Sample the confounder mixing vector γ_y for the phenotype Y.
-///
-/// This must be generated BEFORE gene expressions so that collider genes
-/// can correlate their confounder mixing with γ_y.
-pub fn sample_confounder_mixing_y(num_confounders: usize, seed: u64) -> Vec<f32> {
-    if num_confounders == 0 {
-        return Vec::new();
-    }
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = Normal::new(0.0f32, (1.0 / num_confounders as f32).sqrt()).unwrap();
-    (0..num_confounders)
-        .map(|_| normal.sample(&mut rng))
-        .collect()
-}
-
 // ── Gene expression generation ──────────────────────────────────────────────
 
 /// Parameters for generating gene expressions.
 pub struct ExpressionParams<'a> {
     pub genotypes: &'a DMatrix<f32>,
     pub effects: &'a [MediationGeneEffects],
-    pub confounders: &'a DMatrix<f32>,
-    pub gamma_y: &'a [f32],
+    /// Standardized confounders, individuals × L.
+    pub confounders: &'a DMatrix<f64>,
+    /// The phenotype's confounder weights (length L).
+    pub gamma_y: &'a [f64],
     pub h2_eqtl: f32,
     pub h2_conf_m: f32,
     pub collider_correlation: f32,
@@ -283,26 +274,21 @@ pub fn generate_gene_expressions(params: &ExpressionParams) -> Result<Vec<DVecto
 
             let mut conf_component = DVector::zeros(n);
             if has_confounder {
-                let scale = (1.0 / l as f32).sqrt();
-
-                let gamma_m: Vec<f32> = if eff.is_collider() && !gamma_y.is_empty() {
+                let scale = (1.0 / l as f64).sqrt();
+                let rho = rho as f64;
+                let mut draw = || normal.sample(&mut rng) as f64 * scale;
+                let gamma_m: Vec<f64> = if eff.is_collider() && !gamma_y.is_empty() {
                     // Collider: γ_m_g = ρ·γ_y + √(1-ρ²)·γ_random
                     let complement = (1.0 - rho * rho).max(0.0).sqrt();
                     gamma_y
                         .iter()
-                        .map(|&gy| rho * gy + complement * normal.sample(&mut rng) * scale)
+                        .map(|&gy| rho * gy + complement * draw())
                         .collect()
                 } else {
                     // Mediator: independent γ_m_g
-                    (0..l).map(|_| normal.sample(&mut rng) * scale).collect()
+                    (0..l).map(|_| draw()).collect()
                 };
-
-                for (j, &gm) in gamma_m.iter().enumerate() {
-                    let col = confounders.column(j);
-                    for i in 0..n {
-                        conf_component[i] += col[i] * gm;
-                    }
-                }
+                conf_component = (confounders * DVector::from_vec(gamma_m)).map(|v| v as f32);
                 conf_component = standardize_dvector(&conf_component);
                 conf_component *= h2_conf_m.sqrt();
             }
@@ -326,115 +312,24 @@ pub fn generate_gene_expressions(params: &ExpressionParams) -> Result<Vec<DVecto
     Ok(expressions)
 }
 
-// ── Phenotype generation ────────────────────────────────────────────────────
+// ── Mediated phenotype term ─────────────────────────────────────────────────
 
-/// Parameters for generating the mediated phenotype.
-pub struct PhenotypeParams<'a> {
-    pub expressions: &'a [DVector<f32>],
-    pub effects: &'a [MediationGeneEffects],
-    pub genotypes: &'a DMatrix<f32>,
-    pub confounders: &'a DMatrix<f32>,
-    pub gamma_y: &'a [f32],
-    pub h2_mediated: f32,
-    pub h2_direct: f32,
-    pub h2_conf_y: f32,
-    pub seed: u64,
-}
-
-/// Generate the complex trait Y from mediated effects.
-///
-/// Y = √h²_med · std(Σ_{causal g} β_g M_g) + √h²_direct · std(X·δ)
-///   + √h²_conf_y · std(C·γ_y) + √noise · std(ε_y)
-///
-/// Takes `gamma_y` explicitly (the same vector used to correlate collider genes).
-pub fn generate_mediated_phenotype(params: &PhenotypeParams) -> Result<DVector<f32>> {
-    let expressions = params.expressions;
-    let effects = params.effects;
-    let genotypes = params.genotypes;
-    let confounders = params.confounders;
-    let gamma_y = params.gamma_y;
-    let h2_mediated = params.h2_mediated;
-    let h2_direct = params.h2_direct;
-    let h2_conf_y = params.h2_conf_y;
-    let seed = params.seed;
-    let n = expressions.first().map_or(genotypes.nrows(), |e| e.len());
-
-    let total_pve = h2_mediated + h2_direct + h2_conf_y;
-    if total_pve > 1.0 + 1e-6 {
-        anyhow::bail!(
-            "h2_mediated ({}) + h2_direct ({}) + h2_conf_y ({}) cannot exceed 1.0",
-            h2_mediated,
-            h2_direct,
-            h2_conf_y,
-        );
-    }
-    let pve_noise = (1.0 - total_pve).max(0.0);
-
-    info!(
-        "Generating mediated phenotype: h2_med={:.3}, h2_direct={:.3}, h2_conf_y={:.3}, noise={:.3}",
-        h2_mediated, h2_direct, h2_conf_y, pve_noise,
-    );
-
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = Normal::new(0.0f32, 1.0).unwrap();
-
-    // Mediated component: Σ_{causal g} β_g M_g
-    let mut mediated = DVector::zeros(n);
-    let mut n_causal = 0usize;
-    for (eff, expr) in effects.iter().zip(expressions.iter()) {
+/// The mediated term of the phenotype, before scaling: `Σ_g β_g M_g` over the
+/// mediator genes.
+pub fn mediated_values(
+    effects: &[MediationGeneEffects],
+    expressions: &[DVector<f32>],
+    n: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0; n];
+    for (eff, expr) in effects.iter().zip(expressions) {
         if eff.is_mediator() {
-            for i in 0..n {
-                mediated[i] += eff.beta * expr[i];
-            }
-            n_causal += 1;
-        }
-    }
-    info!("Mediated component sums over {} causal genes", n_causal);
-
-    let mut med_std = standardize_dvector(&mediated);
-    med_std *= h2_mediated.sqrt();
-
-    // Direct genetic component (horizontal pleiotropy)
-    let mut direct_std = DVector::zeros(n);
-    if h2_direct > 0.0 {
-        let m = genotypes.ncols();
-        let poly_normal = Normal::new(0.0f32, (1.0 / m as f32).sqrt()).unwrap();
-        let mut direct = DVector::zeros(n);
-        for j in 0..m {
-            let beta_j = poly_normal.sample(&mut rng);
-            let col = genotypes.column(j);
-            for i in 0..n {
-                direct[i] += col[i] * beta_j;
+            for (o, &m) in out.iter_mut().zip(expr.iter()) {
+                *o += eff.beta as f64 * m as f64;
             }
         }
-        direct_std = standardize_dvector(&direct);
-        direct_std *= h2_direct.sqrt();
     }
-
-    // Confounder component: C · γ_y (using the SAME γ_y shared with collider genes)
-    let l = confounders.ncols();
-    let mut conf_component = DVector::zeros(n);
-    if h2_conf_y > 0.0 && l > 0 && !gamma_y.is_empty() {
-        for (j, &gy) in gamma_y.iter().enumerate() {
-            let col = confounders.column(j);
-            for i in 0..n {
-                conf_component[i] += col[i] * gy;
-            }
-        }
-        conf_component = standardize_dvector(&conf_component);
-        conf_component *= h2_conf_y.sqrt();
-    }
-
-    // Noise
-    let noise_raw: Vec<f32> = (0..n).map(|_| normal.sample(&mut rng)).collect();
-    let mut noise = DVector::from_vec(noise_raw);
-    noise = standardize_dvector(&noise);
-    noise *= pve_noise.sqrt();
-
-    let y = med_std + direct_std + conf_component + noise;
-
-    info!("Generated phenotype vector: length {}", y.len());
-    Ok(y)
+    out
 }
 
 // ── Winner's curse support ──────────────────────────────────────────────────
@@ -456,17 +351,6 @@ pub fn split_discovery_replication(
     (discovery, replication)
 }
 
-/// Extract rows from a matrix for a subset of individuals.
-pub fn subset_rows(mat: &DMatrix<f32>, indices: &[usize]) -> DMatrix<f32> {
-    crate::linalg::dmatrix::subset_rows(mat, indices.iter().copied())
-        .expect("subset_rows: index out of bounds")
-}
-
-/// Extract elements from a DVector for a subset of individuals.
-pub fn subset_dvector(v: &DVector<f32>, indices: &[usize]) -> DVector<f32> {
-    DVector::from_vec(indices.iter().map(|&i| v[i]).collect())
-}
-
 // ── Utilities ───────────────────────────────────────────────────────────────
 
 /// Standardize a DVector to mean 0, variance 1 ([`crate::stats::standardize`];
@@ -477,16 +361,54 @@ pub fn standardize_dvector(v: &DVector<f32>) -> DVector<f32> {
     out
 }
 
+// ── Simulated genes ─────────────────────────────────────────────────────────
+
+/// Simulate gene annotations for testing (random positions in region)
+pub fn simulate_gene_annotations(
+    num_genes: usize,
+    chromosome: &str,
+    region_start: u64,
+    region_end: u64,
+    cis_window: u64,
+    seed: u64,
+) -> GeneAnnotations {
+    info!(
+        "Simulating {} gene annotations on {}:{}-{}",
+        num_genes, chromosome, region_start, region_end
+    );
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let mut genes = Vec::new();
+
+    for g in 0..num_genes {
+        let tss = rng.random_range(region_start..region_end);
+        let strand = if rng.random_bool(0.5) {
+            Strand::Forward
+        } else {
+            Strand::Backward
+        };
+
+        genes.push(Gene {
+            gene_id: GeneId::Ensembl(Box::from(format!("ENSG{:011}", g))),
+            gene_name: Some(Box::from(format!("Gene{}", g))),
+            chromosome: Box::from(chromosome),
+            tss,
+            strand,
+        });
+    }
+
+    GeneAnnotations { genes, cis_window }
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::linalg::traits::SampleOps;
-    use crate::simulation::{
-        generate_confounder_matrix, simulate_gene_annotations, ConfounderParams,
-    };
+    use crate::simulation::confounders::{sample_confounders, sample_mixing};
     use nalgebra::DMatrix;
+    use rand::rngs::StdRng;
 
     fn make_test_data() -> (DMatrix<f32>, GeneAnnotations, Vec<u64>, Vec<Box<str>>) {
         let n = 500;
@@ -505,30 +427,27 @@ mod tests {
         (x, genes, positions, chromosomes)
     }
 
-    fn make_confounders(n: usize) -> DMatrix<f32> {
-        generate_confounder_matrix(
-            n,
-            &ConfounderParams {
-                num_confounders: 5,
-                num_hidden_factors: 3,
-                pve_confounders: 0.1,
-            },
-            100,
-        )
-        .unwrap()
+    fn make_confounders(n: usize) -> DMatrix<f64> {
+        sample_confounders(n, 5, 3, &mut StdRng::seed_from_u64(100))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn mixing_y(l: usize) -> Vec<f64> {
+        sample_mixing(l, 1, &mut StdRng::seed_from_u64(150))
+            .column(0)
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// `counts`: eQTLs per gene, mediators, observed mediators, colliders.
     fn sample_effects(
         genes: &GeneAnnotations,
         positions: &[u64],
         chromosomes: &[Box<str>],
-        n_eqtl: usize,
-        n_causal: usize,
-        n_obs: usize,
-        n_collider: usize,
+        counts: [usize; 4],
         seed: u64,
     ) -> Vec<MediationGeneEffects> {
+        let [n_eqtl, n_causal, n_obs, n_collider] = counts;
         sample_mediation_effects(&MediationEffectParams {
             genes,
             snp_positions: positions,
@@ -545,7 +464,7 @@ mod tests {
     #[test]
     fn test_sample_mediation_effects() {
         let (_, genes, positions, chromosomes) = make_test_data();
-        let effects = sample_effects(&genes, &positions, &chromosomes, 3, 5, 3, 2, 42);
+        let effects = sample_effects(&genes, &positions, &chromosomes, [3, 5, 3, 2], 42);
 
         assert_eq!(effects.len(), 20);
 
@@ -577,9 +496,9 @@ mod tests {
     #[test]
     fn test_gene_expression_variance() {
         let (x, genes, positions, chromosomes) = make_test_data();
-        let effects = sample_effects(&genes, &positions, &chromosomes, 3, 5, 5, 2, 42);
+        let effects = sample_effects(&genes, &positions, &chromosomes, [3, 5, 5, 2], 42);
         let confounders = make_confounders(x.nrows());
-        let gamma_y = sample_confounder_mixing_y(confounders.ncols(), 150);
+        let gamma_y = mixing_y(confounders.ncols());
 
         let expressions = generate_gene_expressions(&ExpressionParams {
             genotypes: &x,
@@ -600,57 +519,15 @@ mod tests {
     }
 
     #[test]
-    fn test_mediated_phenotype_variance() {
-        let (x, genes, positions, chromosomes) = make_test_data();
-        let effects = sample_effects(&genes, &positions, &chromosomes, 3, 5, 5, 0, 42);
-        let confounders = make_confounders(x.nrows());
-        let gamma_y = sample_confounder_mixing_y(confounders.ncols(), 150);
-
-        let expressions = generate_gene_expressions(&ExpressionParams {
-            genotypes: &x,
-            effects: &effects,
-            confounders: &confounders,
-            gamma_y: &gamma_y,
-            h2_eqtl: 0.3,
-            h2_conf_m: 0.1,
-            collider_correlation: 0.0,
-            seed: 200,
-        })
-        .unwrap();
-
-        let y = generate_mediated_phenotype(&PhenotypeParams {
-            expressions: &expressions,
-            effects: &effects,
-            genotypes: &x,
-            confounders: &confounders,
-            gamma_y: &gamma_y,
-            h2_mediated: 0.2,
-            h2_direct: 0.0,
-            h2_conf_y: 0.1,
-            seed: 300,
-        })
-        .unwrap();
-
-        assert_eq!(y.len(), x.nrows());
-
-        let var = y.dot(&y) / y.len() as f32;
-        assert!(
-            (var - 1.0).abs() < 0.3,
-            "Phenotype variance should be ~1.0, got {}",
-            var,
-        );
-    }
-
-    #[test]
     fn test_collider_gene_confounder_correlation() {
         // Collider genes should have M_g confounder component correlated with Y's
         let (x, genes, positions, chromosomes) = make_test_data();
         let n = x.nrows();
 
         // 5 causal, 5 collider, 10 null
-        let effects = sample_effects(&genes, &positions, &chromosomes, 3, 5, 5, 5, 42);
+        let effects = sample_effects(&genes, &positions, &chromosomes, [3, 5, 5, 5], 42);
         let confounders = make_confounders(n);
-        let gamma_y = sample_confounder_mixing_y(confounders.ncols(), 150);
+        let gamma_y = mixing_y(confounders.ncols());
 
         let rho = 0.9;
         let expressions = generate_gene_expressions(&ExpressionParams {
@@ -667,16 +544,8 @@ mod tests {
 
         // With h2_eqtl=0 and h2_conf_m=1.0, expression IS the confounder component.
         // Compute C·γ_y for comparison
-        let l = confounders.ncols();
-        let mut c_gamma_y = DVector::zeros(n);
-        #[allow(clippy::needless_range_loop)]
-        for j in 0..l {
-            let col = confounders.column(j);
-            for i in 0..n {
-                c_gamma_y[i] += col[i] * gamma_y[j];
-            }
-        }
-        let c_gamma_y = standardize_dvector(&c_gamma_y);
+        let c_gamma_y = &confounders * DVector::from_column_slice(&gamma_y);
+        let c_gamma_y = standardize_dvector(&c_gamma_y.map(|v| v as f32));
 
         // Correlation between M_collider and C·γ_y should be high (~ρ)
         let collider_corrs: Vec<f32> = effects
@@ -725,8 +594,8 @@ mod tests {
     #[test]
     fn test_deterministic_seed() {
         let (_, genes, positions, chromosomes) = make_test_data();
-        let e1 = sample_effects(&genes, &positions, &chromosomes, 3, 5, 3, 2, 42);
-        let e2 = sample_effects(&genes, &positions, &chromosomes, 3, 5, 3, 2, 42);
+        let e1 = sample_effects(&genes, &positions, &chromosomes, [3, 5, 3, 2], 42);
+        let e2 = sample_effects(&genes, &positions, &chromosomes, [3, 5, 3, 2], 42);
 
         for (a, b) in e1.iter().zip(e2.iter()) {
             assert_eq!(a.eqtl_snp_indices, b.eqtl_snp_indices);
@@ -740,7 +609,7 @@ mod tests {
     #[test]
     fn test_pve_constraint_expression() {
         let (x, genes, positions, chromosomes) = make_test_data();
-        let effects = sample_effects(&genes, &positions, &chromosomes, 3, 5, 5, 0, 42);
+        let effects = sample_effects(&genes, &positions, &chromosomes, [3, 5, 5, 0], 42);
         let c = DMatrix::zeros(x.nrows(), 0);
 
         let result = generate_gene_expressions(&ExpressionParams {
@@ -757,36 +626,6 @@ mod tests {
     }
 
     #[test]
-    fn test_pve_constraint_phenotype() {
-        let n = 100;
-        let expr = vec![DVector::zeros(n)];
-        let effects = vec![MediationGeneEffects {
-            gene_idx: 0,
-            eqtl_snp_indices: vec![],
-            alpha: vec![],
-            beta: 1.0,
-            role: GeneRole::Mediator,
-            is_observed: true,
-            num_cis_snps: 0,
-        }];
-        let x = DMatrix::<f32>::zeros(n, 10);
-        let c = DMatrix::zeros(n, 0);
-
-        let result = generate_mediated_phenotype(&PhenotypeParams {
-            expressions: &expr,
-            effects: &effects,
-            genotypes: &x,
-            confounders: &c,
-            gamma_y: &[],
-            h2_mediated: 0.5,
-            h2_direct: 0.3,
-            h2_conf_y: 0.5,
-            seed: 42,
-        });
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn test_split_discovery_replication() {
         let (disc, rep) = split_discovery_replication(100, 60, 42);
         assert_eq!(disc.len(), 60);
@@ -797,5 +636,53 @@ mod tests {
         for &r in &rep {
             assert!(!disc_set.contains(&r));
         }
+    }
+
+    #[test]
+    fn mediated_values_sum_mediators_only() {
+        let eff = |beta, role| MediationGeneEffects {
+            gene_idx: 0,
+            eqtl_snp_indices: vec![],
+            alpha: vec![],
+            beta,
+            role,
+            is_observed: true,
+            num_cis_snps: 0,
+        };
+        let effects = [eff(2.0, GeneRole::Mediator), eff(0.0, GeneRole::Collider)];
+        let expr = [
+            DVector::from_vec(vec![1.0f32, 2.0]),
+            DVector::from_vec(vec![5.0f32, 5.0]),
+        ];
+        assert_eq!(mediated_values(&effects, &expr, 2), vec![2.0, 4.0]);
+    }
+
+    #[test]
+    fn test_simulate_genes() {
+        let genes = simulate_gene_annotations(100, "22", 20_000_000, 30_000_000, 1_000_000, 42);
+
+        assert_eq!(genes.genes.len(), 100);
+        assert_eq!(genes.cis_window, 1_000_000);
+
+        // Check genes are in region
+        for gene in &genes.genes {
+            assert_eq!(gene.chromosome.as_ref(), "22");
+            assert!(gene.tss >= 20_000_000);
+            assert!(gene.tss <= 30_000_000);
+            // Check gene ID format
+            matches!(gene.gene_id, GeneId::Ensembl(_));
+        }
+    }
+
+    #[test]
+    fn test_cis_region() {
+        let mut genes = simulate_gene_annotations(1, "22", 25_000_000, 25_000_001, 1_000_000, 42);
+        // Force TSS to exactly 25M
+        genes.genes[0].tss = 25_000_000;
+
+        let (start, end) = genes.cis_region(0);
+
+        assert_eq!(start, 24_000_000);
+        assert_eq!(end, 26_000_000);
     }
 }

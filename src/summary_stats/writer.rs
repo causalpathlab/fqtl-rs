@@ -26,15 +26,18 @@ pub struct SumstatWriter {
     positions: Vec<u64>,
     allele1: Vec<Box<str>>,
     allele2: Vec<Box<str>>,
+    trait_names: Vec<Box<str>>,
     num_individuals: usize,
 }
 
 impl SumstatWriter {
-    pub fn new(params: &SnpWriterParams) -> Result<Self> {
+    /// A writer whose `trait` column names each record's trait by
+    /// `trait_names[trait_idx]`.
+    pub fn new(params: &SnpWriterParams, trait_names: &[Box<str>]) -> Result<Self> {
         let mut writer = open_bgzf_writer(params.path)?;
         writeln!(
             writer,
-            "#chr\tstart\tend\tsnp_id\ta1\ta2\ttrait_idx\tn\tbeta\tse\tz\tpvalue"
+            "#chr\tstart\tend\tsnp_id\ta1\ta2\ttrait\tn\tbeta\tse\tz\tpvalue"
         )?;
 
         Ok(Self {
@@ -44,6 +47,7 @@ impl SumstatWriter {
             positions: params.positions.to_vec(),
             allele1: params.allele1.to_vec(),
             allele2: params.allele2.to_vec(),
+            trait_names: trait_names.to_vec(),
             num_individuals: params.num_individuals,
         })
     }
@@ -60,7 +64,7 @@ impl SumstatWriter {
                 self.snp_ids[rec.snp_idx],
                 self.allele1[rec.snp_idx],
                 self.allele2[rec.snp_idx],
-                rec.trait_idx,
+                self.trait_names[rec.trait_idx],
                 self.num_individuals,
                 rec.beta,
                 rec.se,

@@ -50,16 +50,16 @@ fn ancestry_pcs_as_covariates_equal_fit_nattos_pc_bed() {
     let d = Dir::new();
     let p = |f: &str| d.p(f);
     ok(&[
-        "sim-natto",
+        "sim",
         "-o",
         &p("sim"),
         "--num-individuals",
         "200",
         "--num-snps",
         "20",
-        "--block-size",
+        "--block-snps",
         "10",
-        "--num-causal",
+        "--num-causal-blocks",
         "2",
         "--num-background-snps",
         "100",
@@ -78,7 +78,7 @@ fn ancestry_pcs_as_covariates_equal_fit_nattos_pc_bed() {
     let header = text(&p("anc.pcs.tsv.gz"));
     assert!(header.starts_with("iid\tPC1\tPC2\tPC3\n"), "{header}");
 
-    let (bed, pheno) = (p("sim"), p("sim.pheno.tsv"));
+    let (bed, pheno) = (p("sim"), p("sim.pheno.tsv.gz"));
     let fit = |out: &str, extra: &[&str]| {
         let mut args = vec![
             "fit-natto",
@@ -94,7 +94,7 @@ fn ancestry_pcs_as_covariates_equal_fit_nattos_pc_bed() {
         args.extend_from_slice(extra);
         ok(&args);
     };
-    let covar = p("sim.covar.tsv");
+    let covar = p("sim.covar.tsv.gz");
     fit(
         &p("bed"),
         &[

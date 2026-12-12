@@ -1,8 +1,8 @@
 //! Simulation: does prs-susie recover true causal SNPs from summary statistics?
 //!
-//! Uses the same simulation infrastructure as `sim-sumstat`:
+//! Uses the simulator's effect sampler (`fqtl sim`):
 //! 1. Generate X with block-LD structure
-//! 2. Sample causal effects via `sample_cell_type_genetic_effects`
+//! 2. Sample shared causal effects in one block via `simulation::effects`
 //! 3. Compose phenotype, compute z-scores = X'y / sqrt(n)
 //! 4. Ridge PRS: yhat = U inv(D+λI) V' z
 //! 5. SuSiE fine-mapping: yhat ~ X * beta
@@ -13,7 +13,9 @@
 use anyhow::Result;
 use candle_core::Device;
 use fqtl_rs::linalg::traits::{ConvertMatOps, MatOps, SampleOps};
-use fqtl_rs::simulation::sample_cell_type_genetic_effects;
+use fqtl_rs::simulation::effects::{
+    sample_effect_sizes, sample_sites, CausalParams, EffectMode, EffectSizes,
+};
 use fqtl_rs::summary_stats::polygenic_score::{
     compute_all_polygenic_scores_ridge, compute_block_polygenic_scores_ridge,
 };
@@ -25,7 +27,38 @@ use rand::prelude::*;
 use rand_distr::Normal;
 use rustc_hash::FxHashSet as HashSet;
 
-/// Generate X (n × p) with block-LD structure (same pattern as sim_sumstat).
+/// Shared causal variants of one block: their indices within the block and
+/// their effects (traits × variants), from the simulator's effect sampler.
+struct SharedEffects {
+    shared_causal_indices: Vec<usize>,
+    shared_effect_sizes: DMatrix<f32>,
+}
+
+fn sample_shared_effects(
+    block: &LdBlock,
+    t: usize,
+    num_shared: usize,
+    seed: u64,
+) -> Result<SharedEffects> {
+    let prm = CausalParams {
+        num_traits: t,
+        num_causal_blocks: 1,
+        num_shared_causal: num_shared,
+        num_independent_causal: 0,
+        num_genetic_factors: 0,
+        effect_sizes: EffectSizes::Normal,
+        modes: vec![EffectMode::Additive],
+    };
+    let mut rng = StdRng::seed_from_u64(seed);
+    let sites = sample_sites(std::slice::from_ref(block), &prm, &mut rng)?;
+    let b = sample_effect_sizes(&sites, &prm, &mut rng)?;
+    Ok(SharedEffects {
+        shared_causal_indices: sites.iter().map(|s| s.snp - block.snp_start).collect(),
+        shared_effect_sizes: b.transpose().map(|v| v as f32),
+    })
+}
+
+/// Generate X (n × p) with block-LD structure.
 fn generate_x_with_ld(n: usize, p: usize, block_size: usize, rng: &mut StdRng) -> DMatrix<f32> {
     let normal = Normal::new(0.0f32, 1.0).unwrap();
     let mut x = DMatrix::zeros(n, p);
@@ -79,7 +112,6 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
     let t = 1; // single trait for clarity
     let block_size = 20;
     let num_shared_causal = 2;
-    let num_independent_causal = 0;
     let h2 = 0.4f32;
 
     let mut rng = StdRng::seed_from_u64(42);
@@ -91,15 +123,8 @@ fn test_prs_susie_recovers_causal_snps() -> Result<()> {
     let causal_block = &blocks[causal_block_idx];
     let block_m = causal_block.num_snps();
 
-    // Sample causal effects using sim-sumstat's infrastructure
-    let effects = sample_cell_type_genetic_effects(
-        block_m,
-        t,
-        num_shared_causal,
-        num_independent_causal,
-        h2,
-        42,
-    )?;
+    // Sample causal effects with the simulator's effect sampler
+    let effects = sample_shared_effects(causal_block, t, num_shared_causal, 42)?;
 
     println!("\n{:=<60}", "");
     println!(
@@ -295,7 +320,7 @@ fn test_prs_susie_n_less_than_p() -> Result<()> {
     let causal_block = &blocks[causal_block_idx];
     let block_m = causal_block.num_snps();
 
-    let effects = sample_cell_type_genetic_effects(block_m, t, num_shared_causal, 0, h2, 77)?;
+    let effects = sample_shared_effects(causal_block, t, num_shared_causal, 77)?;
 
     println!("\n{:=<60}", "");
     println!("  n < p test (n={}, p={}, T={}, h²={})", n, p, t, h2,);
@@ -393,8 +418,7 @@ fn test_prs_susie_with_polygenic_background() -> Result<()> {
     let causal_block = &blocks[causal_block_idx];
     let block_m = causal_block.num_snps();
 
-    let effects =
-        sample_cell_type_genetic_effects(block_m, t, num_shared_causal, 0, h2_sparse, 123)?;
+    let effects = sample_shared_effects(causal_block, t, num_shared_causal, 123)?;
 
     println!("\n{:=<60}", "");
     println!(

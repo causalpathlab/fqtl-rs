@@ -84,8 +84,8 @@ impl Setup {
         };
         let p = |f: &str| setup.p(f);
         let sim = common::fqtl()
-            .args(["sim-natto", "-o", &p("sim"), "--num-individuals", "400"])
-            .args(["--num-snps", "80", "--block-size", "20", "--seed", "3"])
+            .args(["sim", "-o", &p("sim"), "--num-individuals", "400"])
+            .args(["--num-snps", "80", "--block-snps", "20", "--seed", "3"])
             .output()
             .unwrap();
         assert!(sim.status.success(), "{sim:?}");
@@ -141,8 +141,8 @@ impl Setup {
     /// A fit's flags, its paths relative to the data folder (the server's).
     fn fit_flags(&self, output: &str) -> Value {
         json!({"bed-prefix": "sim", "ld-blocks": "blocks.bed",
-               "chromosome": "1", "pheno": "sim.pheno.tsv",
-               "covar": "sim.covar.tsv", "output": output})
+               "chromosome": "1", "pheno": "sim.pheno.tsv.gz",
+               "covar": "sim.covar.tsv.gz", "output": output})
     }
 }
 
@@ -228,7 +228,7 @@ fn a_task_over_time_is_stopped(setup: &Setup, executor: &str) {
     let (server, mut client) = setup.server();
     let submitted = client.tool(
         "cluster_submit",
-        json!({"command": "sim-geno", "executor": executor, "name": format!("{executor}-slow"),
+        json!({"command": "sim", "executor": executor, "name": format!("{executor}-slow"),
                "flags": common::slow_flags(),
                "tasks": [{"output": p(&format!("{executor}-slow/a"))}],
                "time_mins": 0.02}),
@@ -281,7 +281,7 @@ fn cancel_stops_the_run_and_nothing_else() {
     let p = |f: &str| setup.p(f);
     let (server, mut client) = setup.server();
     let slow = |name: &str, executor: &str| {
-        json!({"command": "sim-geno", "executor": executor, "name": name,
+        json!({"command": "sim", "executor": executor, "name": name,
                "flags": common::slow_flags(),
                "tasks": [{"output": p(&format!("{name}/a"))}, {"output": p(&format!("{name}/b"))}],
                "max_running": 1})

@@ -22,7 +22,7 @@ const INVALID_PARAMS: i64 = -32602;
 
 const INSTRUCTIONS: &str = "\
 fqtl fine-maps QTLs: NATTO (fit-natto) and SuSiE (fit-susie on individual-level data, \
-fit-susie-rss on summary statistics), with simulators (sim-*) to make test data.
+fit-susie-rss on summary statistics), with a simulator (sim, with presets) to make test data.
 
 - `commands` lists the subcommands; `commands {command}` gives one command's flags \
 (name, help, default, choices).
@@ -41,7 +41,7 @@ mem_gb and time_mins per task. `cluster_status` reports the tasks by state and w
 ones failed; `cluster_resubmit` reruns the unfinished ones (with more time or memory if \
 they ran out); `cluster_cancel` stops the run. `results {output}` reads the merged output.
 
-A typical sequence: sim-natto (or your own data) -> impute (missing calls from LD, \
+A typical sequence: sim (or your own data) -> impute (missing calls from LD, \
 optional) -> pcs (ancestry or expression PCs, given to the fits as --covar) and ld-svd (LD \
 bases, given to fit-susie-rss as --ld-svd) -> fit-natto / fit-susie / fit-susie-rss -> \
 job_wait -> results. Jobs of `run` end when this server ends; cluster runs do not.";

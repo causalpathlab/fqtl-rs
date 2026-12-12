@@ -9,7 +9,4 @@ pub mod impute;
 pub mod ld_svd;
 pub mod merge;
 pub mod pcs;
-pub mod sim_geno;
-pub mod sim_mediation;
-pub mod sim_natto;
-pub mod sim_sumstat;
+pub mod sim;

@@ -23,10 +23,17 @@ cargo build --release --features cuda    # Linux + CUDA
 
 ### Simulation
 
-- **`sim-geno`** — Wright-Fisher forward simulation of genotypes → PLINK BED
-- **`sim-sumstat`** — multi-trait GWAS summary statistics with LD structure
-- **`sim-mediation`** — SNP → expression → phenotype with confounders
-- **`sim-natto`** — 0/1/2 dosages with ancestry confounding, LD and non-additive effects
+- **`sim`** — one simulator built from shared parts: genotypes (admixed dosages in independent
+  LD blocks, a Wright–Fisher simulation, or a PLINK BED with `--bed-prefix`), sparse causal
+  effects on one or more traits (additive, dominant or recessive; `--num-genetic-factors` for
+  correlated traits), dense polygenic effects, ancestry and low-rank confounders, noise
+  (Gaussian, t3, skewed or variance QTLs), and SNP → expression → phenotype mediation
+  (`--mediation`). Each term is scaled to its share of the phenotype variance on the sample.
+  `--preset natto|susie|mediation` sets the defaults of each kind of benchmark, and any flag
+  given overrides them (`fqtl sim --help` lists them).
+  It writes the genotypes, `{out}.pheno.tsv.gz`, `{out}.covar.tsv.gz`,
+  `{out}.ground_truth.tsv.gz` and the LD blocks; `--sumstat` adds GWAS summary statistics and
+  LD scores, and `--mediation` the expression, gene and eQTL tables
 
 ### Covariates
 

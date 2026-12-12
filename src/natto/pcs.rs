@@ -128,27 +128,35 @@ mod tests {
         z[(2, 1)] = f64::NAN;
         assert!(compute_pcs(&z, 2).is_err());
     }
-    use crate::simulation::dosage_confounded::{simulate_dosage_confounded, DosageSimParams};
+    use crate::simulation::genotypes::{simulate_admixture, AdmixtureParams};
 
     #[test]
     fn pcs_track_ancestry() {
-        let sim = simulate_dosage_confounded(&DosageSimParams {
-            num_individuals: 1000,
-            num_snps: 20,
-            num_causal: 1,
-            num_background_snps: 1000,
-            fst: 0.15,
-            ..Default::default()
-        })
+        let sim = simulate_admixture(
+            &AdmixtureParams {
+                num_individuals: 1000,
+                num_snps: 20,
+                num_background_snps: 1000,
+                fst: 0.15,
+                ..Default::default()
+            },
+            &[],
+            42,
+        )
         .unwrap();
-        let pcs = compute_genotype_pcs(&sim.background, 2).unwrap();
+        let pcs = compute_genotype_pcs(
+            &sim.background.as_ref().unwrap().genotypes.map(f64::from),
+            2,
+        )
+        .unwrap();
         // regress each ancestry column on the 2 PCs: high R^2
         let x = {
             let mut x = DMatrix::from_element(pcs.nrows(), 3, 1.0);
             x.view_mut((0, 1), (pcs.nrows(), 2)).copy_from(&pcs);
             x
         };
-        for c in sim.covar.column_iter() {
+        let q = &sim.ancestry.proportions;
+        for c in q.columns(0, q.ncols() - 1).column_iter() {
             let y = c.clone_owned();
             let beta = (x.tr_mul(&x)).lu().solve(&x.tr_mul(&y)).unwrap();
             let r = &y - &x * beta;

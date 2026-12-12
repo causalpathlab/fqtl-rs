@@ -10,10 +10,7 @@ use cli::impute::ImputeArgs;
 use cli::ld_svd::LdSvdArgs;
 use cli::merge::MergeArgs;
 use cli::pcs::PcsArgs;
-use cli::sim_geno::*;
-use cli::sim_mediation::*;
-use cli::sim_natto::*;
-use cli::sim_sumstat::*;
+use cli::sim::SimArgs;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -60,14 +57,8 @@ struct Cli {
 #[derive(Subcommand, Serialize)]
 #[serde(tag = "command", content = "args", rename_all = "kebab-case")]
 enum Commands {
-    /// Simulate genotype data via Wright-Fisher forward simulation → PLINK BED
-    SimGeno(SimGenoArgs),
-    /// Simulate multi-trait GWAS summary statistics with LD blocks and confounders
-    SimSumstat(SimSumstatArgs),
-    /// Simulate mediation analysis data: SNP → Expression → Phenotype with confounders
-    SimMediation(SimMediationArgs),
-    /// Simulate 0/1/2 dosages with ancestry confounding, LD and non-additive effects (for natto)
-    SimNatto(SimNattoArgs),
+    /// Simulate genotypes, traits and their ground truth (presets for NATTO, SuSiE and mediation benchmarks)
+    Sim(Box<SimArgs>),
     /// Principal components as a covariate table: ancestry PCs of a BED (--loco: per chromosome) or expression PCs
     Pcs(PcsArgs),
     /// Each LD block's eigen basis of a reference panel, cached for fit-susie-rss --ld-svd
@@ -102,10 +93,7 @@ impl Commands {
     /// files.
     fn output(&self) -> Option<String> {
         Some(match self {
-            Commands::SimGeno(a) => a.output.to_string(),
-            Commands::SimSumstat(a) => a.output.to_string(),
-            Commands::SimMediation(a) => a.output.to_string(),
-            Commands::SimNatto(a) => a.output.to_string(),
+            Commands::Sim(a) => a.run.output.to_string(),
             Commands::Pcs(a) => a.run.output.to_string(),
             Commands::LdSvd(a) => a.shard.output(&a.run.output),
             Commands::Impute(a) => a.run.output.to_string(),
@@ -121,10 +109,7 @@ impl Commands {
     /// Run the command; returns its summary for the parameters file.
     fn run(&self) -> Result<serde_json::Value> {
         match self {
-            Commands::SimGeno(a) => sim_geno(a),
-            Commands::SimSumstat(a) => sim_sumstat(a),
-            Commands::SimMediation(a) => sim_mediation(a),
-            Commands::SimNatto(a) => sim_natto(a),
+            Commands::Sim(a) => cli::sim::run(a),
             Commands::Pcs(a) => cli::pcs::run(a),
             Commands::LdSvd(a) => cli::ld_svd::run(a),
             Commands::Impute(a) => cli::impute::run(a),
