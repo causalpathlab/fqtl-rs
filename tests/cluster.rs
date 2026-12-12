@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 /// Runs each array's elements one after another in the background, once the
 /// arrays it depends on have ended; lists them for squeue as they go, and
-/// its options in sbatch.log.
+/// its options in sbatch.log. Each element runs in its own process group,
+/// which a cancel signals, as Slurm signals every process of a job; so does
+/// the end of the test, so that no element outlives it.
 const SBATCH: &str = r#"#!/bin/sh
 state="$STUB_SLURM"
 dep=""
@@ -36,11 +38,21 @@ while [ "$i" -le "$last" ]; do echo "${id}_$i PD" >> "$state/$id.queue"; i=$((i 
     while [ ! -e "$state/$d.end" ]; do sleep 0.1; done
   done
   i=0
-  while [ "$i" -le "$last" ] && [ ! -e "$state/$id.cancel" ]; do
+  while [ "$i" -le "$last" ] && [ -d "$state" ] && [ ! -e "$state/$id.cancel" ]; do
     sed -i "s/^${id}_$i PD\$/${id}_$i R/" "$state/$id.queue"
-    SLURM_ARRAY_JOB_ID=$id SLURM_ARRAY_TASK_ID=$i sh "$script" &
-    echo $! > "$state/$id.pid"
-    wait $!
+    SLURM_ARRAY_JOB_ID=$id SLURM_ARRAY_TASK_ID=$i setsid sh "$script" &
+    pid=$!
+    # a cancel, or the end of the test, signals the element until it has
+    # ended, however early it came: before setsid there is only the pid
+    (
+      while kill -0 "$pid" 2>/dev/null; do
+        if [ -e "$state/$id.cancel" ] || [ ! -d "$state" ]; then
+          { kill -- "-$pid" || kill "$pid"; } 2>/dev/null
+        fi
+        sleep 0.1
+      done
+    ) &
+    wait "$pid"
     sed -i "/^${id}_$i /d" "$state/$id.queue"
     i=$((i + 1))
   done
@@ -56,7 +68,6 @@ const SCANCEL: &str = r#"#!/bin/sh
 for id in "$@"; do
   echo "$id" >> "$STUB_SLURM/scancel.log"
   touch "$STUB_SLURM/$id.cancel"
-  [ -e "$STUB_SLURM/$id.pid" ] && kill "$(cat "$STUB_SLURM/$id.pid")" 2>/dev/null
 done
 exit 0
 "#;
