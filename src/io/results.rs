@@ -364,7 +364,7 @@ const NOT_IN_RUN_KEY: [&str; 3] = ["output", "shard", "jobs"];
 pub const CHROMOSOME_PLACEHOLDER: &str = "{chr}";
 
 /// A key naming what a run computes: a hash of the command, this version,
-/// its arguments (but for [`NOT_IN_RUN_KEY`]) and the size and modification
+/// its arguments (but for `NOT_IN_RUN_KEY`) and the size and modification
 /// time of each input file they name. A string argument names an input file
 /// if it is a file, or a PLINK prefix with `.bed`, `.bim` or `.fam` files,
 /// once [`CHROMOSOME_PLACEHOLDER`] is replaced by the `chromosome` argument.

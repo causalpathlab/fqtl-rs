@@ -79,19 +79,19 @@ struct EffectMoments {
     alpha: Tensor,
     /// σ² of each effect size
     var: Tensor,
-    /// E[θ_l] = α μ
+    /// E\[θ_l\] = α μ
     first: Tensor,
-    /// E[θ_l²] = α (σ² + μ²)
+    /// E\[θ_l²\] = α (σ² + μ²)
     second: Tensor,
 }
 
 impl VariationalDistribution for SusieVar {
-    /// E[θ] = Σ_l α_l μ_l
+    /// E\[θ\] = Σ_l α_l μ_l
     fn mean(&self) -> Result<Tensor> {
         self.effect_moments()?.first.sum(0)
     }
 
-    /// The effects are independent, so Var[θ] = Σ_l [α_l (σ_l² + μ_l²) − (α_l μ_l)²].
+    /// The effects are independent, so Var\[θ\] = Σ_l [α_l (σ_l² + μ_l²) − (α_l μ_l)²].
     fn var(&self) -> Result<Tensor> {
         let m = self.effect_moments()?;
         (m.second - m.first.sqr()?)?

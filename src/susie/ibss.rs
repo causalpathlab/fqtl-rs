@@ -119,7 +119,7 @@ impl IbssResult {
             .collect()
     }
 
-    /// Posterior mean of beta: E[β] = Σ_l (α_l ⊙ μ_l), shape (p,).
+    /// Posterior mean of beta: E\[β\] = Σ_l (α_l ⊙ μ_l), shape (p,).
     pub fn beta_mean(&self) -> Vec<f64> {
         let p = self.pip.len();
         let mut beta = vec![0.0; p];

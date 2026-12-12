@@ -40,7 +40,7 @@ pub struct LdSvdBlockInfo {
     pub bp_start: u64,
     pub bp_end: u64,
     pub num_snps: usize,
-    /// [`compute_variant_key`] of the block's variants.
+    /// `compute_variant_key` of the block's variants.
     pub key: String,
 }
 
@@ -48,7 +48,7 @@ pub struct LdSvdBlockInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LdSvdInfo {
     pub num_individuals: usize,
-    /// [`compute_individual_key`] of the reference individuals.
+    /// `compute_individual_key` of the reference individuals.
     pub individuals_key: String,
     /// The rank of the SVDs: [`effective_rank`].
     pub rank: usize,

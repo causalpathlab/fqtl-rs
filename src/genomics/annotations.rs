@@ -2,8 +2,8 @@
 
 use crate::genomics::coordinates::{chr_eq, Strand};
 use crate::io::text::read_lines_of_words_delim;
-use anyhow::Result;
-use log::info;
+use anyhow::{ensure, Result};
+use log::{info, warn};
 use rayon::prelude::*;
 
 /// Gene annotation simplified for eQTL and cis-regulatory analysis.
@@ -67,12 +67,10 @@ pub fn parse_ensembl_id(ensembl_name: &str) -> Option<&str> {
 /// read gff records including multiple annotations per gene
 pub fn read_gff_records(file_path: &str) -> anyhow::Result<Vec<GffRecord>> {
     let lines_of_words = read_lines_of_words_delim(file_path, &['\t'], -1)?.lines;
-
-    Ok(lines_of_words
-        .into_iter()
-        .par_bridge()
-        .filter_map(parse_gff)
-        .collect::<Vec<_>>())
+    // in file order, so duplicates resolve the same way on every run
+    let rows: Vec<Option<GffRecord>> = lines_of_words.into_par_iter().map(parse_gff).collect();
+    let records: Vec<GffRecord> = rows.into_iter().flatten().collect();
+    Ok(records)
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Clone)]
@@ -262,8 +260,13 @@ pub fn parse_gff(words: Vec<Box<str>>) -> Option<GffRecord> {
 
     let seqname = words[0].clone();
     let feature_type: FeatureType = words[2].as_ref().into();
-    let start = words[3].parse::<i64>().unwrap_or(0);
-    let stop = words[4].parse::<i64>().unwrap_or(0);
+    let (Ok(start), Ok(stop)) = (words[3].parse::<i64>(), words[4].parse::<i64>()) else {
+        warn!(
+            "skipping a GFF row with bad coordinates: {}",
+            words.join("\t")
+        );
+        return None;
+    };
     let strand = match words[6].as_ref() {
         "+" => Strand::Forward, // "+"
         _ => Strand::Backward,  // "-" other than "+"
@@ -402,10 +405,6 @@ pub fn read_gtf(
     Ok(GeneAnnotations { genes, cis_window })
 }
 
-/// Load gene annotations from a BED file.
-///
-/// Expected columns: `chr start end gene_id [gene_name [strand]]`.
-/// TSS is inferred from start/end based on strand (default: Forward -> start).
 /// Gene annotations from a BED file (a path ending in `.bed` or `.bed.gz`;
 /// the region bounds are not applied) or else a GTF/GFF file.
 pub fn read_gene_annotations(
@@ -428,6 +427,11 @@ pub fn read_gene_annotations(
     }
 }
 
+/// Gene annotations from a BED file with columns
+/// `chr start end gene_id [gene_name [strand]]` (0-based, half-open). The TSS
+/// is the gene's first base on its strand, 1-based like `.bim` positions
+/// (forward strand when none is given). Lines starting with `#`, `track` or
+/// `browser`, and a first line whose coordinates are not numbers, are headers.
 pub fn read_bed_annotations(
     bed_path: &str,
     chromosome_filter: Option<&str>,
@@ -440,10 +444,19 @@ pub fn read_bed_annotations(
     let mut genes = Vec::new();
     let mut seen_genes = rustc_hash::FxHashSet::default();
 
-    for words in &parsed.lines {
-        if words.len() < 4 {
+    for (line, words) in parsed.lines.iter().enumerate() {
+        let header = |w: &str| w.starts_with('#') || w == "track" || w == "browser";
+        if words.len() < 4 || header(&words[0]) {
             continue;
         }
+        let (Ok(start), Ok(end)) = (words[1].parse::<u64>(), words[2].parse::<u64>()) else {
+            ensure!(
+                line == 0,
+                "{bed_path}, line {}: start and end must be numbers",
+                line + 1
+            );
+            continue;
+        };
 
         let chr = &words[0];
 
@@ -454,8 +467,6 @@ pub fn read_bed_annotations(
             }
         }
 
-        let start: u64 = words[1].parse().unwrap_or(0);
-        let end: u64 = words[2].parse().unwrap_or(0);
         let gene_id_str = &words[3];
 
         // Skip duplicates
@@ -475,7 +486,8 @@ pub fn read_bed_annotations(
             Strand::Forward
         };
 
-        let tss = strand.tss(start, end);
+        // BED starts are 0-based; its ends are 1-based inclusive
+        let tss = strand.tss(start + 1, end);
 
         genes.push(Gene {
             gene_id: GeneId::Ensembl(gene_id_str.clone()),
@@ -494,6 +506,30 @@ pub fn read_bed_annotations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bed(text: &str) -> Result<GeneAnnotations> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("genes.bed");
+        std::fs::write(&path, text).unwrap();
+        read_bed_annotations(path.to_str().unwrap(), None, 1000)
+    }
+
+    #[test]
+    fn bed_genes_have_1_based_tss_and_a_header_is_skipped() {
+        let genes = bed("chrom\tstart\tend\tname\n1\t99\t200\tA\tA\t+\n1\t99\t200\tB\tB\t-\n")
+            .unwrap()
+            .genes;
+        assert_eq!(genes.len(), 2);
+        // 0-based start 99 is base 100; the end 200 is the last base
+        assert_eq!((genes[0].tss, genes[1].tss), (100, 200));
+        let genes = bed("track name=x\n#comment\n1\t0\t10\tA\n").unwrap().genes;
+        assert_eq!(genes[0].tss, 1);
+    }
+
+    #[test]
+    fn a_bed_row_with_bad_coordinates_is_an_error() {
+        assert!(bed("1\t0\t10\tA\n1\tx\t10\tB\n").is_err());
+    }
 
     #[test]
     fn a_cis_window_saturates_and_keeps_to_the_genes_chromosome() {

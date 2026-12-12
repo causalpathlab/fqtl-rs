@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
@@ -35,7 +35,7 @@ fn encode_genotype(val: f32) -> u8 {
 
 fn write_bed(prefix: &str, geno: &GenotypeMatrix) -> Result<()> {
     let path = format!("{}.bed", prefix);
-    let mut w = BufWriter::new(File::create(&path)?);
+    let mut w = BufWriter::new(File::create(&path).with_context(|| format!("creating {path}"))?);
     w.write_all(&BED_MAGIC)?;
 
     let n = geno.num_individuals();
@@ -58,7 +58,7 @@ fn write_bed(prefix: &str, geno: &GenotypeMatrix) -> Result<()> {
 
 fn write_bim(prefix: &str, geno: &GenotypeMatrix) -> Result<()> {
     let path = format!("{}.bim", prefix);
-    let mut w = BufWriter::new(File::create(&path)?);
+    let mut w = BufWriter::new(File::create(&path).with_context(|| format!("creating {path}"))?);
 
     for j in 0..geno.num_snps() {
         writeln!(
@@ -78,7 +78,7 @@ fn write_bim(prefix: &str, geno: &GenotypeMatrix) -> Result<()> {
 
 fn write_fam(prefix: &str, geno: &GenotypeMatrix) -> Result<()> {
     let path = format!("{}.fam", prefix);
-    let mut w = BufWriter::new(File::create(&path)?);
+    let mut w = BufWriter::new(File::create(&path).with_context(|| format!("creating {path}"))?);
 
     for iid in &geno.individual_ids {
         writeln!(w, "{}\t{}\t0\t0\t0\t-9", iid, iid)?;

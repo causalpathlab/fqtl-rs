@@ -51,11 +51,7 @@ impl<const N: usize> From<&[char; N]> for Delimiter {
     }
 }
 
-///
-/// Read every line of the input_file into memory
-///
-/// * `input_file` - file name--either gzipped or not
-///
+/// Read every line of `input_file_path` (gzipped or not) into memory.
 pub fn read_lines(input_file_path: &str) -> anyhow::Result<Vec<Box<str>>> {
     let buf: Box<dyn BufRead> = open_buf_reader(input_file_path)?;
     let mut lines = vec![];
@@ -75,6 +71,7 @@ pub struct ReadLinesResult<T: Send> {
 ///
 /// * `input_file` - file name--either gzipped or not
 /// * `hdr_line` - location of a header line (-1 = no header line)
+/// * `parse_header_fn` - function to split the header line into names
 /// * `parse_fn` - function to parse each line into the desired type
 ///
 pub fn read_lines_of_words_generic<T>(
@@ -180,13 +177,6 @@ pub fn read_lines_of_words(
     read_lines_of_words_generic(input_file, hdr_line, parse_fn, |line| Ok(parse_fn(line)))
 }
 
-///
-/// Specialized function to read lines and parse them into a vector of words.
-///
-/// * `input_file` - file name--either gzipped or not
-/// * `delim` - delimiter
-/// * `hdr_line` - location of a header line (-1 = no header line)
-///
 /// Trim a field and strip one pair of symmetric quotes.
 ///
 /// Only a field quoted at BOTH ends is a quoted field. Trimming either end
@@ -205,6 +195,11 @@ pub fn unquote_field(x: &str) -> &str {
     t
 }
 
+/// Read lines and split them into words by `delim`.
+///
+/// * `input_file` - file name, gzipped or not
+/// * `delim` - delimiter
+/// * `hdr_line` - location of a header line (-1 = no header line)
 pub fn read_lines_of_words_delim(
     input_file: &str,
     delim: impl Into<Delimiter>,
@@ -280,10 +275,6 @@ pub fn open_buf_reader(input_file: &str) -> anyhow::Result<Box<dyn BufRead>> {
         }
     }
 }
-
-////////////////////////////////////
-// First-line inspection of a table //
-////////////////////////////////////
 
 ///
 /// Open a file for writing, and return a buffered writer

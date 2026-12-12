@@ -1,7 +1,7 @@
 use crate::io::genotype::GenotypeMatrix;
 use crate::linalg::masked::{center_scale_observed, fill_missing_with_means};
 use crate::linalg::traits::{MatOps, RandomizedAlgs};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::info;
 use nalgebra::DMatrix;
 use rand::seq::index::sample;
@@ -209,11 +209,13 @@ pub fn read_ld_blocks(
         }
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() < 3 {
-            anyhow::bail!("LD block file must have at least 3 columns (chr, start, end)");
+            anyhow::bail!("{path}: an LD block line needs 3 columns (chr, start, end): {line}");
         }
         let chr = Box::from(fields[0]);
-        let start: u64 = fields[1].parse()?;
-        let end: u64 = fields[2].parse()?;
+        let coordinate = |f: &str| {
+            (f.parse::<u64>()).with_context(|| format!("{path}: bad coordinate in line: {line}"))
+        };
+        let (start, end) = (coordinate(fields[1])?, coordinate(fields[2])?);
         regions.push((chr, start, end));
     }
 

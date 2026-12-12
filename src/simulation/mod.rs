@@ -189,7 +189,7 @@ pub struct Simulation {
     pub causal: Vec<CausalEffect>,
     /// Variance-QTL variants (none unless [`NoiseModel::VarianceQtl`]).
     pub vqtl: Vec<usize>,
-    /// Background variants for ancestry PCs ([`Admixed::background`]);
+    /// Background variants for ancestry PCs ([`genotypes::Admixed::background`]);
     /// admixed genotypes only.
     pub background: Option<GenotypeMatrix>,
     /// `Σ_j β_j β_j'` over the causal variants, traits × traits.
@@ -216,7 +216,7 @@ impl Simulation {
 
 /// Random streams, one per part.
 /// The parts that draw random numbers, each from its own stream
-/// ([`stream`]), so changing one part leaves the others' draws alone.
+/// ([`mod@stream`]), so changing one part leaves the others' draws alone.
 pub mod stream {
     pub const SITES: u64 = 1;
     pub const GENOTYPES: u64 = 2;
@@ -232,7 +232,7 @@ pub mod stream {
     pub const OBSERVATION: u64 = 12;
 }
 
-/// The random stream of `part` (one of [`stream`]'s) under `seed`.
+/// The random stream of `part` (one of [`mod@stream`]'s) under `seed`.
 pub fn stream(seed: u64, part: u64) -> StdRng {
     StdRng::seed_from_u64(mix_seed(seed, part))
 }

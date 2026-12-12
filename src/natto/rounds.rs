@@ -763,10 +763,14 @@ impl Ctx<'_> {
         KernelRidge::fit_predict(&features, rows, sh.base.folds(), &self.out.y_all)
     }
 
-    /// Single-effect selection from the Wald z-scores of a round.
+    /// Single-effect selection from the Wald z-scores of a round. A variant
+    /// without a usable cut (no finite se) has no estimate and gets no weight.
     fn select(&self, stats: &RoundStats, prior: &[f64]) -> Effect {
         let sh = self.shared;
-        let alpha = softmax_alpha(&stats.z_wald, prior);
+        let prior: Vec<f64> = (prior.iter().zip(&stats.se))
+            .map(|(&p, s)| if s.is_finite() { p } else { 0.0 })
+            .collect();
+        let alpha = softmax_alpha(&stats.z_wald, &prior);
         let cs = credible_set(&alpha, sh.params.coverage);
         let (theta, se) = (stats.theta.clone(), stats.se.clone());
         let pred = Prediction::new(sh, &alpha, &theta);

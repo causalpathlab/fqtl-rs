@@ -7,8 +7,8 @@
 use anyhow::{bail, ensure, Context, Result};
 use log::info;
 use nalgebra::DMatrix;
-use rayon::iter::ParallelBridge;
 use rayon::iter::ParallelIterator;
+use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -88,11 +88,18 @@ fn set_up_two_bits_to_value(count_a1: bool, missing_value: f32) -> [f32; 4] {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn check_and_precompute_iid_index(
-    in_iid_count: usize,
-    iid_index: &[isize],
-) -> Result<(Vec<usize>, Vec<u8>, u64, u64)> {
+/// Where each requested individual's two bits sit within a variant's bytes.
+struct IidLayout {
+    /// Byte of each requested individual, counted from `start`.
+    byte: Vec<usize>,
+    /// Bit shift of each requested individual within its byte.
+    shift: Vec<u8>,
+    /// First byte read, and the number of bytes read, per variant.
+    start: u64,
+    len: u64,
+}
+
+fn check_and_precompute_iid_index(in_iid_count: usize, iid_index: &[isize]) -> Result<IidLayout> {
     let lower_iid_count = -(in_iid_count as isize);
     let upper_iid_count: isize = (in_iid_count as isize) - 1;
 
@@ -126,31 +133,26 @@ fn check_and_precompute_iid_index(
         }
     }
 
-    Ok((
-        i_div_4_less_start_array,
-        i_mod_4_times_2_array,
-        i_div_4_start,
-        i_div_4_len,
-    ))
+    Ok(IidLayout {
+        byte: i_div_4_less_start_array,
+        shift: i_mod_4_times_2_array,
+        start: i_div_4_start,
+        len: i_div_4_len,
+    })
 }
 
-/// Core genotype reader — adapted from bed-reader's `internal_read_no_alloc`.
-///
-/// Writes into a column-major f32 slice (nalgebra DMatrix layout).
-/// `out_data` has shape `out_iid_count × out_sid_count` in column-major order.
-#[allow(clippy::too_many_arguments)]
-fn internal_read_no_alloc(
+/// Core genotype reader, adapted from bed-reader's `internal_read_no_alloc`:
+/// A1 allele counts of the individuals `iid_index` at the variants
+/// `sid_index` (negative indices count from the end), NaN where missing, as
+/// an `iid_index.len() × sid_index.len()` matrix.
+fn internal_read(
     mut buf_reader: BufReader<File>,
     path: &Path,
     in_iid_count: usize,
     in_sid_count: usize,
-    is_a1_counted: bool,
     iid_index: &[isize],
     sid_index: &[isize],
-    missing_value: f32,
-    out_data: &mut [f32],
-    out_iid_count: usize,
-) -> Result<()> {
+) -> Result<DMatrix<f32>> {
     let in_iid_count_div4_u64 = try_div_4(in_iid_count, in_sid_count)?;
     let file_len = buf_reader.get_ref().metadata()?.len();
     let file_len2 = in_iid_count_div4_u64 * (in_sid_count as u64) + CB_HEADER_U64;
@@ -163,10 +165,8 @@ fn internal_read_no_alloc(
         );
     }
 
-    let (i_div_4_less_start_array, i_mod_4_times_2_array, i_div_4_start, i_div_4_len) =
-        check_and_precompute_iid_index(in_iid_count, iid_index)?;
-
-    let from_two_bits_to_value = set_up_two_bits_to_value(is_a1_counted, missing_value);
+    let layout = check_and_precompute_iid_index(in_iid_count, iid_index)?;
+    let from_two_bits_to_value = set_up_two_bits_to_value(true, f32::NAN);
     let lower_sid_count = -(in_sid_count as isize);
     let upper_sid_count: isize = (in_sid_count as isize) - 1;
 
@@ -181,30 +181,27 @@ fn internal_read_no_alloc(
             bail!("sid index {} out of range", in_sid_i_signed);
         };
 
-        let mut bytes_vector: Vec<u8> = vec![0; i_div_4_len as usize];
-        let pos: u64 = in_sid_i * in_iid_count_div4_u64 + i_div_4_start + CB_HEADER_U64;
+        let mut bytes_vector: Vec<u8> = vec![0; layout.len as usize];
+        let pos: u64 = in_sid_i * in_iid_count_div4_u64 + layout.start + CB_HEADER_U64;
         buf_reader.seek(SeekFrom::Start(pos))?;
         buf_reader.read_exact(&mut bytes_vector)?;
         snp_bytes.push(bytes_vector);
     }
 
     // Phase 2: Parallel decode — each column is independent (mirrors bed-reader's par_bridge)
-    let out_iid_len = iid_index.len();
-    out_data
-        .chunks_exact_mut(out_iid_count)
-        .zip(snp_bytes.iter())
-        .par_bridge()
-        .for_each(|(col, bytes_vector)| {
-            for out_iid_i in 0..out_iid_len {
-                let i_div_4_less_start = i_div_4_less_start_array[out_iid_i];
-                let i_mod_4_times_2 = i_mod_4_times_2_array[out_iid_i];
-                let genotype_byte: u8 =
-                    (bytes_vector[i_div_4_less_start] >> i_mod_4_times_2) & 0x03;
-                col[out_iid_i] = from_two_bits_to_value[genotype_byte as usize];
-            }
-        });
-
-    Ok(())
+    let out_iid_count = iid_index.len();
+    let mut out = DMatrix::<f32>::zeros(out_iid_count, sid_index.len());
+    if out_iid_count > 0 {
+        (out.as_mut_slice().par_chunks_exact_mut(out_iid_count))
+            .zip(&snp_bytes)
+            .for_each(|(col, bytes_vector)| {
+                for (i, v) in col.iter_mut().enumerate() {
+                    let genotype_byte = (bytes_vector[layout.byte[i]] >> layout.shift[i]) & 0x03;
+                    *v = from_two_bits_to_value[genotype_byte as usize];
+                }
+            });
+    }
+    Ok(out)
 }
 
 /////////////////////////////////////////////////////////////////////
@@ -350,26 +347,14 @@ impl PlinkBed {
             None => (0..self.sid_count as isize).collect(),
         };
 
-        let out_iid_count = iid_index.len();
-        let out_sid_count = sid_index.len();
-
-        // nalgebra DMatrix is column-major; we write directly into its data buffer
-        let mut out_data = vec![0.0f32; out_iid_count * out_sid_count];
-
-        internal_read_no_alloc(
+        internal_read(
             buf_reader,
             &self.bed_path,
             self.iid_count,
             self.sid_count,
-            true, // count_a1
             &iid_index,
             &sid_index,
-            f32::NAN,
-            &mut out_data,
-            out_iid_count,
-        )?;
-
-        Ok(DMatrix::from_vec(out_iid_count, out_sid_count, out_data))
+        )
     }
 }
 

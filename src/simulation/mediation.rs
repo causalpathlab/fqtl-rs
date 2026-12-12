@@ -353,7 +353,7 @@ pub fn split_discovery_replication(
 
 // ── Utilities ───────────────────────────────────────────────────────────────
 
-/// Standardize a DVector to mean 0, variance 1 ([`crate::stats::standardize`];
+/// Standardize a DVector to mean 0, variance 1 ([`crate::stats::standardize()`];
 /// a near-constant input becomes zeros).
 pub fn standardize_dvector(v: &DVector<f32>) -> DVector<f32> {
     let mut out = v.clone();
@@ -572,12 +572,6 @@ mod tests {
         let mean_collider_corr =
             collider_corrs.iter().sum::<f32>() / collider_corrs.len().max(1) as f32;
         let mean_null_corr = null_corrs.iter().sum::<f32>() / null_corrs.len().max(1) as f32;
-
-        eprintln!(
-            "Mean |corr| with C·γ_y: collider={:.3}, null={:.3}",
-            mean_collider_corr.abs(),
-            mean_null_corr.abs(),
-        );
 
         assert!(
             mean_collider_corr.abs() > 0.5,

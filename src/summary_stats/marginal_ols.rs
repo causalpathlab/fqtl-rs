@@ -105,7 +105,8 @@ pub fn compute_block_sumstats(
 
             // Two-sided p-value from Student's t
             let pvalue = if z.is_finite() {
-                2.0 * (1.0 - t_dist.cdf(z.abs() as f64))
+                // the upper tail directly: 1 − cdf rounds to 0 past |t| ≈ 8
+                2.0 * t_dist.sf(z.abs() as f64)
             } else {
                 1.0
             };
@@ -205,6 +206,8 @@ mod tests {
         // First SNP should have large |z|
         let z_first = records[0].z.abs();
         assert!(z_first > 5.0, "Causal SNP z-score too small: {}", z_first);
+        // far past |t| ≈ 8, the p-value stays positive (no 1 − cdf underflow)
+        assert!(records[0].pvalue > 0.0, "p-value {}", records[0].pvalue);
 
         // SNP index should have correct offset
         assert_eq!(records[0].snp_idx, 100);
