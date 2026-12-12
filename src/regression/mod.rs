@@ -8,15 +8,14 @@
 //! posterior for γ; `X_scale` defaults to an intercept. Every model is fitted
 //! by AdamW on the local-reparameterization ELBO.
 
-use crate::engine::sgvb::{
-    samples_local_reparam_loss, BlackBoxLikelihood, GaussianLikelihood, GaussianPrior,
-    GaussianRegressionSgvb, LocalReparamModel, NegativeBinomialLikelihood, PoissonLikelihood,
-    RegressionSgvb, SusieVar, VariationalDistribution, VariationalOutput,
-};
+mod sgvb;
+
 use anyhow::{ensure, Result};
 use candle_core::{DType, Tensor};
 use candle_nn::{AdamW, Optimizer, VarBuilder, VarMap};
 use log::info;
+pub use sgvb::RegressionSgvb;
+use sgvb::{BlackBoxLikelihood, GaussianLikelihood, NegativeBinomialLikelihood, PoissonLikelihood};
 
 /// Likelihood of the response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,65 +61,26 @@ pub struct RegressionParams {
     pub num_mc_samples: usize,
 }
 
-/// A fitted linear model's coefficients (features × outputs).
-pub trait CoefPosterior: LocalReparamModel {
-    /// Posterior mean of the coefficients.
-    fn coef_mean(&self) -> Result<Tensor>;
-
-    /// Posterior SD of the coefficients.
-    fn coef_sd(&self) -> Result<Tensor>;
-
-    /// Write the posterior as a melted parquet table.
-    fn write_parquet(
-        &self,
-        path: &str,
-        feature_names: Option<&[Box<str>]>,
-        output_names: Option<&[Box<str>]>,
-    ) -> Result<()>;
-}
-
-impl<V> CoefPosterior for RegressionSgvb<V, GaussianPrior>
-where
-    V: VariationalDistribution + VariationalOutput,
-{
-    fn coef_mean(&self) -> Result<Tensor> {
-        Ok(RegressionSgvb::coef_mean(self)?)
-    }
-
-    fn coef_sd(&self) -> Result<Tensor> {
-        Ok(self.coef_var()?.sqrt()?)
-    }
-
-    fn write_parquet(
-        &self,
-        path: &str,
-        feature_names: Option<&[Box<str>]>,
-        output_names: Option<&[Box<str>]>,
-    ) -> Result<()> {
-        self.variational
-            .to_melted_parquet(path, feature_names, output_names)
-    }
-}
-
 /// The scale's model, by its name: `var` (Gaussian) or `disp` (negative
 /// binomial).
 pub struct ScaleFit {
     pub name: &'static str,
-    pub model: Box<dyn CoefPosterior>,
+    pub model: RegressionSgvb,
 }
 
 /// A fitted regression.
 pub struct RegressionFit {
     /// The model of the mean (`X β`).
-    pub mean: Box<dyn CoefPosterior>,
+    pub mean: RegressionSgvb,
     /// The model of the scale (`X_scale γ`); None for Poisson.
     pub scale: Option<ScaleFit>,
 }
 
-/// `num_iterations` AdamW steps on the negative ELBO of `models`, logging
-/// every 50th.
+/// `num_iterations` AdamW steps on the negative ELBO of `models`, one per
+/// linear predictor of the likelihood, logging every 50th: KL(q || prior)
+/// of every model less E_q[log p(y | η₁, η₂, …)], averaged over the draws.
 fn train(
-    models: &[&dyn CoefPosterior],
+    models: &[&RegressionSgvb],
     likelihood: &dyn BlackBoxLikelihood,
     optimizer: &mut AdamW,
     num_iterations: usize,
@@ -128,11 +88,14 @@ fn train(
 ) -> Result<()> {
     info!("Training for {num_iterations} iterations");
     for i in 0..num_iterations {
-        let samples = models
+        let (etas, kls): (Vec<_>, Vec<_>) = models
             .iter()
             .map(|m| m.forward(num_mc_samples))
-            .collect::<candle_core::Result<Vec<_>>>()?;
-        let loss = samples_local_reparam_loss(&samples, likelihood)?;
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        let llik = likelihood.log_likelihood(&etas.iter().collect::<Vec<_>>())?;
+        let loss = (Tensor::stack(&kls, 0)?.sum_all()? - llik.mean(0)?)?;
         optimizer.backward_step(&loss)?;
         if i % 50 == 0 || i + 1 == num_iterations {
             let loss: f32 = loss.to_scalar()?;
@@ -162,48 +125,24 @@ pub fn fit_regression(
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, x.device());
 
-    let mean: Box<dyn CoefPosterior> = match params.coef_prior {
-        CoefPrior::Gaussian => {
-            info!("Mean module: {p} features");
-            Box::new(GaussianRegressionSgvb::new(
-                vb.pp("mean"),
-                x,
-                k,
-                GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-            )?)
-        }
+    let mean = RegressionSgvb::new(vb.pp("mean"), x, k, params.coef_prior)?;
+    match params.coef_prior {
+        CoefPrior::Gaussian => info!("Mean module: {p} features"),
         CoefPrior::Susie { num_components } => {
-            ensure!(num_components > 0, "SuSiE needs at least one component");
-            info!("Mean module: {p} features, Susie(L={num_components})");
-            let susie = SusieVar::new(vb.pp("susie_mean"), num_components, p, k)?;
-            Box::new(RegressionSgvb::from_variational(
-                susie,
-                x,
-                GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-            )?)
+            info!("Mean module: {p} features, Susie(L={num_components})")
         }
-    };
+    }
     let scale = match scale_name {
         Some(name) => {
-            let x_scale = match x_scale {
-                Some(x_scale) => x_scale,
-                None => Tensor::ones((n, 1), DType::F32, y.device())?,
-            };
+            let x_scale =
+                x_scale.map_or_else(|| Tensor::ones((n, 1), DType::F32, y.device()), Ok)?;
             ensure!(
                 x_scale.dim(0)? == n,
                 "the scale design must have as many rows as X"
             );
             info!("{name} module: {} features", x_scale.dim(1)?);
-            let model = GaussianRegressionSgvb::new(
-                vb.pp(name),
-                x_scale,
-                k,
-                GaussianPrior::new(vb.pp(format!("prior_{name}")), 1.0)?,
-            )?;
-            Some(ScaleFit {
-                name,
-                model: Box::new(model),
-            })
+            let model = RegressionSgvb::new(vb.pp(name), x_scale, k, CoefPrior::Gaussian)?;
+            Some(ScaleFit { name, model })
         }
         None => None,
     };
@@ -213,8 +152,8 @@ pub fn fit_regression(
         Likelihood::Poisson => Box::new(PoissonLikelihood::new(y)),
         Likelihood::Negbin => Box::new(NegativeBinomialLikelihood::new(y)?),
     };
-    let mut models = vec![mean.as_ref()];
-    models.extend(scale.as_ref().map(|s| s.model.as_ref()));
+    let mut models = vec![&mean];
+    models.extend(scale.as_ref().map(|s| &s.model));
     // the optimizer is created after the models, so it holds all their variables
     let mut optimizer = AdamW::new_lr(varmap.all_vars(), params.learning_rate)?;
     train(
@@ -277,6 +216,46 @@ mod tests {
 
     fn to_vec(t: Result<Tensor>) -> Vec<f32> {
         t.unwrap().flatten_all().unwrap().to_vec1().unwrap()
+    }
+
+    /// The mean and the log-variance each recover their effect from their
+    /// own design, trained together through one ELBO.
+    #[test]
+    fn the_mean_and_the_scale_recover_their_effects() -> Result<()> {
+        let n = 1000;
+        let (x, eta) = design(n, 5, &[2.0, 0., 0., 0., 0.], 3);
+        let (x_scale, log_var) = design(n, 3, &[1.0, 0., 0.], 4);
+        let mut rng = StdRng::seed_from_u64(5);
+        let y: Vec<f32> = eta
+            .iter()
+            .zip(&log_var)
+            .map(|(m, v)| m + (0.5 * v).exp() * rng.sample::<f32, _>(StandardNormal))
+            .collect();
+        let params = RegressionParams {
+            num_iterations: 500,
+            learning_rate: 0.01,
+            num_mc_samples: 10,
+            ..params(Likelihood::Gaussian, CoefPrior::Gaussian)
+        };
+        let fit = fit_regression(
+            Tensor::from_slice(&x, (n, 5), &Device::Cpu)?,
+            Tensor::from_slice(&y, (n, 1), &Device::Cpu)?,
+            Some(Tensor::from_slice(&x_scale, (n, 3), &Device::Cpu)?),
+            &params,
+        )?;
+        let scale = &fit.scale.as_ref().unwrap().model;
+        for (coef, truth) in [
+            (coefs(&fit), &[2.0, 0., 0., 0., 0.][..]),
+            (to_vec(scale.coef_mean()), &[1.0, 0., 0.][..]),
+        ] {
+            for (c, t) in coef.iter().zip(truth) {
+                assert!(
+                    (c - t).abs() < 0.25,
+                    "coefficients {coef:?}, true {truth:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

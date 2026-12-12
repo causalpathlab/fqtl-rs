@@ -1,6 +1,6 @@
 use candle_core::{Result, Tensor};
 
-use crate::engine::sgvb::BlackBoxLikelihood;
+use super::super::traits::BlackBoxLikelihood;
 
 /// y ~ N(η₁, exp(η₂)): η₁ the mean, η₂ the log-variance, clamped to
 /// [−10, 10].

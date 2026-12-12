@@ -1,8 +1,6 @@
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
-use super::traits::AnalyticalKL;
-
 /// ln τ is clamped to ±4.6, so τ stays within [0.01, 100].
 const MAX_LN_TAU: f64 = 4.6;
 
@@ -18,11 +16,9 @@ impl GaussianPrior {
             ln_tau: vb.get_with_hints((), "ln_tau", init)?,
         })
     }
-}
 
-impl AnalyticalKL for GaussianPrior {
     /// KL(N(μ, σ²) ‖ N(0, τ²)) = ln(τ/σ) + (σ² + μ²)/(2τ²) − ½ per element.
-    fn kl_elements(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
+    pub fn kl_elements(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor> {
         let ln_tau = self
             .ln_tau
             .clamp(-MAX_LN_TAU, MAX_LN_TAU)?

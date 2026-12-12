@@ -1,6 +1,6 @@
 use candle_core::{Result, Tensor};
 
-use crate::engine::sgvb::BlackBoxLikelihood;
+use super::super::traits::BlackBoxLikelihood;
 
 /// Paul Mineiro's fast lgamma, for x > 0:
 /// −2.081061466 − x + 0.0833333/(x+3) − log(x(1+x)(2+x)) + (2.5+x) log(x+3).
