@@ -42,7 +42,7 @@ impl SusieVar {
         let beta_ln_std = vb.get_with_hints(
             (num_components, p, k),
             "beta_ln_std",
-            candle_nn::Init::Const(0.0),
+            candle_nn::Init::Const(super::INIT_LN_STD),
         )?;
 
         Ok(Self {
