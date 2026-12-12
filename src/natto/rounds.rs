@@ -1,4 +1,4 @@
-//! NATTO: Nuisance-Adjusted Treatment-To-Outcome selection.
+//! NATTO (Nuisance effect Accumulator to Test Treatment Outcome): selection rounds.
 //!
 //! Algorithm 1 of the chickpea paper for 0/1/2 dosages. Each variant is two
 //! binary exposures (cuts `G >= 1` and `G >= 2`); each cut's effect is an AIPW
