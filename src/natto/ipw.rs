@@ -140,6 +140,10 @@ pub fn estimate_aipw(y: &[f64], a: &[bool], e: &[f64], mu: Option<(&[f64], &[f64
 /// Influence function (`e` and `m` fixed, as under cross-fitting), with
 /// `s1 = mean(A(1-e))` and `s0 = mean((1-A)e)`:
 /// `psi_i = A_i(1-e_i)(Y_i - m_i - R1)/s1 - (1-A_i)e_i(Y_i - m_i - R0)/s0`.
+/// With `m = None` the contrast is not orthogonal to the propensity, so
+/// `psi`, which treats the cross-fitted `e` as known, leaves out the
+/// propensity's estimation; estimating it lowers the variance (Hirano, Imbens
+/// & Ridder 2003), so the IJ variance is then conservative.
 /// Both arms must have positive weight, or `theta` and `psi` are NaN.
 pub fn estimate_overlap(y: &[f64], a: &[bool], e: &[f64], m: Option<&[f64]>) -> Contrast {
     let n = y.len();
