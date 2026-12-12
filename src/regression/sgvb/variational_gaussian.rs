@@ -1,7 +1,8 @@
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
-use super::traits::{AnalyticalKL, LocalReparamMoments, VariationalDistribution};
+use super::traits::{LocalReparamMoments, VariationalDistribution};
+use super::GaussianPrior;
 
 /// Mean-field Gaussian q(θ) = N(μ, diag σ²), each (p, k), σ stored as ln σ.
 pub struct GaussianVar {
@@ -24,11 +25,6 @@ impl GaussianVar {
             vb.get_with_hints((p, k), "ln_std", candle_nn::Init::Const(super::INIT_LN_STD))?;
         Ok(Self { mean, ln_std })
     }
-
-    /// σ = exp(ln σ)
-    pub(super) fn std(&self) -> Result<Tensor> {
-        self.ln_std.exp()
-    }
 }
 
 impl VariationalDistribution for GaussianVar {
@@ -45,7 +41,7 @@ impl VariationalDistribution for GaussianVar {
         &self,
         x: &Tensor,
         x_sq: &Tensor,
-        prior: &dyn AnalyticalKL,
+        prior: &GaussianPrior,
     ) -> Result<LocalReparamMoments> {
         let var = self.var()?;
         Ok(LocalReparamMoments {
@@ -53,5 +49,12 @@ impl VariationalDistribution for GaussianVar {
             eta_var: x_sq.matmul(&var)?,
             kl: prior.kl_elements(&self.mean, &var)?.sum_all()?,
         })
+    }
+
+    fn stats(&self) -> Result<Vec<(&'static str, Tensor)>> {
+        Ok(vec![
+            ("mean", self.mean.clone()),
+            ("std", self.ln_std.exp()?),
+        ])
     }
 }

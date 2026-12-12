@@ -1,6 +1,6 @@
 use candle_core::{Result, Tensor};
 
-use crate::engine::sgvb::BlackBoxLikelihood;
+use super::super::traits::BlackBoxLikelihood;
 
 /// y ~ Poisson(exp(η)): log p = yη − exp(η), without log y!, which does
 /// not depend on η.

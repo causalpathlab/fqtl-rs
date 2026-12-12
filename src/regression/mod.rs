@@ -8,15 +8,17 @@
 //! posterior for γ; `X_scale` defaults to an intercept. Every model is fitted
 //! by AdamW on the local-reparameterization ELBO.
 
-use crate::engine::sgvb::{
-    samples_local_reparam_loss, BlackBoxLikelihood, GaussianLikelihood, GaussianPrior,
-    GaussianRegressionSgvb, LocalReparamModel, NegativeBinomialLikelihood, PoissonLikelihood,
-    RegressionSgvb, SusieVar, VariationalDistribution, VariationalOutput,
-};
+mod sgvb;
+
 use anyhow::{ensure, Result};
 use candle_core::{DType, Tensor};
 use candle_nn::{AdamW, Optimizer, VarBuilder, VarMap};
 use log::info;
+pub use sgvb::RegressionSgvb;
+use sgvb::{
+    samples_local_reparam_loss, BlackBoxLikelihood, GaussianLikelihood, GaussianPrior,
+    NegativeBinomialLikelihood, PoissonLikelihood, SusieVar,
+};
 
 /// Likelihood of the response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,57 +64,17 @@ pub struct RegressionParams {
     pub num_mc_samples: usize,
 }
 
-/// A fitted linear model's coefficients (features × outputs).
-pub trait CoefPosterior: LocalReparamModel {
-    /// Posterior mean of the coefficients.
-    fn coef_mean(&self) -> Result<Tensor>;
-
-    /// Posterior SD of the coefficients.
-    fn coef_sd(&self) -> Result<Tensor>;
-
-    /// Write the posterior as a melted parquet table.
-    fn write_parquet(
-        &self,
-        path: &str,
-        feature_names: Option<&[Box<str>]>,
-        output_names: Option<&[Box<str>]>,
-    ) -> Result<()>;
-}
-
-impl<V> CoefPosterior for RegressionSgvb<V, GaussianPrior>
-where
-    V: VariationalDistribution + VariationalOutput,
-{
-    fn coef_mean(&self) -> Result<Tensor> {
-        Ok(RegressionSgvb::coef_mean(self)?)
-    }
-
-    fn coef_sd(&self) -> Result<Tensor> {
-        Ok(self.coef_var()?.sqrt()?)
-    }
-
-    fn write_parquet(
-        &self,
-        path: &str,
-        feature_names: Option<&[Box<str>]>,
-        output_names: Option<&[Box<str>]>,
-    ) -> Result<()> {
-        self.variational
-            .to_melted_parquet(path, feature_names, output_names)
-    }
-}
-
 /// The scale's model, by its name: `var` (Gaussian) or `disp` (negative
 /// binomial).
 pub struct ScaleFit {
     pub name: &'static str,
-    pub model: Box<dyn CoefPosterior>,
+    pub model: RegressionSgvb,
 }
 
 /// A fitted regression.
 pub struct RegressionFit {
     /// The model of the mean (`X β`).
-    pub mean: Box<dyn CoefPosterior>,
+    pub mean: RegressionSgvb,
     /// The model of the scale (`X_scale γ`); None for Poisson.
     pub scale: Option<ScaleFit>,
 }
@@ -120,7 +82,7 @@ pub struct RegressionFit {
 /// `num_iterations` AdamW steps on the negative ELBO of `models`, logging
 /// every 50th.
 fn train(
-    models: &[&dyn CoefPosterior],
+    models: &[&RegressionSgvb],
     likelihood: &dyn BlackBoxLikelihood,
     optimizer: &mut AdamW,
     num_iterations: usize,
@@ -162,25 +124,21 @@ pub fn fit_regression(
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, x.device());
 
-    let mean: Box<dyn CoefPosterior> = match params.coef_prior {
+    let mean = match params.coef_prior {
         CoefPrior::Gaussian => {
             info!("Mean module: {p} features");
-            Box::new(GaussianRegressionSgvb::new(
+            RegressionSgvb::gaussian(
                 vb.pp("mean"),
                 x,
                 k,
                 GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-            )?)
+            )?
         }
         CoefPrior::Susie { num_components } => {
             ensure!(num_components > 0, "SuSiE needs at least one component");
             info!("Mean module: {p} features, Susie(L={num_components})");
             let susie = SusieVar::new(vb.pp("susie_mean"), num_components, p, k)?;
-            Box::new(RegressionSgvb::from_variational(
-                susie,
-                x,
-                GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-            )?)
+            RegressionSgvb::new(susie, x, GaussianPrior::new(vb.pp("prior_mean"), 1.0)?)?
         }
     };
     let scale = match scale_name {
@@ -194,16 +152,13 @@ pub fn fit_regression(
                 "the scale design must have as many rows as X"
             );
             info!("{name} module: {} features", x_scale.dim(1)?);
-            let model = GaussianRegressionSgvb::new(
+            let model = RegressionSgvb::gaussian(
                 vb.pp(name),
                 x_scale,
                 k,
                 GaussianPrior::new(vb.pp(format!("prior_{name}")), 1.0)?,
             )?;
-            Some(ScaleFit {
-                name,
-                model: Box::new(model),
-            })
+            Some(ScaleFit { name, model })
         }
         None => None,
     };
@@ -213,8 +168,8 @@ pub fn fit_regression(
         Likelihood::Poisson => Box::new(PoissonLikelihood::new(y)),
         Likelihood::Negbin => Box::new(NegativeBinomialLikelihood::new(y)?),
     };
-    let mut models = vec![mean.as_ref()];
-    models.extend(scale.as_ref().map(|s| s.model.as_ref()));
+    let mut models = vec![&mean];
+    models.extend(scale.as_ref().map(|s| &s.model));
     // the optimizer is created after the models, so it holds all their variables
     let mut optimizer = AdamW::new_lr(varmap.all_vars(), params.learning_rate)?;
     train(

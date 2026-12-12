@@ -1,4 +1,3 @@
-pub mod engine;
 pub mod finemap;
 pub mod genomics;
 pub mod io;

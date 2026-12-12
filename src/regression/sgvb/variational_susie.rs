@@ -1,7 +1,8 @@
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
-use super::traits::{AnalyticalKL, LocalReparamMoments, VariationalDistribution};
+use super::traits::{LocalReparamMoments, VariationalDistribution};
+use super::GaussianPrior;
 
 /// SuSiE's q (sum of single effects): θ = Σ_l γ_l β_l, where effect l
 /// selects one feature γ_l ~ Categorical(α_l), α_l = softmax over p of its
@@ -64,7 +65,7 @@ impl SusieVar {
     }
 
     /// PIP = 1 − Π_l (1 − α_l), (p, k), summed in log space.
-    pub(super) fn pip(&self) -> Result<Tensor> {
+    fn pip(&self) -> Result<Tensor> {
         let alpha = self.log_alpha()?.exp()?;
         let log_out = (1.0 - alpha)?.clamp(1e-10, 1.0)?.log()?.sum(0)?;
         1.0 - log_out.exp()?
@@ -105,7 +106,7 @@ impl VariationalDistribution for SusieVar {
         &self,
         x: &Tensor,
         x_sq: &Tensor,
-        prior: &dyn AnalyticalKL,
+        prior: &GaussianPrior,
     ) -> Result<LocalReparamMoments> {
         let m = self.effect_moments()?;
         let (l, p, k) = m.first.dims3()?;
@@ -124,12 +125,19 @@ impl VariationalDistribution for SusieVar {
             kl: (kl_select + kl_effects)?,
         })
     }
+
+    fn stats(&self) -> Result<Vec<(&'static str, Tensor)>> {
+        Ok(vec![
+            ("mean", self.mean()?),
+            ("std", self.var()?.sqrt()?),
+            ("pip", self.pip()?),
+        ])
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::sgvb::GaussianPrior;
     use candle_core::DType;
     use candle_core::Device;
     use candle_nn::{VarBuilder, VarMap};

@@ -25,9 +25,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::sgvb::{
-        GaussianLikelihood, GaussianPrior, GaussianRegressionSgvb, LocalReparamModel,
-    };
+    use crate::regression::sgvb::{GaussianLikelihood, GaussianPrior, RegressionSgvb};
     use candle_core::{DType, Device};
     use candle_nn::{Optimizer, VarBuilder, VarMap};
 
@@ -46,9 +44,9 @@ mod tests {
 
         let varmap = VarMap::new();
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        let module = |name: &str, x: Tensor| -> Result<GaussianRegressionSgvb<GaussianPrior>> {
+        let module = |name: &str, x: Tensor| -> Result<RegressionSgvb> {
             let prior = GaussianPrior::new(vb.pp(format!("prior_{name}")), 1.0)?;
-            GaussianRegressionSgvb::new(vb.pp(name), x, k, prior)
+            RegressionSgvb::gaussian(vb.pp(name), x, k, prior)
         };
         let model_mean = module("mean", x_mean)?;
         let model_var = module("var", x_var)?;
@@ -63,7 +61,7 @@ mod tests {
             (&model_mean, [2.0, 0., 0., 0., 0.]),
             (&model_var, [1.0, 0., 0., 0., 0.]),
         ] {
-            let coef: Vec<f32> = model.coef_mean()?.flatten_all()?.to_vec1()?;
+            let coef: Vec<f32> = model.coef_mean().unwrap().flatten_all()?.to_vec1()?;
             for (c, t) in coef.iter().zip(truth) {
                 assert!(
                     (c - t).abs() < 0.25,

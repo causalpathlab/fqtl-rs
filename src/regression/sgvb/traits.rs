@@ -1,5 +1,7 @@
 use candle_core::{Result, Tensor};
 
+use super::GaussianPrior;
+
 /// log p(y | η₁, η₂, …), evaluated on sampled linear predictors.
 pub trait BlackBoxLikelihood {
     /// `etas`, each (S, n, k) for S draws, give the log-likelihood of each
@@ -23,8 +25,12 @@ pub trait VariationalDistribution {
         &self,
         x: &Tensor,
         x_sq: &Tensor,
-        prior: &dyn AnalyticalKL,
+        prior: &GaussianPrior,
     ) -> Result<LocalReparamMoments>;
+
+    /// The posterior's statistics by name, each (p, k): `mean`, `std`, and
+    /// any the family adds.
+    fn stats(&self) -> Result<Vec<(&'static str, Tensor)>>;
 }
 
 /// What the local reparameterization trick needs from q: η = Xθ's mean and
@@ -33,20 +39,6 @@ pub struct LocalReparamMoments {
     pub eta_mean: Tensor,
     pub eta_var: Tensor,
     pub kl: Tensor,
-}
-
-/// A prior with a closed-form KL from a Gaussian.
-pub trait AnalyticalKL {
-    /// KL(N(mean, var) || prior) of each element, the shape of `mean` and `var`
-    /// (the variational mean and variance), over which the prior broadcasts.
-    fn kl_elements(&self, mean: &Tensor, var: &Tensor) -> Result<Tensor>;
-}
-
-/// A model whose linear predictor is drawn by the local reparameterization
-/// trick.
-pub trait LocalReparamModel {
-    /// `num_samples` draws of η and KL(q || prior).
-    fn forward(&self, num_samples: usize) -> Result<LocalReparamSample>;
 }
 
 /// Draws of η, (S, n, k), and KL(q || prior), a scalar.

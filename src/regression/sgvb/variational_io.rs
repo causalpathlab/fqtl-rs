@@ -1,52 +1,12 @@
 use anyhow::{ensure, Result};
 use candle_core::{Device, Tensor};
 
-use super::traits::VariationalDistribution;
 use crate::io::parquet::{Column, TableWriter};
 
-/// A fitted q written as a long parquet table: one row per coefficient,
-/// named by its `row` (feature) and `column` (output), with its posterior
-/// `mean`, `std` and any further statistics of the family.
-pub trait VariationalOutput {
-    /// Write to `path`; rows and columns without names are numbered from 0.
-    fn to_melted_parquet(
-        &self,
-        path: &str,
-        row_names: Option<&[Box<str>]>,
-        column_names: Option<&[Box<str>]>,
-    ) -> Result<()>;
-}
-
-impl VariationalOutput for super::GaussianVar {
-    fn to_melted_parquet(
-        &self,
-        path: &str,
-        row_names: Option<&[Box<str>]>,
-        column_names: Option<&[Box<str>]>,
-    ) -> Result<()> {
-        let stats = [("mean", self.mean()?), ("std", self.std()?)];
-        write_melted(path, row_names, column_names, &stats)
-    }
-}
-
-impl VariationalOutput for super::SusieVar {
-    fn to_melted_parquet(
-        &self,
-        path: &str,
-        row_names: Option<&[Box<str>]>,
-        column_names: Option<&[Box<str>]>,
-    ) -> Result<()> {
-        let stats = [
-            ("mean", self.mean()?),
-            ("std", self.var()?.sqrt()?),
-            ("pip", self.pip()?),
-        ];
-        write_melted(path, row_names, column_names, &stats)
-    }
-}
-
-/// `stats`, each (rows, columns), melted row-major into one table.
-fn write_melted(
+/// `stats`, each (rows, columns), melted row-major into a long parquet
+/// table: one row per entry, named by its `row` and `column` (numbered from
+/// 0 when `row_names` or `column_names` is None), with each statistic.
+pub(super) fn write_melted(
     path: &str,
     row_names: Option<&[Box<str>]>,
     column_names: Option<&[Box<str>]>,
@@ -90,34 +50,29 @@ fn write_melted(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::sgvb::SusieVar;
     use crate::io::parquet::{read_table, ColumnData};
-    use candle_core::DType;
-    use candle_nn::{VarBuilder, VarMap};
 
     #[test]
-    fn a_susie_posterior_melts_into_named_rows() -> Result<()> {
-        let varmap = VarMap::new();
-        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
-        let susie = SusieVar::new(vb, 2, 3, 2)?;
+    fn statistics_melt_into_named_rows() -> Result<()> {
+        let mean = Tensor::new(&[[1f32, 2.], [3., 4.], [5., 6.]], &Device::Cpu)?;
+        let stats = [("mean", mean.clone()), ("std", mean.ones_like()?)];
         let rows: Vec<Box<str>> = vec!["a".into(), "b".into(), "c".into()];
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("q.parquet");
         let path = path.to_str().unwrap();
-        susie.to_melted_parquet(path, Some(&rows), None)?;
+        write_melted(path, Some(&rows), None, &stats)?;
 
         let table = read_table(path)?;
         let names: Vec<&str> = table.iter().map(|(n, _)| n.as_ref()).collect();
-        assert_eq!(names, ["row", "column", "mean", "std", "pip"]);
+        assert_eq!(names, ["row", "column", "mean", "std"]);
         let strs = |i: usize| match &table[i].1 {
             ColumnData::Str(v) => v.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             other => panic!("not text: {other:?}"),
         };
         assert_eq!(strs(0), ["a", "a", "b", "b", "c", "c"]);
         assert_eq!(strs(1), ["0", "1", "0", "1", "0", "1"]);
-        assert!(susie
-            .to_melted_parquet(path, Some(&rows[..2]), None)
-            .is_err());
+        assert_eq!(table[2].1, ColumnData::F32(vec![1., 2., 3., 4., 5., 6.]));
+        assert!(write_melted(path, Some(&rows[..2]), None, &stats).is_err());
         Ok(())
     }
 }

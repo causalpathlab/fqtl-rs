@@ -6,9 +6,9 @@ existing code in line with them; new code follows them from the start.
 ## Library layout
 
 - Fine-mapping methods are peers at the top level: `natto`, `susie`,
-  `regression`. An inference engine shared by methods lives under `engine`
-  (`engine::sgvb`), so an algorithm is a flag of a method, not a module beside
-  it; a sampler for one model lives with that method (`susie::mcmc::gibbs`).
+  `regression`. An algorithm is a flag of a method, not a module beside it:
+  the inference a method runs lives with that method (`regression::sgvb`,
+  `susie::mcmc::gibbs`) until a second method needs it.
 - Shared numerical helpers (PIP, credible sets, log-weight normalization,
   sigmoid, standardization) live in `stats` and exist once. Before writing a
   helper, look there.
