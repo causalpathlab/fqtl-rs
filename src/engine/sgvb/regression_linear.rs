@@ -144,7 +144,7 @@ impl<P: Prior> GaussianRegressionSgvb<P> {
 mod tests {
     use super::*;
     use crate::engine::sgvb::traits::BlackBoxLikelihood;
-    use crate::engine::sgvb::{local_reparam_loss, GaussianPrior};
+    use crate::engine::sgvb::{samples_local_reparam_loss, GaussianPrior};
     use candle_core::{DType, Device, Tensor};
     use candle_nn::{Optimizer, VarBuilder, VarMap};
 
@@ -231,7 +231,7 @@ mod tests {
         let mut optimizer = candle_nn::AdamW::new_lr(varmap.all_vars(), 0.01)?;
 
         for i in 0..200 {
-            let loss = local_reparam_loss(&model, &likelihood, 50, 1.0)?;
+            let loss = samples_local_reparam_loss(&[model.forward(50)?], &likelihood, 1.0)?;
             optimizer.backward_step(&loss)?;
 
             if i % 20 == 0 {
@@ -341,7 +341,7 @@ mod tests {
         let mut optimizer = candle_nn::AdamW::new_lr(varmap.all_vars(), 0.05)?;
 
         for i in 0..500 {
-            let loss = local_reparam_loss(&model, &likelihood, 50, 1.0)?;
+            let loss = samples_local_reparam_loss(&[model.forward(50)?], &likelihood, 1.0)?;
             optimizer.backward_step(&loss)?;
 
             if i % 5 == 0 {

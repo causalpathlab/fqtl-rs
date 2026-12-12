@@ -404,7 +404,9 @@ mod tests {
     #[test]
     fn test_susie_with_linear_model() -> Result<()> {
         use crate::engine::sgvb::traits::BlackBoxLikelihood;
-        use crate::engine::sgvb::{local_reparam_loss, GaussianPrior, RegressionSgvb, SgvbParams};
+        use crate::engine::sgvb::{
+            samples_local_reparam_loss, GaussianPrior, RegressionSgvb, SgvbParams,
+        };
         use candle_core::Tensor;
 
         let device = Device::Cpu;
@@ -446,8 +448,8 @@ mod tests {
         }
         let likelihood = GaussianLik { y };
 
-        // Test that local_reparam_loss works
-        let loss = local_reparam_loss(&model, &likelihood, 10, 1.0)?;
+        // Test that samples_local_reparam_loss works
+        let loss = samples_local_reparam_loss(&[model.forward(10)?], &likelihood, 1.0)?;
         assert!(loss.dims().is_empty());
 
         // Test model methods

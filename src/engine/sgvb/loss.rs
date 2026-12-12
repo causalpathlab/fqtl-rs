@@ -1,9 +1,6 @@
 use candle_core::{DType, Result, Tensor};
 
-use super::regression_linear::RegressionSgvb;
-use super::traits::{
-    AnalyticalKL, BlackBoxLikelihood, LocalReparamModel, Prior, VariationalDistribution,
-};
+use super::traits::{BlackBoxLikelihood, LocalReparamSample};
 
 /// Configuration for SGVB estimator.
 #[derive(Debug, Clone)]
@@ -73,38 +70,30 @@ pub fn antithetic_epsilon(
     }
 }
 
-/// Compute ELBO loss for any model implementing `LocalReparamModel`.
+/// Compute local reparameterization loss from pre-sampled outputs.
 ///
-/// loss = -E[log p(y|eta)] + beta * KL
-pub fn generic_local_reparam_loss<M: LocalReparamModel, L: BlackBoxLikelihood>(
-    model: &M,
+/// Allows mixing modules that were sampled separately using local reparameterization.
+pub fn samples_local_reparam_loss<L>(
+    samples: &[LocalReparamSample],
     likelihood: &L,
-    num_samples: usize,
-    kl_weight: f64,
-) -> Result<Tensor> {
-    let sample = model.forward(num_samples)?;
-    let llik = likelihood.log_likelihood(&[&sample.eta])?;
-    let llik = if llik.rank() > 1 { llik.sum(1)? } else { llik };
-
-    let elbo = (llik.mean(0)? - (sample.kl * kl_weight)?)?;
-    elbo.neg()
-}
-
-/// Compute loss using the local reparameterization trick.
-///
-/// Delegates to `generic_local_reparam_loss` via the `LocalReparamModel` trait.
-pub fn local_reparam_loss<V, P, L>(
-    model: &RegressionSgvb<V, P>,
-    likelihood: &L,
-    num_samples: usize,
     kl_weight: f64,
 ) -> Result<Tensor>
 where
-    V: VariationalDistribution,
-    P: Prior + AnalyticalKL,
-    L: BlackBoxLikelihood,
+    L: BlackBoxLikelihood + ?Sized,
 {
-    generic_local_reparam_loss(model, likelihood, num_samples, kl_weight)
+    let etas: Vec<&Tensor> = samples.iter().map(|s| &s.eta).collect();
+    let llik = likelihood.log_likelihood(&etas)?;
+    let llik = if llik.rank() > 1 { llik.sum(1)? } else { llik };
+
+    // Sum KLs across modules
+    let mut total_kl = samples[0].kl.clone();
+    for s in &samples[1..] {
+        total_kl = (&total_kl + &s.kl)?;
+    }
+
+    // ELBO = E[log p(y|η)] − β·KL
+    let elbo = (llik.mean(0)? - (total_kl * kl_weight)?)?;
+    elbo.neg()
 }
 
 #[cfg(test)]
@@ -174,7 +163,7 @@ mod tests {
         let mut optimizer = candle_nn::AdamW::new_lr(varmap.all_vars(), 0.01)?;
 
         for i in 0..200 {
-            let loss = local_reparam_loss(&model, &likelihood, 50, 1.0)?;
+            let loss = samples_local_reparam_loss(&[model.forward(50)?], &likelihood, 1.0)?;
             optimizer.backward_step(&loss)?;
 
             if i % 50 == 0 {
@@ -205,6 +194,109 @@ mod tests {
         assert!(
             coef_first.abs() > other_mean * 2.0,
             "First coef should dominate others"
+        );
+
+        Ok(())
+    }
+
+    /// Gaussian likelihood: y ~ N(η₁, exp(η₂))
+    struct TestGaussianLikelihood {
+        y: Tensor,
+    }
+
+    impl TestGaussianLikelihood {
+        fn new(y: Tensor) -> Self {
+            Self { y }
+        }
+    }
+
+    impl BlackBoxLikelihood for TestGaussianLikelihood {
+        fn log_likelihood(&self, etas: &[&Tensor]) -> Result<Tensor> {
+            assert!(etas.len() >= 2, "TestGaussianLikelihood requires 2 etas");
+            let mu = etas[0]; // mean: (S, n, k)
+            let log_var_raw = etas[1]; // log-variance: (S, n, k)
+
+            // Clamp log_var to avoid numerical issues with exp()
+            let log_var = log_var_raw.clamp(-10.0, 10.0)?;
+
+            // log N(y; μ, exp(log_var)) = -0.5 * [log(2π) + log_var + (y-μ)²/exp(log_var)]
+            let ln_2pi = (2.0 * std::f64::consts::PI).ln();
+
+            let diff = mu.broadcast_sub(&self.y)?;
+            let diff_sq = diff.sqr()?;
+            let var = log_var.exp()?;
+            let scaled_diff_sq = (diff_sq / &var)?;
+
+            let log_prob = ((scaled_diff_sq + &log_var)? + ln_2pi)? * (-0.5);
+
+            // Sum over (n, k) dimensions
+            log_prob?.sum(2)?.sum(1)
+        }
+    }
+
+    #[test]
+    fn test_heteroscedastic_regression() -> Result<()> {
+        let device = Device::Cpu;
+        let dtype = DType::F32;
+
+        let n = 100;
+        let p_mean = 5;
+        let p_var = 3;
+        let k = 1;
+
+        // Design matrices
+        let x_mean = Tensor::randn(0f32, 1f32, (n, p_mean), &device)?;
+        let x_var = Tensor::randn(0f32, 1f32, (n, p_var), &device)?;
+
+        // Generate heteroscedastic data:
+        // true_mean = x_mean[:, 0] * 2.0
+        // true_log_var = x_var[:, 0] * 0.5 (so variance varies with x_var)
+        let true_mean = (x_mean.narrow(1, 0, 1)? * 2.0)?;
+        let true_log_var = (x_var.narrow(1, 0, 1)? * 0.5)?;
+        let true_std = (true_log_var.clone() / 2.0)?.exp()?; // sqrt(var) = exp(log_var/2)
+
+        let noise = Tensor::randn(0f32, 1f32, (n, k), &device)?;
+        let y = (true_mean + (noise * true_std)?)?;
+
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, dtype, &device);
+
+        let prior_mean = GaussianPrior::new(vb.pp("prior_mean"), 1.0)?;
+        let prior_var = GaussianPrior::new(vb.pp("prior_var"), 1.0)?;
+        let config = SgvbParams::new(30);
+
+        let model_mean =
+            GaussianRegressionSgvb::new(vb.pp("mean"), x_mean, k, prior_mean, config.clone())?;
+        let model_var =
+            GaussianRegressionSgvb::new(vb.pp("var"), x_var, k, prior_var, config.clone())?;
+
+        let likelihood = TestGaussianLikelihood::new(y);
+
+        let mut optimizer = candle_nn::AdamW::new_lr(varmap.all_vars(), 0.01)?;
+
+        for i in 0..300 {
+            let samples = [model_mean.forward(30)?, model_var.forward(30)?];
+            let loss = samples_local_reparam_loss(&samples, &likelihood, 1.0)?;
+            optimizer.backward_step(&loss)?;
+
+            if i % 100 == 0 {
+                let loss_val: f32 = loss.to_scalar()?;
+                let elbo_val = -loss_val;
+                println!(
+                    "iter {:4}: loss = {:10.4}, ELBO = {:10.4}",
+                    i, loss_val, elbo_val
+                );
+            }
+        }
+
+        // Check that mean model learned the signal (true=2.0, threshold relaxed for stochastic variability)
+        let mean_coef = model_mean.coef_mean()?;
+        let mean_coef_0: f32 = mean_coef.get(0)?.get(0)?.to_scalar()?;
+        println!("\nMean coef[0] (true=2.0): {:.4}", mean_coef_0);
+        assert!(
+            mean_coef_0 > 0.5,
+            "Mean coef[0] should be > 0.5, got {}",
+            mean_coef_0
         );
 
         Ok(())
