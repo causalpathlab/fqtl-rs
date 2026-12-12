@@ -8,8 +8,10 @@ use crate::io::text::{open_bgzf_writer, open_buf_writer, write_id_table};
 use crate::linalg::dmatrix::subset_rows;
 use crate::linalg::rand::mix_seed;
 use crate::summary_stats::{
-    compute_block_ld_scores, compute_block_sumstats, compute_yty_diagonal, EqtlSumstatWriter,
-    LdBlock, LdScoreWriter, SnpWriterParams, SumstatRecord, SumstatWriter,
+    ld_block::LdBlock,
+    ld_score::compute_block_ld_scores,
+    marginal_ols::{compute_block_sumstats, compute_yty_diagonal, SumstatRecord},
+    writer::{EqtlSumstatWriter, LdScoreWriter, SnpWriterParams, SumstatWriter},
 };
 use anyhow::{ensure, Result};
 use log::info;

@@ -1,7 +1,7 @@
 //! NATTO's exposures: a block's genotype calls as hard 0/1/2 dosages.
 
 use crate::io::genotype::GenotypeMatrix;
-use crate::summary_stats::LdBlock;
+use crate::summary_stats::ld_block::LdBlock;
 use nalgebra::DMatrix;
 
 /// A block's dosages as 0/1/2, NaN where a call is missing (NATTO leaves it

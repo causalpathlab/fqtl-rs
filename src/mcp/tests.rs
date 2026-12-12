@@ -136,7 +136,7 @@ fn commands_come_from_the_command_line_definition() {
     let flag = |name: &str| flags.iter().find(|f| f["flag"] == name).unwrap().clone();
     assert_eq!(flag("num-components")["default"], "10");
     assert_eq!(flag("sumstat")["required"], true);
-    assert_eq!(flag("no-ldsc-intercept")["switch"], true);
+    assert_eq!(flag("ldsc-intercept")["switch"], true);
     assert_eq!(flag("algorithm")["choices"], json!(["ibss", "mcmc"]));
     assert!(flag("shard").get("positional").is_none());
 

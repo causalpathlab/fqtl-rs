@@ -141,7 +141,7 @@ impl LdSvdCache {
     }
 
     /// Decode the basis of the file's `i`-th block.
-    pub fn load(&self, i: usize) -> Result<RssEigenBasis> {
+    pub fn read_block(&self, i: usize) -> Result<RssEigenBasis> {
         let b = &self.info.blocks[i];
         let tensors = self.tensors()?;
         let values = |part: &str| -> Result<(Vec<usize>, Vec<f32>)> {
@@ -189,9 +189,9 @@ impl LdSvdBlocks {
     }
 
     /// The basis of the fit's block `block_idx`, if the cache has it.
-    pub fn load(&self, block_idx: usize) -> Result<Option<RssEigenBasis>> {
+    pub fn read_block(&self, block_idx: usize) -> Result<Option<RssEigenBasis>> {
         self.of_block[block_idx]
-            .map(|i| self.cache.load(i))
+            .map(|i| self.cache.read_block(i))
             .transpose()
     }
 }
@@ -432,7 +432,7 @@ mod tests {
         let matched = read_ld_svd(&path).unwrap().match_blocks(&g, &bl);
         assert_eq!(matched.num_missing(), 0);
         for (b, basis) in bases.iter().enumerate() {
-            assert_eq!(matched.load(b).unwrap().as_ref(), Some(basis));
+            assert_eq!(matched.read_block(b).unwrap().as_ref(), Some(basis));
             // the same as the fit computes it
             let direct = RssEigenBasis::from_genotypes(&block_genotypes(&g, &bl[b]), 8).unwrap();
             assert_eq!(&direct, basis);
@@ -448,8 +448,8 @@ mod tests {
         swapped.allele2[3] = "A".into();
         let shifted = read_ld_svd(&path).unwrap().match_blocks(&g, &[shifted]);
         let swapped = read_ld_svd(&path).unwrap().match_blocks(&swapped, &bl[..1]);
-        assert!(shifted.load(0).unwrap().is_none());
-        assert!(swapped.load(0).unwrap().is_none());
+        assert!(shifted.read_block(0).unwrap().is_none());
+        assert!(swapped.read_block(0).unwrap().is_none());
         let (info, _) = compute_ld_svd(&geno(6, 30), &bl, &[0], 100);
         assert_eq!(info.rank, 6);
     }

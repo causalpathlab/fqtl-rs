@@ -40,6 +40,12 @@ pub fn alleles_match(sum_a1: &str, sum_a2: &str, ref_a1: &str, ref_a2: &str) -> 
     }
 }
 
+/// Exposure of a 0/1/2 dosage `g` at cut `cut` (0-based): `G >= cut + 1`.
+#[inline]
+pub fn exposed(g: f64, cut: usize) -> bool {
+    g >= cut as f64 + 0.5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

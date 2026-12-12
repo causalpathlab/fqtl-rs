@@ -9,8 +9,8 @@
 use crate::finemap::result::{BlockFitResult, ElboMean};
 use crate::linalg::traits::ConvertMatOps;
 use crate::stats::mean_sd_sample;
+use crate::summary_stats::marginal_ols::{compute_block_sumstats, compute_yty_diagonal};
 use crate::summary_stats::rss::{observed_groups, ObservedGroup};
-use crate::summary_stats::{compute_block_sumstats, compute_yty_diagonal};
 use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams};
 use crate::susie::prs::ibss_block_result;
 use anyhow::{anyhow, ensure, Result};

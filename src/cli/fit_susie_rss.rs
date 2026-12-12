@@ -13,8 +13,8 @@ use fqtl_rs::linalg::dmatrix::subset_columns;
 
 use fqtl_rs::finemap::blocks::fit_blocks;
 use fqtl_rs::finemap::result::{observed_traits, BlockFitResult};
-use fqtl_rs::summary_stats::block_genotypes;
 use fqtl_rs::summary_stats::input::{read_sumstat_input, SumstatInput, SumstatInputParams};
+use fqtl_rs::summary_stats::ld_block::block_genotypes;
 use fqtl_rs::summary_stats::polygenic_score::compute_all_polygenic_scores_ridge;
 use fqtl_rs::summary_stats::rss::RssSvd;
 use fqtl_rs::susie::ibss::IbssParams;
@@ -107,9 +107,9 @@ pub struct FitSusieRssArgs {
     #[arg(
         long,
         help_heading = "Z-score Adjustments",
-        help = "Disable per-block LDSC intercept correction on z-scores"
+        help = "Rescale each block's z-scores by its LDSC intercept when above 1 (off by default: a block's intercept also absorbs strong sparse signal)"
     )]
-    pub no_ldsc_intercept: bool,
+    pub ldsc_intercept: bool,
 
     #[command(flatten)]
     #[serde(flatten)]
@@ -236,7 +236,7 @@ pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
     let run = RssRunParams {
         num_components: args.model.num_components,
         lambda: args.lambda,
-        ldsc_intercept: !args.no_ldsc_intercept,
+        ldsc_intercept: args.ldsc_intercept,
         prior_var: args.model.prior_var,
         seed: args.rng.seed,
         num_jobs,

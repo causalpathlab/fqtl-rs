@@ -2,7 +2,7 @@
 //! traits it was fitted for.
 
 use crate::stats::CredibleSet;
-use crate::summary_stats::LdBlock;
+use crate::summary_stats::ld_block::LdBlock;
 use nalgebra::DMatrix;
 
 /// Result from fitting a single block (shared by IBSS and MCMC).

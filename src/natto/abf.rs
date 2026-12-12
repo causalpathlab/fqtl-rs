@@ -103,8 +103,8 @@ fn wald_z(cuts: &[(&Contrast, f64)]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::genomics::alleles::exposed;
     use crate::natto::ipw::{estimate_aipw, z_score};
-    use crate::natto::rounds::exposed;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
     use rand_distr::{Distribution, StandardNormal};

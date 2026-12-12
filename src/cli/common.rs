@@ -11,7 +11,7 @@ use fqtl_rs::io::plink::GenotypeInputParams;
 use fqtl_rs::io::results::{resolve_chromosome_path, CHROMOSOME_PLACEHOLDER};
 use fqtl_rs::io::text::read_id_table;
 use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
-use fqtl_rs::summary_stats::{
+use fqtl_rs::summary_stats::ld_block::{
     assign_traits, LdBlock, LdBlockInputParams, LdBlockParams, TraitAssignment,
 };
 use log::{info, warn};

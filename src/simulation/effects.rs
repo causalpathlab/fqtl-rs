@@ -18,8 +18,8 @@
 //! Scales do not matter here: each trait's genetic value is rescaled to its
 //! heritability when the phenotype is composed.
 
-use crate::natto::rounds::exposed;
-use crate::summary_stats::LdBlock;
+use crate::genomics::alleles::exposed;
+use crate::summary_stats::ld_block::LdBlock;
 use anyhow::{ensure, Result};
 use nalgebra::DMatrix;
 use rand::rngs::StdRng;
@@ -251,7 +251,7 @@ pub fn genetic_covariance(b: &DMatrix<f64>) -> DMatrix<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::summary_stats::compute_uniform_ld_blocks;
+    use crate::summary_stats::ld_block::compute_uniform_ld_blocks;
     use rand::SeedableRng;
 
     fn blocks(p: usize, size: usize) -> Vec<LdBlock> {

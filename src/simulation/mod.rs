@@ -39,7 +39,7 @@ use crate::genomics::annotations::GeneAnnotations;
 use crate::io::genotype::GenotypeMatrix;
 use crate::linalg::rand::mix_seed;
 use crate::stats::{is_degenerate, mean_sd};
-use crate::summary_stats::{compute_uniform_ld_blocks, LdBlock};
+use crate::summary_stats::ld_block::{compute_uniform_ld_blocks, LdBlock};
 use anyhow::{ensure, Result};
 use confounders::{ancestry_effect, sample_confounders, sample_mixing, sample_null_covariates};
 use effects::{
@@ -49,8 +49,8 @@ use effects::{
 use genotypes::{simulate_admixture, AdmixtureParams};
 use log::{info, warn};
 use mediation::{
-    generate_gene_expressions, mediated_values, sample_mediation_effects,
-    simulate_gene_annotations, ExpressionParams, MediationEffectParams, MediationGeneEffects,
+    mediated_values, sample_mediation_effects, simulate_gene_annotations,
+    simulate_gene_expressions, ExpressionParams, MediationEffectParams, MediationGeneEffects,
 };
 use nalgebra::{DMatrix, DVector};
 use noise::{sample_noise, vqtl_scale, NoiseModel};
@@ -609,14 +609,14 @@ fn simulate_mediation(
         genes: &genes,
         snp_positions: &geno.positions,
         snp_chromosomes: &geno.chromosomes,
-        n_eqtl_per_gene: m.num_eqtl_per_gene,
+        num_eqtl_per_gene: m.num_eqtl_per_gene,
         num_causal: m.num_mediator_genes,
         num_observed_causal: m.num_observed_mediators.unwrap_or(m.num_mediator_genes),
         num_collider: m.num_collider_genes,
         seed: rng.random(),
     })?;
     let gamma_y: Vec<f64> = gamma.column(0).iter().copied().collect();
-    let expression = generate_gene_expressions(&ExpressionParams {
+    let expression = simulate_gene_expressions(&ExpressionParams {
         genotypes: &geno.genotypes,
         effects: &effects,
         confounders: conf,

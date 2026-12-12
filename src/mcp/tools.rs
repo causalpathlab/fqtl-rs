@@ -5,7 +5,7 @@
 use super::jobs::Job;
 use super::protocol::Server;
 use super::results;
-use crate::cluster::{self, ResourceArgs, ResubmitRequest, RunRef, SubmitRequest};
+use crate::cluster::{self, ResourceParams, ResubmitRequest, RunRef, SubmitRequest};
 use anyhow::{bail, Context, Result};
 use clap::{ArgAction, CommandFactory, FromArgMatches};
 use fqtl_rs::io::results::ensure_no_outputs;
@@ -191,7 +191,7 @@ pub fn call(server: &Server, name: &str, args: &Value, ctx: &Request) -> Result<
             Ok(job.status())
         }
         "cluster_submit" => {
-            let keys = [&SubmitRequest::KEYS[..], &ResourceArgs::KEYS[..]].concat();
+            let keys = [&SubmitRequest::KEYS[..], &ResourceParams::KEYS[..]].concat();
             cluster::check_keys(args, &keys, "cluster_submit")?;
             cluster::submit(serde_json::from_value(args.clone())?)
         }
@@ -204,7 +204,7 @@ pub fn call(server: &Server, name: &str, args: &Value, ctx: &Request) -> Result<
             }
         }
         "cluster_resubmit" => {
-            let keys = [&RunRef::KEYS[..], &ResourceArgs::KEYS[..]].concat();
+            let keys = [&RunRef::KEYS[..], &ResourceParams::KEYS[..]].concat();
             cluster::check_keys(args, &keys, "cluster_resubmit")?;
             cluster::resubmit(serde_json::from_value::<ResubmitRequest>(args.clone())?)
         }

@@ -4,7 +4,7 @@
 use crate::io::genotype::GenotypeMatrix;
 use crate::io::parquet::{write_table_by_block, Column};
 use crate::natto::rounds::{TraitFit, NUM_CUTS};
-use crate::summary_stats::LdBlock;
+use crate::summary_stats::ld_block::LdBlock;
 use anyhow::Result;
 use log::info;
 

@@ -27,6 +27,7 @@ use super::abf::{aggregate, Aggregate};
 use super::expected::{Features, KernelRidge};
 use super::ipw::{estimate_aipw, z_score, Contrast};
 use super::logistic::{crossfit_propensities, round6, CrossFit, FoldDesigns, Folds, LogitParams};
+use crate::genomics::alleles::exposed;
 use crate::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
 use crate::linalg::rand::mix_seed;
 use crate::linalg::traits::MatOps;
@@ -325,12 +326,6 @@ type Baseline = [Option<Vec<usize>>; NUM_CUTS];
 
 /// No baseline: round 1, or a variant without a round 1.
 const NO_BASELINE: Baseline = [None, None];
-
-/// Exposure of cut `c` (0-based): `G >= c + 1`.
-#[inline]
-pub fn exposed(g: f64, cut: usize) -> bool {
-    g >= cut as f64 + 0.5
-}
 
 /// One variant's propensity coefficients: per cut, per fold.
 type Starts = [Option<Vec<DVector<f64>>>; NUM_CUTS];
