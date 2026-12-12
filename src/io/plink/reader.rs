@@ -7,7 +7,6 @@
 use anyhow::{bail, ensure, Context, Result};
 use log::info;
 use nalgebra::DMatrix;
-use rayon::iter::ParallelIterator;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -66,27 +65,8 @@ fn try_div_4(in_iid_count: usize, in_sid_count: usize) -> Result<u64> {
     Ok(in_iid_count_div4_u64)
 }
 
-fn set_up_two_bits_to_value(count_a1: bool, missing_value: f32) -> [f32; 4] {
-    let homozygous_primary_allele = 0.0f32;
-    let heterozygous_allele = 1.0f32;
-    let homozygous_secondary_allele = 2.0f32;
-
-    if count_a1 {
-        [
-            homozygous_secondary_allele, // look-up 0
-            missing_value,               // look-up 1
-            heterozygous_allele,         // look-up 2
-            homozygous_primary_allele,   // look-up 3
-        ]
-    } else {
-        [
-            homozygous_primary_allele,   // look-up 0
-            missing_value,               // look-up 1
-            heterozygous_allele,         // look-up 2
-            homozygous_secondary_allele, // look-up 3
-        ]
-    }
-}
+/// A1 allele counts of the four two-bit BED codes; code 1 is a missing call.
+const TWO_BITS_TO_VALUE: [f32; 4] = [2.0, f32::NAN, 1.0, 0.0];
 
 /// Where each requested individual's two bits sit within a variant's bytes.
 struct IidLayout {
@@ -99,22 +79,12 @@ struct IidLayout {
     len: u64,
 }
 
-fn check_and_precompute_iid_index(in_iid_count: usize, iid_index: &[isize]) -> Result<IidLayout> {
-    let lower_iid_count = -(in_iid_count as isize);
-    let upper_iid_count: isize = (in_iid_count as isize) - 1;
-
+fn check_and_precompute_iid_index(in_iid_count: usize, iid_index: &[usize]) -> Result<IidLayout> {
     let mut i_div_4_less_start_array = vec![0usize; iid_index.len()];
     let mut i_mod_4_times_2_array = vec![0u8; iid_index.len()];
 
-    for (idx, &in_iid_i_signed) in iid_index.iter().enumerate() {
-        let in_iid_i = if (0..=upper_iid_count).contains(&in_iid_i_signed) {
-            in_iid_i_signed as usize
-        } else if (lower_iid_count..=-1).contains(&in_iid_i_signed) {
-            in_iid_count - ((-in_iid_i_signed) as usize)
-        } else {
-            bail!("iid index {} out of range", in_iid_i_signed);
-        };
-
+    for (idx, &in_iid_i) in iid_index.iter().enumerate() {
+        ensure!(in_iid_i < in_iid_count, "iid index {in_iid_i} out of range");
         i_div_4_less_start_array[idx] = in_iid_i / 4;
         i_mod_4_times_2_array[idx] = (in_iid_i % 4 * 2) as u8;
     }
@@ -143,15 +113,15 @@ fn check_and_precompute_iid_index(in_iid_count: usize, iid_index: &[isize]) -> R
 
 /// Core genotype reader, adapted from bed-reader's `internal_read_no_alloc`:
 /// A1 allele counts of the individuals `iid_index` at the variants
-/// `sid_index` (negative indices count from the end), NaN where missing, as
+/// `sid_index`, NaN where missing, as
 /// an `iid_index.len() × sid_index.len()` matrix.
 fn internal_read(
     mut buf_reader: BufReader<File>,
     path: &Path,
     in_iid_count: usize,
     in_sid_count: usize,
-    iid_index: &[isize],
-    sid_index: &[isize],
+    iid_index: &[usize],
+    sid_index: &[usize],
 ) -> Result<DMatrix<f32>> {
     let in_iid_count_div4_u64 = try_div_4(in_iid_count, in_sid_count)?;
     let file_len = buf_reader.get_ref().metadata()?.len();
@@ -166,21 +136,12 @@ fn internal_read(
     }
 
     let layout = check_and_precompute_iid_index(in_iid_count, iid_index)?;
-    let from_two_bits_to_value = set_up_two_bits_to_value(true, f32::NAN);
-    let lower_sid_count = -(in_sid_count as isize);
-    let upper_sid_count: isize = (in_sid_count as isize) - 1;
 
     // Phase 1: Sequential I/O — read packed bytes for each SNP
     let mut snp_bytes: Vec<Vec<u8>> = Vec::with_capacity(sid_index.len());
-    for in_sid_i_signed in sid_index.iter() {
-        let in_sid_i = if (0..=upper_sid_count).contains(in_sid_i_signed) {
-            *in_sid_i_signed as u64
-        } else if (lower_sid_count..=-1).contains(in_sid_i_signed) {
-            (in_sid_count - ((-in_sid_i_signed) as usize)) as u64
-        } else {
-            bail!("sid index {} out of range", in_sid_i_signed);
-        };
-
+    for &sid in sid_index {
+        ensure!(sid < in_sid_count, "sid index {sid} out of range");
+        let in_sid_i = sid as u64;
         let mut bytes_vector: Vec<u8> = vec![0; layout.len as usize];
         let pos: u64 = in_sid_i * in_iid_count_div4_u64 + layout.start + CB_HEADER_U64;
         buf_reader.seek(SeekFrom::Start(pos))?;
@@ -188,7 +149,7 @@ fn internal_read(
         snp_bytes.push(bytes_vector);
     }
 
-    // Phase 2: Parallel decode — each column is independent (mirrors bed-reader's par_bridge)
+    // Phase 2: Parallel decode — each column is independent
     let out_iid_count = iid_index.len();
     let mut out = DMatrix::<f32>::zeros(out_iid_count, sid_index.len());
     if out_iid_count > 0 {
@@ -197,7 +158,7 @@ fn internal_read(
             .for_each(|(col, bytes_vector)| {
                 for (i, v) in col.iter_mut().enumerate() {
                     let genotype_byte = (bytes_vector[layout.byte[i]] >> layout.shift[i]) & 0x03;
-                    *v = from_two_bits_to_value[genotype_byte as usize];
+                    *v = TWO_BITS_TO_VALUE[genotype_byte as usize];
                 }
             });
     }
@@ -338,13 +299,14 @@ impl PlinkBed {
     ) -> Result<DMatrix<f32>> {
         let (buf_reader, _header) = open_and_check(&self.bed_path)?;
 
-        let iid_index: Vec<isize> = match iid_range {
-            Some(range) => (range.start as isize..range.end as isize).collect(),
-            None => (0..self.iid_count as isize).collect(),
-        };
-        let sid_index: Vec<isize> = match sid_index {
-            Some(index) => index.iter().map(|&j| j as isize).collect(),
-            None => (0..self.sid_count as isize).collect(),
+        let iid_index: Vec<usize> = iid_range.unwrap_or(0..self.iid_count).collect();
+        let all: Vec<usize>;
+        let sid_index = match sid_index {
+            Some(index) => index,
+            None => {
+                all = (0..self.sid_count).collect();
+                &all
+            }
         };
 
         internal_read(
@@ -353,7 +315,7 @@ impl PlinkBed {
             self.iid_count,
             self.sid_count,
             &iid_index,
-            &sid_index,
+            sid_index,
         )
     }
 }

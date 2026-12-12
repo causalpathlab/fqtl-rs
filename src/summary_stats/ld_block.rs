@@ -195,28 +195,23 @@ pub fn read_ld_blocks(
     snp_positions: &[u64],
     snp_chromosomes: &[Box<str>],
 ) -> Result<Vec<LdBlock>> {
-    use crate::io::text::open_buf_reader;
-    use std::io::BufRead;
+    use crate::io::text::read_lines_of_words_delim;
 
-    let reader = open_buf_reader(path)?;
     let mut regions: Vec<(Box<str>, u64, u64)> = Vec::new();
-
-    for line in reader.lines() {
-        let line = line?;
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    for fields in read_lines_of_words_delim(path, &['\t'], -1)?.lines {
+        if fields.iter().all(|f| f.is_empty()) {
             continue;
         }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 3 {
-            anyhow::bail!("{path}: an LD block line needs 3 columns (chr, start, end): {line}");
-        }
-        let chr = Box::from(fields[0]);
+        let line = fields.join("\t");
+        anyhow::ensure!(
+            fields.len() >= 3,
+            "{path}: an LD block line needs 3 columns (chr, start, end): {line}"
+        );
         let coordinate = |f: &str| {
             (f.parse::<u64>()).with_context(|| format!("{path}: bad coordinate in line: {line}"))
         };
-        let (start, end) = (coordinate(fields[1])?, coordinate(fields[2])?);
-        regions.push((chr, start, end));
+        let (start, end) = (coordinate(&fields[1])?, coordinate(&fields[2])?);
+        regions.push((fields[0].clone(), start, end));
     }
 
     info!("Loaded {} LD block regions from {}", regions.len(), path);

@@ -2,8 +2,8 @@
 
 use crate::genomics::coordinates::{chr_eq, Strand};
 use crate::io::text::read_lines_of_words_delim;
-use anyhow::{ensure, Result};
-use log::{info, warn};
+use anyhow::{ensure, Context, Result};
+use log::info;
 use rayon::prelude::*;
 
 /// Gene annotation simplified for eQTL and cis-regulatory analysis.
@@ -67,10 +67,12 @@ pub fn parse_ensembl_id(ensembl_name: &str) -> Option<&str> {
 /// read gff records including multiple annotations per gene
 pub fn read_gff_records(file_path: &str) -> anyhow::Result<Vec<GffRecord>> {
     let lines_of_words = read_lines_of_words_delim(file_path, &['\t'], -1)?.lines;
-    // in file order, so duplicates resolve the same way on every run
-    let rows: Vec<Option<GffRecord>> = lines_of_words.into_par_iter().map(parse_gff).collect();
-    let records: Vec<GffRecord> = rows.into_iter().flatten().collect();
-    Ok(records)
+    // an indexed collect keeps file order, so duplicates resolve the same
+    // way on every run
+    (lines_of_words.into_par_iter())
+        .filter_map(|words| parse_gff(words).transpose())
+        .collect::<Result<Vec<_>>>()
+        .with_context(|| format!("reading {file_path}"))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Clone)]
@@ -250,22 +252,18 @@ pub struct GffRecord {
 /// parse a GFF line to a record
 /// [gencode](https://www.gencodegenes.org/pages/data_format.html)
 ///
-pub fn parse_gff(words: Vec<Box<str>>) -> Option<GffRecord> {
+pub fn parse_gff(words: Vec<Box<str>>) -> Result<Option<GffRecord>> {
     const SPLIT_SEP: char = ';';
     const NUM_FIELDS: usize = 9;
 
     if words.len() != NUM_FIELDS {
-        return None;
+        return Ok(None);
     }
 
     let seqname = words[0].clone();
     let feature_type: FeatureType = words[2].as_ref().into();
     let (Ok(start), Ok(stop)) = (words[3].parse::<i64>(), words[4].parse::<i64>()) else {
-        warn!(
-            "skipping a GFF row with bad coordinates: {}",
-            words.join("\t")
-        );
-        return None;
+        anyhow::bail!("a GFF row with bad coordinates: {}", words.join("\t"));
     };
     let strand = match words[6].as_ref() {
         "+" => Strand::Forward, // "+"
@@ -311,7 +309,7 @@ pub fn parse_gff(words: Vec<Box<str>>) -> Option<GffRecord> {
         }
     }
 
-    Some(GffRecord {
+    Ok(Some(GffRecord {
         seqname,
         feature_type,
         start,
@@ -321,7 +319,7 @@ pub fn parse_gff(words: Vec<Box<str>>) -> Option<GffRecord> {
         gene_name,
         gene_type,
         transcript_id,
-    })
+    }))
 }
 
 /// Convert GffRecord to Gene (calculate TSS from start/end based on strand)
@@ -444,19 +442,22 @@ pub fn read_bed_annotations(
     let mut genes = Vec::new();
     let mut seen_genes = rustc_hash::FxHashSet::default();
 
-    for (line, words) in parsed.lines.iter().enumerate() {
-        let header = |w: &str| w.starts_with('#') || w == "track" || w == "browser";
-        if words.len() < 4 || header(&words[0]) {
+    // rows before the first one with numeric coordinates are headers
+    // (`track`, `browser`, column names; `#` lines never reach here)
+    let mut in_header = true;
+    for words in &parsed.lines {
+        if words.len() < 4 {
             continue;
         }
         let (Ok(start), Ok(end)) = (words[1].parse::<u64>(), words[2].parse::<u64>()) else {
             ensure!(
-                line == 0,
-                "{bed_path}, line {}: start and end must be numbers",
-                line + 1
+                in_header,
+                "{bed_path}: start and end must be numbers: {}",
+                words.join("\t")
             );
             continue;
         };
+        in_header = false;
 
         let chr = &words[0];
 
@@ -522,13 +523,17 @@ mod tests {
         assert_eq!(genes.len(), 2);
         // 0-based start 99 is base 100; the end 200 is the last base
         assert_eq!((genes[0].tss, genes[1].tss), (100, 200));
-        let genes = bed("track name=x\n#comment\n1\t0\t10\tA\n").unwrap().genes;
+        // column names after a track line are a header too
+        let genes = bed("track name=x\n#comment\nchrom\tstart\tend\tname\n1\t0\t10\tA\n")
+            .unwrap()
+            .genes;
         assert_eq!(genes[0].tss, 1);
     }
 
     #[test]
     fn a_bed_row_with_bad_coordinates_is_an_error() {
-        assert!(bed("1\t0\t10\tA\n1\tx\t10\tB\n").is_err());
+        let err = bed("1\t0\t10\tA\n1\tx\t10\tB\n").unwrap_err();
+        assert!(format!("{err:#}").contains("1\tx\t10\tB"), "{err:#}");
     }
 
     #[test]
@@ -565,7 +570,9 @@ mod tests {
         .map(|s| Box::from(*s))
         .collect();
 
-        let rec = parse_gff(words).expect("a well-formed CDS line parses");
+        let rec = parse_gff(words)
+            .unwrap()
+            .expect("a well-formed CDS line parses");
         assert_eq!(
             rec.transcript_id,
             TranscriptId::Ensembl("ENST00000641515".into())
@@ -588,7 +595,9 @@ mod tests {
         .map(|s| Box::from(*s))
         .collect();
 
-        let rec = parse_gff(words).expect("a well-formed gene line parses");
+        let rec = parse_gff(words)
+            .unwrap()
+            .expect("a well-formed gene line parses");
         assert_eq!(rec.transcript_id, TranscriptId::Missing);
     }
 }

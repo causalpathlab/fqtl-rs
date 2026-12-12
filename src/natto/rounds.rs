@@ -154,7 +154,8 @@ pub struct RoundStats {
     /// cut out, and is 0 when no cut is left).
     pub z_cut: [Vec<f64>; NUM_CUTS],
     pub w_cut: [Vec<f64>; NUM_CUTS],
-    /// Prior still positive at the start of the round.
+    /// Prior still positive at the start of the round, and a usable cut
+    /// (finite se).
     pub selectable: Vec<bool>,
 }
 
@@ -758,12 +759,12 @@ impl Ctx<'_> {
         KernelRidge::fit_predict(&features, rows, sh.base.folds(), &self.out.y_all)
     }
 
-    /// Single-effect selection from the Wald z-scores of a round. A variant
-    /// without a usable cut (no finite se) has no estimate and gets no weight.
+    /// Single-effect selection from the Wald z-scores of a round, over its
+    /// selectable variants only.
     fn select(&self, stats: &RoundStats, prior: &[f64]) -> Effect {
         let sh = self.shared;
-        let prior: Vec<f64> = (prior.iter().zip(&stats.se))
-            .map(|(&p, s)| if s.is_finite() { p } else { 0.0 })
+        let prior: Vec<f64> = (prior.iter().zip(&stats.selectable))
+            .map(|(&p, &ok)| if ok { p } else { 0.0 })
             .collect();
         let alpha = softmax_alpha(&stats.z_wald, &prior);
         let cs = credible_set(&alpha, sh.params.coverage);
@@ -1255,7 +1256,10 @@ fn round_stats(fits: &[VariantFit], prior: &[f64]) -> RoundStats {
         se_cut: std::array::from_fn(|c| per_cut(c, &|&(_, v)| v.sqrt())),
         z_cut: std::array::from_fn(|c| per_cut(c, &|&(t, v)| z_score(t, v))),
         w_cut: std::array::from_fn(|c| fits.iter().map(|f| f.agg.weights[c]).collect()),
-        selectable: prior.iter().map(|&x| x > 0.0).collect(),
+        // a variant without a usable cut has no estimate to select
+        selectable: (prior.iter().zip(fits))
+            .map(|(&x, f)| x > 0.0 && f.agg.var.is_finite())
+            .collect(),
     }
 }
 

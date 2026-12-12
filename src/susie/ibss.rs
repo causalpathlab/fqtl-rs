@@ -23,7 +23,9 @@ use log::{log, Level};
 use nalgebra::DMatrix;
 
 use crate::linalg::traits::ConvertMatOps;
-use crate::stats::{brent_fmin, log_sum_exp_extended, mean_sd_sample, ser_log_bf, ser_posterior};
+use crate::stats::{
+    brent_fmin, log_sum_exp_extended, mean_sd_sample, mixture_mean_se, ser_log_bf, ser_posterior,
+};
 use crate::susie::SUSIE_PRIOR_TOL;
 
 /// Parameters for IBSS SuSiE.
@@ -119,30 +121,25 @@ impl IbssResult {
             .collect()
     }
 
-    /// Posterior mean of beta: E\[β\] = Σ_l (α_l ⊙ μ_l), shape (p,).
-    pub fn beta_mean(&self) -> Vec<f64> {
-        let p = self.pip.len();
-        let mut beta = vec![0.0; p];
-        for (a, m) in self.alpha.iter().zip(&self.mu) {
-            for (j, b) in beta.iter_mut().enumerate() {
-                *b += a[j] * m[j];
-            }
-        }
-        beta
+    /// Posterior mean and sd of beta over the single effects, susieR's
+    /// `susie_get_posterior_mean` / `susie_get_posterior_sd`
+    /// ([`mixture_mean_se`]), each of shape (p,).
+    fn posterior_moments(&self) -> (Vec<f64>, Vec<f64>) {
+        let sd: Vec<Vec<f64>> = (self.s2.iter())
+            .map(|s2| s2.iter().map(|v| v.sqrt()).collect())
+            .collect();
+        mixture_mean_se(self.pip.len(), &self.alpha, &self.mu, &sd)
     }
 
-    /// Posterior sd of beta, susieR's `susie_get_posterior_sd`:
-    /// `sqrt(Σ_l α_l (s²_l + μ²_l) - (α_l μ_l)²)`, the effects being
-    /// independent a posteriori, shape (p,).
+    /// Posterior mean of beta: E\[β\] = Σ_l (α_l ⊙ μ_l), shape (p,).
+    pub fn beta_mean(&self) -> Vec<f64> {
+        self.posterior_moments().0
+    }
+
+    /// Posterior sd of beta, susieR's `susie_get_posterior_sd`, the effects
+    /// being independent a posteriori, shape (p,).
     pub fn beta_sd(&self) -> Vec<f64> {
-        let p = self.pip.len();
-        let mut var = vec![0.0; p];
-        for ((a, m), s2) in self.alpha.iter().zip(&self.mu).zip(&self.s2) {
-            for (j, v) in var.iter_mut().enumerate() {
-                *v += a[j] * (s2[j] + m[j] * m[j]) - (a[j] * m[j]).powi(2);
-            }
-        }
-        var.iter().map(|v| v.max(0.0).sqrt()).collect()
+        self.posterior_moments().1
     }
 }
 

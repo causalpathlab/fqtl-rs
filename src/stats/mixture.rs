@@ -17,9 +17,9 @@ pub fn mixture_mean_se<T: Float>(
     for ((a, b), s) in alpha.iter().zip(mean).zip(sd) {
         let (a, b, s) = (a.as_ref(), b.as_ref(), s.as_ref());
         for j in (0..p).filter(|&j| a[j] > T::zero()) {
-            let ab = a[j] * b[j];
-            m[j] = m[j] + ab;
-            var[j] = var[j] + (a[j] * (b[j] * b[j] + s[j] * s[j]) - ab * ab).max(T::zero());
+            // α(b² + s²) − (αb)², never negative for α in [0, 1]
+            m[j] = m[j] + a[j] * b[j];
+            var[j] = var[j] + a[j] * s[j] * s[j] + a[j] * (T::one() - a[j]) * b[j] * b[j];
         }
     }
     (m, var.into_iter().map(Float::sqrt).collect())

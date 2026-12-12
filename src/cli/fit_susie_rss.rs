@@ -418,7 +418,11 @@ fn fit_prs(
                         let z = z0
                             .rows(block.snp_start, block.num_snps())
                             .select_columns(&traits);
-                        rss.start_prior_var(&svd, &z, run.num_components)
+                        rss.start_prior_var(
+                            &svd.ldsc(&svd.rotate(&z)),
+                            z.nrows(),
+                            run.num_components,
+                        )
                     }
                     Err(e) => {
                         log::warn!(

@@ -224,7 +224,11 @@ mod tests {
         let x = DMatrix::<f32>::from_fn(n, m, |_, _| {
             (rng.random::<f32>() < 0.3) as u8 as f32 + (rng.random::<f32>() < 0.3) as u8 as f32
         });
-        let y = DMatrix::<f32>::rnorm(n, 2).add_scalar(3.0);
+        // seeded: with two traits the z² of all variants share their noise
+        let y = DMatrix::<f32>::from_fn(n, 2, |_, _| {
+            let v: f32 = rng.sample(rand_distr::StandardNormal);
+            v + 3.0
+        });
         let records = compute_block_sumstats(x.as_view(), &y, &compute_yty_diagonal(&y), 0);
         let mean_z2 =
             records.iter().map(|r| (r.z * r.z) as f64).sum::<f64>() / records.len() as f64;

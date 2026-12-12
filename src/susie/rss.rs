@@ -13,7 +13,7 @@ use crate::finemap::result::{observed_results, BlockFitResult, ElboMean};
 use crate::linalg::traits::ConvertMatOps;
 use crate::summary_stats::input::SumstatInput;
 use crate::summary_stats::ld_block::block_genotypes;
-use crate::summary_stats::rss::{fittable_groups, ObservedGroup, RssEigenBasis, RssSvd};
+use crate::summary_stats::rss::{fittable_groups, LdscFit, ObservedGroup, RssEigenBasis, RssSvd};
 use crate::susie::ibss::{fit_susie_ibss_traits, IbssParams, IbssResponse};
 use crate::susie::prs::ibss_block_result;
 use anyhow::Result;
@@ -96,13 +96,30 @@ where
         // the cached basis is of every variant: only the full group's
         let cached = basis.take_if(|_| group.rows.len() == p);
         let svd = RssSvd::from_basis_or_genotypes(cached, &x_obs, rss.max_rank, rss.lambda)?;
-        let prior_var = rss.start_prior_var(&svd, &z_obs, num_components);
+        // one rotation and one LDSC fit per group, for the prior and the
+        // rescaling; the prior's h² is of the z-scores the fit sees
+        let vt_z = svd.rotate(&z_obs);
+        let ldsc = svd.ldsc(&vt_z);
+        let rescaled = rss.ldsc_intercept.then(|| ldsc.rescaled());
+        let seen = rescaled.as_ref().unwrap_or(&ldsc);
+        let prior_var = rss.start_prior_var(seen, x_obs.ncols(), num_components);
         log::debug!(
             "{} traits on {} variants: prior_var {prior_var}",
             group.cols.len(),
             x_obs.ncols()
         );
-        let y = svd.project_zscores_ldsc(&z_obs, rss.ldsc_intercept);
+        if rss.ldsc_intercept {
+            for (tt, c) in ldsc
+                .intercepts
+                .iter()
+                .enumerate()
+                .filter(|(_, &c)| c > 1.01)
+            {
+                log::info!("    LDSC trait {}: intercept {c:.3}", group.cols[tt]);
+            }
+        }
+        let intercepts = rss.ldsc_intercept.then_some(ldsc.intercepts.as_slice());
+        let y = svd.project_rotated(&vt_z, intercepts);
         let (fit, counted) = fit(&x_obs, &svd, &y, &group, prior_var)?;
         elbo.add(fit.avg_elbo, counted);
         out.absorb(fit, &group.rows, &group.cols);
@@ -130,14 +147,19 @@ pub struct RssParams {
 }
 
 impl RssParams {
-    /// The starting prior variance of one effect when fitting the z-scores
-    /// `z` (variants × traits, all observed) of one block whose reference
-    /// genotypes have the eigen-decomposition `svd`: the given value, else
-    /// h²/L × [`Self::prior_scale`], with h² the block's LDSC estimate (from
+    /// The starting prior variance of one effect in a block of
+    /// `num_variants` variants whose z-scores have the LDSC fit `ldsc`
+    /// ([`RssSvd::ldsc`]): the given value, else h²/L ×
+    /// [`Self::prior_scale`], with h² the block's LDSC estimate (from
     /// [`Self::num_samples`]) averaged over the traits.
-    pub fn start_prior_var(&self, svd: &RssSvd, z: &DMatrix<f32>, num_components: usize) -> f32 {
+    pub fn start_prior_var(
+        &self,
+        ldsc: &LdscFit,
+        num_variants: usize,
+        num_components: usize,
+    ) -> f32 {
         self.prior_var.unwrap_or_else(|| {
-            let h2 = svd.block_h2(z, self.num_samples);
+            let h2 = ldsc.h2(num_variants, self.num_samples);
             compute_block_prior_var(&h2, num_components, self.prior_scale)
         })
     }
@@ -502,17 +524,21 @@ mod tests {
         let svd = RssSvd::from_genotypes(&x, input.max_rank, 0.1 / 300.0).unwrap();
         let null_z = block_data(300, 15, 2, None, 6).1;
         let rss = run_params().rss_params(&input);
-        let with_signal = rss.start_prior_var(&svd, &input.zscores, 3);
-        let without = rss.start_prior_var(&svd, &null_z, 3);
+        let (signal, null) = (
+            svd.ldsc(&svd.rotate(&input.zscores)),
+            svd.ldsc(&svd.rotate(&null_z)),
+        );
+        let with_signal = rss.start_prior_var(&signal, 15, 3);
+        let without = rss.start_prior_var(&null, 15, 3);
         assert!(with_signal > 10.0 * without, "{with_signal} vs {without}");
         // h² / L on the z-score scale: 300 × h² / 3
-        let h2 = svd.block_h2(&input.zscores, 300.0);
+        let h2 = signal.h2(15, 300.0);
         let mean = h2.iter().sum::<f32>() / 2.0;
         assert!((with_signal - 100.0 * mean).abs() < 1e-4 * with_signal);
         let given = RssParams {
             prior_var: Some(0.5),
             ..rss
         };
-        assert_eq!(given.start_prior_var(&svd, &input.zscores, 3), 0.5);
+        assert_eq!(given.start_prior_var(&signal, 15, 3), 0.5);
     }
 }
