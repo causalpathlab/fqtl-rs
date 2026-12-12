@@ -12,7 +12,9 @@ use fqtl_rs::linalg::rand::mix_seed;
 use fqtl_rs::simulation::effects::{CausalParams, EffectMode, EffectSizes};
 use fqtl_rs::simulation::genotypes::{simulate_wright_fisher, AdmixtureParams, WrightFisherParams};
 use fqtl_rs::simulation::noise::NoiseModel;
-use fqtl_rs::simulation::observation::TraitType;
+use fqtl_rs::simulation::observation::{
+    TraitType, DEFAULT_DISPERSION, DEFAULT_MEAN_COUNT, DEFAULT_PREVALENCE,
+};
 use fqtl_rs::simulation::writer::{
     write_covar, write_genetic_covariance, write_ground_truth, write_mediation, write_pheno,
     write_sumstats, ColliderSelection, SumstatOutputs,
@@ -21,6 +23,7 @@ use fqtl_rs::simulation::{simulate, stream, GenotypeSource, MediationParams, Sim
 use fqtl_rs::summary_stats::{select_ld_blocks, write_ld_blocks};
 use log::info;
 use serde::Serialize;
+use std::ops::Bound::Excluded;
 
 use super::common::{at_least, positive, within, LdBlockArgs, RunArgs, SeedArgs};
 
@@ -373,9 +376,9 @@ pub struct SimArgs {
 
     #[arg(
         long,
-        value_parser = within(0.0..1.0),
+        value_parser = within((Excluded(0.0), Excluded(1.0))),
         help_heading = "Observed trait",
-        help = "Fraction of cases, --trait-type binary [default: 0.1]"
+        help = format!("Fraction of cases, --trait-type binary [default: {DEFAULT_PREVALENCE}]")
     )]
     pub prevalence: Option<f64>,
 
@@ -383,7 +386,7 @@ pub struct SimArgs {
         long,
         value_parser = positive::<f64>(),
         help_heading = "Observed trait",
-        help = "Mean count, --trait-type poisson or negbin [default: 5]"
+        help = format!("Mean count, --trait-type poisson or negbin [default: {DEFAULT_MEAN_COUNT}]")
     )]
     pub mean_count: Option<f64>,
 
@@ -391,7 +394,7 @@ pub struct SimArgs {
         long,
         value_parser = positive::<f64>(),
         help_heading = "Observed trait",
-        help = "Overdispersion (variance rate + dispersion × rate²), --trait-type negbin [default: 0.5]"
+        help = format!("Overdispersion (variance rate + dispersion × rate²), --trait-type negbin [default: {DEFAULT_DISPERSION}]")
     )]
     pub dispersion: Option<f64>,
 
@@ -595,19 +598,18 @@ impl SimArgs {
             "--dispersion",
             "negbin",
         )?;
-        let mean = self.mean_count.unwrap_or(5.0);
+        let mean = self.mean_count.unwrap_or(DEFAULT_MEAN_COUNT);
         let kind = match tt {
             Continuous => TraitType::Continuous,
             Binary => TraitType::Binary {
-                prevalence: self.prevalence.unwrap_or(0.1),
+                prevalence: self.prevalence.unwrap_or(DEFAULT_PREVALENCE),
             },
             Poisson => TraitType::Poisson { mean },
             Negbin => TraitType::NegativeBinomial {
                 mean,
-                dispersion: self.dispersion.unwrap_or(0.5),
+                dispersion: self.dispersion.unwrap_or(DEFAULT_DISPERSION),
             },
         };
-        kind.check()?;
         Ok(kind)
     }
 
@@ -841,16 +843,12 @@ mod tests {
         // a parameter of another type, or out of range
         assert!(parse(&["--prevalence", "0.3"]).is_err());
         assert!(parse(&["--trait-type", "poisson", "--dispersion", "1"]).is_err());
-        assert!(parse(&["--trait-type", "binary", "--prevalence", "0"]).is_err());
-        let bad = [
-            "fqtl",
-            "-o",
-            "x",
-            "--trait-type",
-            "poisson",
-            "--mean-count",
-            "0",
-        ];
-        assert!(Sim::try_parse_from(bad).is_err());
+        for bad in [
+            ["binary", "--prevalence", "0"],
+            ["poisson", "--mean-count", "0"],
+        ] {
+            let argv = ["fqtl", "-o", "x", "--trait-type"].into_iter().chain(bad);
+            assert!(Sim::try_parse_from(argv).is_err(), "{bad:?}");
+        }
     }
 }

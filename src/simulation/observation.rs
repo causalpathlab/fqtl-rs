@@ -3,7 +3,7 @@
 //! a case/control status cut from it, or a count whose log rate it shifts.
 //! Effects in the ground truth stay on the liability scale.
 
-use crate::stats::mean_sd;
+use crate::stats::{is_degenerate, log_sum_exp, mean_sd};
 use anyhow::{ensure, Result};
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Gamma, Poisson};
@@ -56,37 +56,39 @@ impl TraitType {
     }
 }
 
-/// How one trait is observed from its liability on this sample: the case
-/// threshold, or the standardization and normalization of the count rates.
-#[derive(Debug, Clone)]
+/// Default fraction of cases of a binary trait.
+pub const DEFAULT_PREVALENCE: f64 = 0.1;
+/// Default mean count of a count trait.
+pub const DEFAULT_MEAN_COUNT: f64 = 5.0;
+/// Default overdispersion of a negative binomial trait.
+pub const DEFAULT_DISPERSION: f64 = 0.5;
+
+/// How one trait is observed from its liability on this sample.
+#[derive(Debug, Clone, Copy)]
 pub struct Observer {
     kind: TraitType,
-    /// Binary: the number of cases, and the lowest case liability.
-    cases: usize,
-    threshold: f64,
-    /// Counts: the liability's sample mean and sd, and the sample mean of
-    /// `exp(z)`, so the rates average `mean` whatever the liability's shape.
-    center: f64,
-    scale: f64,
-    norm: f64,
+    scale: Scale,
+}
+
+/// The trait's expected value as a function of the liability `l`.
+#[derive(Debug, Clone, Copy)]
+enum Scale {
+    /// `l` itself.
+    Liability,
+    /// A case when `l` is at or above the threshold.
+    Threshold(f64),
+    /// The count rate `mean · exp((l − offset) / sd)`, whose sample mean is
+    /// `mean` whatever the liability's shape.
+    LogRate { mean: f64, offset: f64, sd: f64 },
 }
 
 impl Observer {
     pub fn new(liability: &[f64], kind: TraitType) -> Result<Self> {
         kind.check()?;
         let n = liability.len();
-        let (center, sd) = mean_sd(liability);
-        let scale = if sd > 0.0 { sd } else { 1.0 };
-        let mut obs = Self {
-            kind,
-            cases: 0,
-            threshold: f64::NEG_INFINITY,
-            center,
-            scale,
-            norm: 1.0,
-        };
-        match kind {
-            TraitType::Continuous => {}
+        ensure!(n > 0, "no individuals to observe a trait on");
+        let scale = match kind {
+            TraitType::Continuous => Scale::Liability,
             TraitType::Binary { prevalence } => {
                 let cases = (prevalence * n as f64).round() as usize;
                 ensure!(
@@ -94,69 +96,70 @@ impl Observer {
                     "a prevalence of {prevalence} leaves {cases} cases among {n} individuals; \
                      a binary trait needs cases and controls"
                 );
-                let mut sorted = liability.to_vec();
-                sorted.sort_by(|a, b| b.total_cmp(a));
-                obs.cases = cases;
-                obs.threshold = sorted[cases - 1];
+                let mut l = liability.to_vec();
+                let (_, &mut t, _) = l.select_nth_unstable_by(cases - 1, |a, b| b.total_cmp(a));
+                Scale::Threshold(t)
             }
-            TraitType::Poisson { .. } | TraitType::NegativeBinomial { .. } => {
-                let z = liability.iter().map(|&l| ((l - center) / scale).exp());
-                obs.norm = z.sum::<f64>() / n.max(1) as f64;
+            TraitType::Poisson { mean } | TraitType::NegativeBinomial { mean, .. } => {
+                let (center, sd) = mean_sd(liability);
+                let sd = if is_degenerate(center, sd) { 1.0 } else { sd };
+                let z: Vec<f64> = liability.iter().map(|&l| (l - center) / sd).collect();
+                // ln mean(exp(z)), so the rates average `mean`
+                let log_norm = log_sum_exp(&z) - (n as f64).ln();
+                Scale::LogRate {
+                    mean,
+                    offset: center + sd * log_norm,
+                    sd,
+                }
             }
-        }
-        Ok(obs)
+        };
+        Ok(Self { kind, scale })
+    }
+
+    /// Whether the trait is the liability itself.
+    pub fn is_liability(&self) -> bool {
+        matches!(self.scale, Scale::Liability)
     }
 
     /// The trait's expected value for an individual of liability `l`: `l`,
     /// whether `l` reaches the case threshold, or the count rate.
     pub fn expected(&self, l: f64) -> f64 {
-        match self.kind {
-            TraitType::Continuous => l,
-            TraitType::Binary { .. } => (l >= self.threshold) as u8 as f64,
-            TraitType::Poisson { mean } | TraitType::NegativeBinomial { mean, .. } => {
-                mean * ((l - self.center) / self.scale).exp() / self.norm
-            }
+        match self.scale {
+            Scale::Liability => l,
+            Scale::Threshold(t) => f64::from(u8::from(l >= t)),
+            Scale::LogRate { mean, offset, sd } => mean * ((l - offset) / sd).exp(),
         }
     }
 
-    /// The trait observed from `liability` (the one this observer was built
-    /// on): binary cases by rank (exactly `prevalence · n`), counts drawn at
-    /// their rates.
-    pub fn observe(&self, liability: &[f64], rng: &mut StdRng) -> Result<Vec<f64>> {
-        let n = liability.len();
-        Ok(match self.kind {
-            TraitType::Continuous => liability.to_vec(),
-            TraitType::Binary { .. } => {
-                let mut order: Vec<usize> = (0..n).collect();
-                order.sort_by(|&a, &b| liability[b].total_cmp(&liability[a]));
-                let mut y = vec![0.0; n];
-                for &i in &order[..self.cases] {
-                    y[i] = 1.0;
+    /// Observe the trait in place: `y` holds each individual's liability and
+    /// gets the observed trait. A binary trait is its expected value (cases
+    /// are the `prevalence` of highest liabilities, barring ties); counts are
+    /// drawn at their rates.
+    pub fn observe(&self, y: &mut [f64], rng: &mut StdRng) -> Result<()> {
+        match self.kind {
+            TraitType::Continuous => {}
+            TraitType::Binary { .. } => y.iter_mut().for_each(|v| *v = self.expected(*v)),
+            TraitType::Poisson { .. } => {
+                for v in y {
+                    *v = Poisson::new(self.expected(*v))?.sample(rng);
                 }
-                y
             }
-            TraitType::Poisson { .. } => (liability.iter())
-                .map(|&l| Ok(Poisson::new(self.expected(l))?.sample(rng)))
-                .collect::<Result<_>>()?,
-            TraitType::NegativeBinomial { dispersion, .. } => (liability.iter())
-                .map(|&l| {
-                    let r = self.expected(l);
-                    let r = Gamma::new(1.0 / dispersion, r * dispersion)?.sample(rng);
+            TraitType::NegativeBinomial { dispersion, .. } => {
+                // the rate times a gamma of mean 1 and variance `dispersion`
+                let gamma = Gamma::new(1.0 / dispersion, dispersion)?;
+                for v in y {
+                    let r = self.expected(*v) * gamma.sample(rng);
                     // a gamma draw can underflow to 0, which Poisson refuses
-                    Ok(if r > 0.0 {
+                    *v = if r > 0.0 {
                         Poisson::new(r)?.sample(rng)
                     } else {
                         0.0
-                    })
-                })
-                .collect::<Result<_>>()?,
-        })
+                    };
+                }
+            }
+        }
+        Ok(())
     }
-}
-
-/// The trait observed from `liability` (one value per individual).
-pub fn observe(liability: &[f64], kind: TraitType, rng: &mut StdRng) -> Result<Vec<f64>> {
-    Observer::new(liability, kind)?.observe(liability, rng)
 }
 
 #[cfg(test)]
@@ -168,6 +171,12 @@ mod tests {
     fn liability(n: usize) -> Vec<f64> {
         let mut rng = StdRng::seed_from_u64(7);
         (0..n).map(|_| StandardNormal.sample(&mut rng)).collect()
+    }
+
+    fn observe(liability: &[f64], kind: TraitType, rng: &mut StdRng) -> Result<Vec<f64>> {
+        let mut y = liability.to_vec();
+        Observer::new(liability, kind)?.observe(&mut y, rng)?;
+        Ok(y)
     }
 
     fn mean_var(v: &[f64]) -> (f64, f64) {
@@ -211,18 +220,11 @@ mod tests {
             let (m, _) = mean_var(y);
             assert!((m - 5.0).abs() < 0.3, "mean {m}");
             // more liability, more counts
-            let (lo, hi): (Vec<f64>, Vec<f64>) = (0..l.len()).map(|i| (l[i], y[i])).fold(
-                (Vec::new(), Vec::new()),
-                |(mut lo, mut hi), (li, yi)| {
-                    if li < 0.0 {
-                        lo.push(yi)
-                    } else {
-                        hi.push(yi)
-                    }
-                    (lo, hi)
-                },
-            );
-            assert!(mean_var(&hi).0 > 2.0 * mean_var(&lo).0);
+            let mean_where = |keep: fn(f64) -> bool| {
+                let v: Vec<f64> = (0..l.len()).filter(|&i| keep(l[i])).map(|i| y[i]).collect();
+                mean_var(&v).0
+            };
+            assert!(mean_where(|li| li >= 0.0) > 2.0 * mean_where(|li| li < 0.0));
         }
         // the dispersion adds variance beyond the Poisson's
         assert!(mean_var(&nb).1 > 1.5 * mean_var(&p).1);

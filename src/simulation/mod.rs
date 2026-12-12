@@ -58,6 +58,7 @@ use observation::{Observer, TraitType};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
+use rayon::prelude::*;
 
 /// Where the genotypes come from.
 pub enum GenotypeSource {
@@ -254,31 +255,61 @@ fn add_term(y: &mut [f64], v: &[f64], share: f64, what: &str) -> f64 {
     f
 }
 
+/// Each individual's frequency of a causal allele: the sample's, or each
+/// individual's own given their ancestry.
+enum AlleleFreq {
+    Sample(f64),
+    Individual(DVector<f64>),
+}
+
+/// The two cuts' (`G ≥ 1`, `G ≥ 2`) contrasts of a trait whose expected
+/// value is `f[g]` at genotype `g`, under Hardy–Weinberg at frequency `p`.
+fn hw_contrasts(f: [f64; 3], p: f64) -> [f64; 2] {
+    let (p0, p1, p2) = ((1.0 - p).powi(2), 2.0 * p * (1.0 - p), p * p);
+    [
+        (p1 * f[1] + p2 * f[2]) / (p1 + p2) - f[0],
+        f[2] - (p0 * f[0] + p1 * f[1]) / (p0 + p1),
+    ]
+}
+
 /// The two cuts' Hájek targets for an effect `b` of mode `mode` on the
 /// observed trait's scale: each individual's liability with the variant set
 /// to 0, 1 or 2 (the rest unchanged), through `obs`'s expected trait, then
-/// the cut contrasts under Hardy–Weinberg at the individual's frequency
-/// `freq[i]`, averaged over individuals. For a continuous trait this is `b`
-/// times the contrasts of `h`.
+/// [`hw_contrasts`] at the individual's frequency, averaged over
+/// individuals. For a continuous trait this is `b` times the contrasts of
+/// `h`, with no need to visit the individuals.
 fn cut_targets(
     mode: EffectMode,
     b: f64,
-    freq: &[f64],
+    freq: &AlleleFreq,
     dosage: &[f32],
     liability: &[f64],
     obs: &Observer,
 ) -> [f64; 2] {
     let h = [mode.h(0.0), mode.h(1.0), mode.h(2.0)];
-    let (mut t1, mut t2) = (0.0, 0.0);
-    for ((&p, &g), &l) in freq.iter().zip(dosage).zip(liability) {
-        let (p0, p1, p2) = ((1.0 - p).powi(2), 2.0 * p * (1.0 - p), p * p);
-        let rest = l - b * mode.h(g as f64);
-        let [f0, f1, f2] = h.map(|hk| obs.expected(rest + b * hk));
-        t1 += (p1 * f1 + p2 * f2) / (p1 + p2) - f0;
-        t2 += f2 - (p0 * f0 + p1 * f1) / (p0 + p1);
+    let mean = |terms: &mut dyn Iterator<Item = [f64; 2]>| {
+        let (sum, count) = terms.fold(([0.0, 0.0], 0usize), |(s, k), t| {
+            ([s[0] + t[0], s[1] + t[1]], k + 1)
+        });
+        sum.map(|v| v / count.max(1) as f64)
+    };
+    if obs.is_liability() {
+        let contrasts = match freq {
+            AlleleFreq::Sample(p) => hw_contrasts(h, *p),
+            AlleleFreq::Individual(ps) => mean(&mut ps.iter().map(|&p| hw_contrasts(h, p))),
+        };
+        return contrasts.map(|c| b * c);
     }
-    let n = liability.len().max(1) as f64;
-    [t1 / n, t2 / n]
+    mean(
+        &mut (dosage.iter().zip(liability).enumerate()).map(|(i, (&g, &l))| {
+            let p = match freq {
+                AlleleFreq::Sample(p) => *p,
+                AlleleFreq::Individual(ps) => ps[i],
+            };
+            let rest = l - b * mode.h(f64::from(g));
+            hw_contrasts(h.map(|hk| obs.expected(rest + b * hk)), p)
+        }),
+    )
 }
 
 /// One null variant in each of `count` blocks holding no causal variant.
@@ -462,49 +493,45 @@ pub fn simulate(source: GenotypeSource, params: &SimParams) -> Result<Simulation
             g_scale
         })
         .collect();
-    // each trait observed from its liability
-    let liability = pheno.clone();
-    let observers: Vec<Observer> = (liability.column_iter())
+    // ground truth on the liability, then each trait observed from it: the
+    // effects on the liability's scale, the cut targets on the trait's
+    let observers: Vec<Observer> = (pheno.column_iter())
         .map(|l| Observer::new(l.as_slice(), params.trait_type))
         .collect::<Result<_>>()?;
-    if params.trait_type != TraitType::Continuous {
-        let mut rng = stream(seed, stream::OBSERVATION);
-        for (mut col, obs) in pheno.column_iter_mut().zip(&observers) {
-            let y = obs.observe(col.as_slice(), &mut rng)?;
-            col.copy_from_slice(&y);
-        }
-    }
-
-    // effects on the traits' (liability) scale, and their cut targets
     let b_y = DMatrix::from_fn(b.nrows(), t, |c, tt| b[(c, tt)] * g_scale[tt]);
-    let mut causal = Vec::new();
-    for (c, site) in sites.iter().enumerate() {
-        let freq: Vec<f64> = match &ancestry {
-            Some(a) => a.individual_freq(site.snp).iter().copied().collect(),
-            None => {
-                let p =
-                    (geno.genotypes.column(site.snp).mean() as f64 / 2.0).clamp(1e-6, 1.0 - 1e-6);
-                vec![p; n]
-            }
-        };
-        let dosage = geno.genotypes.column(site.snp);
-        for &tt in &site.traits {
-            let effect = b_y[(c, tt)];
-            causal.push(CausalEffect {
-                trait_idx: tt,
-                snp: site.snp,
-                mode: site.mode,
-                effect,
-                theta_cut: cut_targets(
-                    site.mode,
+    let causal: Vec<CausalEffect> = (sites.par_iter().enumerate())
+        .flat_map_iter(|(c, site)| {
+            let freq = match &ancestry {
+                Some(a) => AlleleFreq::Individual(a.individual_freq(site.snp)),
+                None => {
+                    let mean = geno.genotypes.column(site.snp).mean() as f64;
+                    AlleleFreq::Sample((mean / 2.0).clamp(1e-6, 1.0 - 1e-6))
+                }
+            };
+            let dosage = geno.genotypes.column(site.snp);
+            let (pheno, observers, b_y) = (&pheno, &observers, &b_y);
+            site.traits.iter().map(move |&tt| {
+                let effect = b_y[(c, tt)];
+                CausalEffect {
+                    trait_idx: tt,
+                    snp: site.snp,
+                    mode: site.mode,
                     effect,
-                    &freq,
-                    dosage.as_slice(),
-                    liability.column(tt).as_slice(),
-                    &observers[tt],
-                ),
-            });
-        }
+                    theta_cut: cut_targets(
+                        site.mode,
+                        effect,
+                        &freq,
+                        dosage.as_slice(),
+                        pheno.column(tt).as_slice(),
+                        &observers[tt],
+                    ),
+                }
+            })
+        })
+        .collect();
+    let mut rng = stream(seed, stream::OBSERVATION);
+    for (mut col, obs) in pheno.column_iter_mut().zip(&observers) {
+        obs.observe(col.as_mut_slice(), &mut rng)?;
     }
 
     // measured covariates: ancestry q (one column fewer than populations),
@@ -615,6 +642,18 @@ mod tests {
         sd * sd
     }
 
+    /// Each individual's genetic value (liability scale), from the reported
+    /// effects.
+    fn genetic_value(sim: &Simulation) -> Vec<f64> {
+        (0..sim.geno.num_individuals())
+            .map(|i| {
+                (sim.causal.iter())
+                    .map(|c| c.effect * c.mode.h(sim.geno.genotypes[(i, c.snp)] as f64))
+                    .sum()
+            })
+            .collect()
+    }
+
     #[test]
     fn shares_hold_on_the_sample() {
         let sim = simulate(
@@ -631,13 +670,7 @@ mod tests {
         assert!((var(&y) - 1.0).abs() < 0.05, "var {}", var(&y));
         // the causal term explains h2 of the variance, recomputed from the
         // reported effects
-        let g: Vec<f64> = (0..y.len())
-            .map(|i| {
-                (sim.causal.iter())
-                    .map(|c| c.effect * c.mode.h(sim.geno.genotypes[(i, c.snp)] as f64))
-                    .sum()
-            })
-            .collect();
+        let g = genetic_value(&sim);
         assert!((var(&g) - 0.2).abs() < 1e-9, "genetic var {}", var(&g));
         assert_eq!(sim.covar_names, ["q1", "q2"].map(Box::<str>::from));
     }
@@ -668,6 +701,7 @@ mod tests {
         // the closed form: b times the Hardy–Weinberg contrasts of h,
         // averaged over the individuals' frequencies
         let freq = [0.1, 0.3, 0.5, 0.2];
+        let ind = AlleleFreq::Individual(DVector::from_row_slice(&freq));
         let dosage = [0.0f32, 1.0, 2.0, 1.0];
         let liability = [0.3, -1.0, 2.0, 0.5];
         let obs = Observer::new(&liability, TraitType::Continuous).unwrap();
@@ -677,7 +711,7 @@ mod tests {
             EffectMode::Recessive,
         ] {
             let b = 0.7;
-            let got = cut_targets(mode, b, &freq, &dosage, &liability, &obs);
+            let got = cut_targets(mode, b, &ind, &dosage, &liability, &obs);
             let h = [mode.h(0.0), mode.h(1.0), mode.h(2.0)];
             let mut want = [0.0, 0.0];
             for &p in &freq {
@@ -701,9 +735,13 @@ mod tests {
         // of additive effect 3 at no copies in anyone
         let liability: Vec<f64> = (0..10).map(f64::from).collect();
         let dosage = [0.0f32; 10];
-        let freq = [0.5; 10];
         let obs = Observer::new(&liability, TraitType::Binary { prevalence: 0.5 }).unwrap();
-        let [t1, t2] = cut_targets(EffectMode::Additive, 3.0, &freq, &dosage, &liability, &obs);
+        let targets =
+            |freq| cut_targets(EffectMode::Additive, 3.0, &freq, &dosage, &liability, &obs);
+        let [t1, t2] = targets(AlleleFreq::Sample(0.5));
+        // the sample's frequency is everyone's
+        let each = targets(AlleleFreq::Individual(DVector::from_element(10, 0.5)));
+        assert_eq!([t1, t2], each);
         assert!(t1 > 0.0 && t1 <= 1.0 && t2 > 0.0 && t2 <= 1.0, "{t1} {t2}");
         // everyone at 0 copies: 5 cases; at 1 copy (+3): 8; at 2 (+6): 10
         let (r0, r1, r2) = (0.5, 0.8, 1.0);
@@ -731,13 +769,7 @@ mod tests {
         let y = sim.trait_values(0);
         assert_eq!(y.iter().filter(|&&v| v == 1.0).count(), 600);
         // cases carry more of the genetic value than controls
-        let g: Vec<f64> = (0..y.len())
-            .map(|i| {
-                (sim.causal.iter())
-                    .map(|c| c.effect * c.mode.h(sim.geno.genotypes[(i, c.snp)] as f64))
-                    .sum()
-            })
-            .collect();
+        let g = genetic_value(&sim);
         let mean_in = |case: f64| {
             let v: Vec<f64> = (0..y.len())
                 .filter(|&i| y[i] == case)
