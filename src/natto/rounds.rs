@@ -317,6 +317,14 @@ struct VariantFit {
     cuts: [Option<(f64, f64)>; NUM_CUTS],
 }
 
+/// `v` at `rows` (all of it for `None`).
+fn gather<'a, T: Clone>(v: &'a [T], rows: Option<&[usize]>) -> Cow<'a, [T]> {
+    match rows {
+        None => Cow::Borrowed(v),
+        Some(rows) => Cow::Owned(rows.iter().map(|&i| v[i].clone()).collect()),
+    }
+}
+
 /// Whether a propensity is inside `[trim, 1 - trim]` (and `(0, 1)`): its
 /// sample stays in the cut's contrast.
 fn inside(e: f64, trim: f64) -> bool {
@@ -612,7 +620,9 @@ impl Outcome {
         let n = obs.as_ref().map_or(self.y_all.len(), Vec::len);
         let sample = |k: usize| obs.as_ref().map_or(k, |o| o[k]);
         let mut set_aside = 0;
-        let at_n = |v: &[f64]| -> Vec<f64> { (0..n).map(|k| v[sample(k)]).collect() };
+        // the outcome and expected outcome on the n samples, for every cut
+        let y_n = gather(&self.y_all, obs.as_deref());
+        let m_n = mu.map(|m| gather(m, obs.as_deref()));
         // per cut, its reported (IPW) and tested (overlap) contrasts
         let cuts: [Option<(Contrast, Contrast)>; NUM_CUTS] = std::array::from_fn(|c| {
             let (a, p) = (arms[c].as_ref()?, props[c].as_ref()?);
@@ -639,25 +649,14 @@ impl Outcome {
                     return None;
                 }
             }
-            let test = match &obs {
-                None => {
-                    if overlap_ess(a, e) < self.min_arm_ess {
-                        return None;
-                    }
-                    estimate_overlap(&self.y_all, a, e, mu)
-                }
-                Some(o) => {
-                    let a_n: Vec<bool> = o.iter().map(|&i| a[i]).collect();
-                    let e_n = at_n(e);
-                    if overlap_ess(&a_n, &e_n) < self.min_arm_ess {
-                        return None;
-                    }
-                    estimate_overlap(&at_n(&self.y_all), &a_n, &e_n, mu.map(at_n).as_deref())
-                }
-            };
+            let (a_n, e_n) = (gather(a, obs.as_deref()), gather(e, obs.as_deref()));
+            if overlap_ess(&a_n, &e_n) < self.min_arm_ess {
+                return None;
+            }
+            let test = || estimate_overlap(&y_n, &a_n, &e_n, m_n.as_deref());
             if obs.is_none() && dropped.is_empty() {
                 let effect = estimate_aipw(&self.y_all, a, e, mu.map(|m| (m, m)));
-                return Some((effect, test));
+                return Some((effect, test()));
             }
             // positions among the n samples of the ones kept
             let mut skip = dropped.iter().peekable();
@@ -678,11 +677,12 @@ impl Outcome {
             let m = mu.map(at);
             let contrast =
                 estimate_aipw(&at(&self.y_all), &a, &at(e), m.as_deref().map(|m| (m, m)));
-            Some((contrast.spread(&kept, n), test))
+            Some((contrast.spread(&kept, n), test()))
         });
-        let effects = cuts.each_ref().map(|c| c.as_ref().map(|(e, _)| e));
-        let tests = cuts.each_ref().map(|c| c.as_ref().map(|(_, t)| t));
-        let agg = aggregate(&effects, &tests, self.w0);
+        let agg = aggregate(
+            &cuts.each_ref().map(|c| c.as_ref().map(|(e, t)| (e, t))),
+            self.w0,
+        );
         VariantFit {
             set_aside,
             agg,
@@ -1800,8 +1800,8 @@ mod tests {
                 Some(estimate_overlap(&y, a, &p.e, Some(&m)))
             })
             .collect();
-        let tests: Vec<Option<&Contrast>> = tests.iter().map(Option::as_ref).collect();
-        let want = aggregate(&tests, &tests, 1.0).z_wald.abs();
+        let tests: Vec<_> = (tests.iter()).map(|t| t.as_ref().map(|t| (t, t))).collect();
+        let want = aggregate(&tests, 1.0).z_wald.abs();
         let got = fit.agg.z_wald.abs();
         assert!(
             (got - want).abs() <= 1e-9 * want.max(1.0),
@@ -1848,7 +1848,7 @@ mod tests {
             &ex.props[0].as_ref().unwrap().e,
         );
         let t1 = estimate_overlap(&y, a0, e0, None);
-        let want = t1.theta.abs() / t1.ij_var().sqrt();
+        let want = z_score(t1.theta, t1.ij_var()).abs();
         assert!((fit.agg.z_wald.abs() - want).abs() <= 1e-9 * want);
     }
 

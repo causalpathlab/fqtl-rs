@@ -149,10 +149,9 @@ pub fn estimate_overlap(y: &[f64], a: &[bool], e: &[f64], m: Option<&[f64]>) -> 
     let n = y.len();
     assert!(a.len() == n && e.len() == n, "y, a and e differ in length");
     let resid = |i: usize| y[i] - m.map_or(0.0, |m| m[i]);
-    let weight = |i: usize| if a[i] { 1.0 - e[i] } else { e[i] };
     let (mut sw1, mut sr1, mut sw0, mut sr0) = (0.0, 0.0, 0.0, 0.0);
     for (i, &exposed) in a.iter().enumerate() {
-        let (w, r) = (weight(i), resid(i));
+        let (w, r) = (overlap_weight(exposed, e[i]), resid(i));
         if exposed {
             sw1 += w;
             sr1 += w * r;
@@ -165,7 +164,7 @@ pub fn estimate_overlap(y: &[f64], a: &[bool], e: &[f64], m: Option<&[f64]>) -> 
     let (s1, s0) = (sw1 / n as f64, sw0 / n as f64);
     let psi = (0..n)
         .map(|i| {
-            let (w, r) = (weight(i), resid(i));
+            let (w, r) = (overlap_weight(a[i], e[i]), resid(i));
             if a[i] {
                 w * (r - r1) / s1
             } else {
@@ -183,14 +182,25 @@ pub fn estimate_overlap(y: &[f64], a: &[bool], e: &[f64], m: Option<&[f64]>) -> 
 /// (`1 - e` exposed, `e` unexposed): `(sum w)^2 / sum w^2` per arm. It uses
 /// no outcome, so gating a cut on it cannot bias the test.
 pub fn overlap_ess(a: &[bool], e: &[f64]) -> f64 {
-    let mut s = [[0.0f64; 2]; 2];
+    // per arm (exposed, unexposed): (sum w, sum w^2)
+    let mut sums = [(0.0f64, 0.0f64); 2];
     for (&x, &e) in a.iter().zip(e) {
-        let (arm, w) = if x { (0, 1.0 - e) } else { (1, e) };
-        s[arm][0] += w;
-        s[arm][1] += w * w;
+        let w = overlap_weight(x, e);
+        let s = &mut sums[usize::from(!x)];
+        s.0 += w;
+        s.1 += w * w;
     }
-    let ess = |[sw, sw2]: [f64; 2]| if sw2 > 0.0 { sw * sw / sw2 } else { 0.0 };
-    ess(s[0]).min(ess(s[1]))
+    let ess = |(sw, sw2): (f64, f64)| if sw2 > 0.0 { sw * sw / sw2 } else { 0.0 };
+    ess(sums[0]).min(ess(sums[1]))
+}
+
+/// A sample's overlap weight: `1 - e` exposed, `e` unexposed.
+fn overlap_weight(exposed: bool, e: f64) -> f64 {
+    if exposed {
+        1.0 - e
+    } else {
+        e
+    }
 }
 
 #[cfg(test)]
