@@ -3,6 +3,7 @@ use candle_core::{Device, Tensor};
 use candle_nn::VarBuilder;
 
 use super::super::CoefPrior;
+use super::ops::Design;
 use super::traits::{LocalReparamMoments, VariationalDistribution};
 use super::variational_gaussian::GaussianVar;
 use super::variational_susie::SusieVar;
@@ -16,9 +17,9 @@ pub struct RegressionSgvb {
     q: Box<dyn VariationalDistribution + Send + Sync>,
     prior: GaussianPrior,
     /// X, (n, p)
-    x_design: Tensor,
+    x_design: Design,
     /// X ⊙ X, for the variance of η
-    x_sq: Tensor,
+    x_sq: Design,
 }
 
 impl RegressionSgvb {
@@ -41,8 +42,8 @@ impl RegressionSgvb {
         Ok(Self {
             q,
             prior: GaussianPrior::new(vb.pp("prior"), 1.0)?,
-            x_sq: x_design.sqr()?,
-            x_design,
+            x_sq: Design::new(x_design.sqr()?),
+            x_design: Design::new(x_design),
         })
     }
 

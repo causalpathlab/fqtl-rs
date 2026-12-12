@@ -1,5 +1,6 @@
 use candle_core::{Result, Tensor};
 
+use super::super::ops::clamp;
 use super::super::traits::BlackBoxLikelihood;
 
 /// y ~ N(η₁, exp(η₂)): η₁ the mean, η₂ the log-variance, clamped to
@@ -19,7 +20,7 @@ impl BlackBoxLikelihood for GaussianLikelihood {
         let [mu, log_var] = etas else {
             candle_core::bail!("the Gaussian likelihood needs a mean and a log-variance");
         };
-        let log_var = log_var.clamp(-10.0, 10.0)?;
+        let log_var = clamp(log_var, -10.0, 10.0)?;
         let scaled_sq = (mu.broadcast_sub(&self.y)?.sqr()? / log_var.exp()?)?;
         // −½ Σ [(y − μ)² / σ² + log σ² + log 2π], the constant added once
         let ln_2pi_total = self.y.elem_count() as f64 * (2.0 * std::f64::consts::PI).ln();

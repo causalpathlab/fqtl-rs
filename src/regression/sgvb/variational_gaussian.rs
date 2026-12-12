@@ -1,6 +1,7 @@
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
+use super::ops::Design;
 use super::traits::{LocalReparamMoments, VariationalDistribution};
 use super::GaussianPrior;
 
@@ -39,14 +40,14 @@ impl VariationalDistribution for GaussianVar {
     /// E[η] = X μ, V[η] = (X⊙X) σ², and the elementwise Gaussian KL.
     fn local_reparam(
         &self,
-        x: &Tensor,
-        x_sq: &Tensor,
+        x: &Design,
+        x_sq: &Design,
         prior: &GaussianPrior,
     ) -> Result<LocalReparamMoments> {
         let var = self.var()?;
         Ok(LocalReparamMoments {
-            eta_mean: x.matmul(&self.mean)?,
-            eta_var: x_sq.matmul(&var)?,
+            eta_mean: x.mul(&self.mean)?,
+            eta_var: x_sq.mul(&var)?,
             kl: prior.kl_elements(&self.mean, &var)?.sum_all()?,
         })
     }

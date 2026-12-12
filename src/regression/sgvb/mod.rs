@@ -4,6 +4,7 @@
 mod gaussian_prior;
 mod likelihood;
 mod model;
+mod ops;
 mod traits;
 mod variational_gaussian;
 mod variational_susie;
