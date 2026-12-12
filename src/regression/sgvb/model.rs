@@ -17,9 +17,7 @@ pub struct RegressionSgvb {
     q: Box<dyn VariationalDistribution + Send + Sync>,
     prior: GaussianPrior,
     /// X, (n, p)
-    x_design: Design,
-    /// X ⊙ X, for the variance of η
-    x_sq: Design,
+    design: Design,
 }
 
 impl RegressionSgvb {
@@ -42,8 +40,7 @@ impl RegressionSgvb {
         Ok(Self {
             q,
             prior: GaussianPrior::new(vb.pp("prior"), 1.0)?,
-            x_sq: Design::new(x_design.sqr()?),
-            x_design: Design::new(x_design),
+            design: Design::new(x_design)?,
         })
     }
 
@@ -84,9 +81,7 @@ impl RegressionSgvb {
             eta_mean,
             eta_var,
             kl,
-        } = self
-            .q
-            .local_reparam(&self.x_design, &self.x_sq, &self.prior)?;
+        } = self.q.local_reparam(&self.design, &self.prior)?;
         let (n, k) = eta_mean.dims2()?;
         let eta_std = (eta_var + 1e-8)?.sqrt()?.unsqueeze(0)?;
         let eta_mean = eta_mean.unsqueeze(0)?;

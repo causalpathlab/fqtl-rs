@@ -103,19 +103,14 @@ impl VariationalDistribution for SusieVar {
     /// α_l, so Var[x_i·θ_l] = Σ_j α x²_ij (σ² + μ²) − (Σ_j α x_ij μ)², summed over
     /// the independent effects. The KL is SuSiE's (Wang et al. 2020), summed over
     /// effects l and outputs k: KL(q(γ_l) || uniform) + Σ_j α_lj KL(N(μ_lj, σ²_lj) || prior).
-    fn local_reparam(
-        &self,
-        x: &Design,
-        x_sq: &Design,
-        prior: &GaussianPrior,
-    ) -> Result<LocalReparamMoments> {
+    fn local_reparam(&self, design: &Design, prior: &GaussianPrior) -> Result<LocalReparamMoments> {
         let m = self.effect_moments()?;
         let (l, p, k) = m.first.dims3()?;
         // E[x·θ_l] for every effect in one product: (p, L·k) → (n, L, k)
         let first = m.first.permute((1, 0, 2))?.reshape((p, l * k))?;
-        let eta_l = x.mul(&first)?.reshape((x.dim(0)?, l, k))?;
+        let eta_l = design.mul(&first)?.reshape(((), l, k))?;
         let eta_var = clamp(
-            &(x_sq.mul(&m.second.sum(0)?)? - eta_l.sqr()?.sum(1)?)?,
+            &(design.mul_sq(&m.second.sum(0)?)? - eta_l.sqr()?.sum(1)?)?,
             0.0,
             f32::INFINITY,
         )?;
@@ -235,11 +230,7 @@ mod tests {
         let (logits, mean, ln_std) = two_effects();
         let q = susie_from(&logits, &mean, &ln_std, (2, 3, 1))?;
         let x = design(3)?;
-        let m = q.local_reparam(
-            &Design::new(x.clone()),
-            &Design::new(x.sqr()?),
-            &prior(1.0)?,
-        )?;
+        let m = q.local_reparam(&Design::new(x.clone())?, &prior(1.0)?)?;
         let (eta_mean, eta_var) = (
             m.eta_mean.flatten_all()?.to_vec1::<f64>()?,
             m.eta_var.flatten_all()?.to_vec1::<f64>()?,
@@ -286,11 +277,7 @@ mod tests {
             shape,
         )?;
         let kl: f64 = q
-            .local_reparam(
-                &Design::new(x.clone()),
-                &Design::new(x.sqr()?),
-                &prior(tau as f32)?,
-            )?
+            .local_reparam(&Design::new(x.clone())?, &prior(tau as f32)?)?
             .kl
             .to_scalar()?;
         assert!(kl.abs() < 1e-6, "KL(q || prior) = {kl}, expected 0");
@@ -309,11 +296,7 @@ mod tests {
         let q = susie_from(&logits, &mean, &ln_std, (l, p, k))?;
         let x = design(p)?;
         let kl: f64 = q
-            .local_reparam(
-                &Design::new(x.clone()),
-                &Design::new(x.sqr()?),
-                &prior(tau as f32)?,
-            )?
+            .local_reparam(&Design::new(x.clone())?, &prior(tau as f32)?)?
             .kl
             .to_scalar()?;
 

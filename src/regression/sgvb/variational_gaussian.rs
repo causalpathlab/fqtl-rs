@@ -38,16 +38,11 @@ impl VariationalDistribution for GaussianVar {
     }
 
     /// E[η] = X μ, V[η] = (X⊙X) σ², and the elementwise Gaussian KL.
-    fn local_reparam(
-        &self,
-        x: &Design,
-        x_sq: &Design,
-        prior: &GaussianPrior,
-    ) -> Result<LocalReparamMoments> {
+    fn local_reparam(&self, design: &Design, prior: &GaussianPrior) -> Result<LocalReparamMoments> {
         let var = self.var()?;
         Ok(LocalReparamMoments {
-            eta_mean: x.mul(&self.mean)?,
-            eta_var: x_sq.mul(&var)?,
+            eta_mean: design.mul(&self.mean)?,
+            eta_var: design.mul_sq(&var)?,
             kl: prior.kl_elements(&self.mean, &var)?.sum_all()?,
         })
     }
