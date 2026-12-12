@@ -47,18 +47,6 @@ pub struct LocalReparamMoments {
     pub kl: Tensor,
 }
 
-/// Prior distribution trait.
-pub trait Prior {
-    /// Compute log p(θ) under the prior.
-    ///
-    /// # Arguments
-    /// * `theta` - Parameter samples, shape (S, p, k)
-    ///
-    /// # Returns
-    /// Log prior probability, shape (S,) summed over parameter dimensions
-    fn log_prob(&self, theta: &Tensor) -> Result<Tensor>;
-}
-
 /// Trait for priors that support analytical KL divergence from a Gaussian q.
 ///
 /// Used by the local reparameterization trick to avoid sampling in p-space.

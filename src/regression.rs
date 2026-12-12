@@ -13,7 +13,7 @@ use crate::engine::candle_nn::{AdamW, Optimizer, VarBuilder, VarMap};
 use crate::engine::sgvb::{
     samples_local_reparam_loss, BlackBoxLikelihood, GaussianLikelihood, GaussianPrior,
     GaussianRegressionSgvb, LocalReparamModel, NegativeBinomialLikelihood, PoissonLikelihood,
-    RegressionSgvb, SgvbParams, SusieVar, VariationalDistribution, VariationalOutput,
+    RegressionSgvb, SusieVar, VariationalDistribution, VariationalOutput,
 };
 use anyhow::{ensure, Result};
 use log::info;
@@ -124,15 +124,15 @@ fn train(
     likelihood: &dyn BlackBoxLikelihood,
     optimizer: &mut AdamW,
     num_iterations: usize,
-    config: &SgvbParams,
+    num_mc_samples: usize,
 ) -> Result<()> {
     info!("Training for {num_iterations} iterations");
     for i in 0..num_iterations {
         let samples = models
             .iter()
-            .map(|m| m.forward(config.num_samples))
+            .map(|m| m.forward(num_mc_samples))
             .collect::<candle_core::Result<Vec<_>>>()?;
-        let loss = samples_local_reparam_loss(&samples, likelihood, config.kl_weight)?;
+        let loss = samples_local_reparam_loss(&samples, likelihood)?;
         optimizer.backward_step(&loss)?;
         if i % 50 == 0 || i + 1 == num_iterations {
             let loss: f32 = loss.to_scalar()?;
@@ -161,7 +161,6 @@ pub fn fit_regression(
 
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, x.device());
-    let config = SgvbParams::new(params.num_mc_samples);
 
     let mean: Box<dyn CoefPosterior> = match params.coef_prior {
         CoefPrior::Gaussian => {
@@ -171,7 +170,6 @@ pub fn fit_regression(
                 x,
                 k,
                 GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-                config.clone(),
             )?)
         }
         CoefPrior::Susie { num_components } => {
@@ -182,7 +180,6 @@ pub fn fit_regression(
                 susie,
                 x,
                 GaussianPrior::new(vb.pp("prior_mean"), 1.0)?,
-                config.clone(),
             )?)
         }
     };
@@ -202,7 +199,6 @@ pub fn fit_regression(
                 x_scale,
                 k,
                 GaussianPrior::new(vb.pp(format!("prior_{name}")), 1.0)?,
-                config.clone(),
             )?;
             Some(ScaleFit {
                 name,
@@ -226,7 +222,7 @@ pub fn fit_regression(
         likelihood.as_ref(),
         &mut optimizer,
         params.num_iterations,
-        &config,
+        params.num_mc_samples,
     )?;
     Ok(RegressionFit { mean, scale })
 }

@@ -4,5 +4,5 @@ mod negbinom;
 mod poisson;
 
 pub use gaussian::GaussianLikelihood;
-pub use negbinom::{lgamma_approx, NegativeBinomialLikelihood};
+pub use negbinom::NegativeBinomialLikelihood;
 pub use poisson::PoissonLikelihood;

@@ -1,7 +1,7 @@
 //! Stochastic gradient variational Bayes (SGVB): variational families, priors, likelihoods.
 mod categorical;
 mod gaussian_prior;
-pub mod likelihood;
+mod likelihood;
 mod loss;
 mod regression_linear;
 mod traits;
@@ -10,15 +10,10 @@ mod variational_io;
 mod variational_susie;
 
 pub use gaussian_prior::GaussianPrior;
-pub use likelihood::{
-    lgamma_approx, GaussianLikelihood, NegativeBinomialLikelihood, PoissonLikelihood,
-};
-pub use loss::{antithetic_epsilon, samples_local_reparam_loss, SgvbParams};
+pub use likelihood::{GaussianLikelihood, NegativeBinomialLikelihood, PoissonLikelihood};
+pub use loss::samples_local_reparam_loss;
 pub use regression_linear::{GaussianRegressionSgvb, RegressionSgvb};
-pub use traits::{
-    AnalyticalKL, BlackBoxLikelihood, LocalReparamModel, LocalReparamSample, Prior,
-    VariationalDistribution,
-};
+pub use traits::{BlackBoxLikelihood, LocalReparamModel, VariationalDistribution};
 pub use variational_gaussian::GaussianVar;
 pub use variational_io::VariationalOutput;
 pub use variational_susie::SusieVar;

@@ -9,7 +9,7 @@ use crate::engine::sgvb::BlackBoxLikelihood;
 /// ```text
 /// lgamma(x) ≈ -2.081061466 - x + 0.0833333/(x+3) - log(x*(1+x)*(2+x)) + (2.5+x)*log(x+3)
 /// ```
-pub fn lgamma_approx(x: &Tensor) -> Result<Tensor> {
+fn lgamma_approx(x: &Tensor) -> Result<Tensor> {
     // Clamp x to avoid log(0) issues
     let x_safe = x.clamp(1e-6f32, f32::MAX)?;
 

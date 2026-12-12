@@ -5,7 +5,8 @@
 //! <run>/run.json             RunSpec: tasks (argv each), resources, executor
 //!       bin/fqtl             the binary every task runs (copied at submit)
 //!       events.tsv           submit, resubmit and cancel, with times
-//!       local.json           the local runner's pid, written when it starts
+//!       local.json           the local runner's pid, written by the server that starts it
+//!       logs/local.log       the local runner's log
 //!       tasks/<i>/started.json, exit.json, log
 //!       tasks/.attempts/<i>.<n>/   earlier attempts, moved aside by resubmit
 //! ```
