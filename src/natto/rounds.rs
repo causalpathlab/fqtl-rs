@@ -5,8 +5,9 @@
 //! contrast of potential-outcome means with its own cross-fitted logistic
 //! propensity and a cross-fitted expected outcome on the same covariates
 //! (`W` and the selected effects' `eta`); the two cuts are merged into one
-//! effect by ABF weights and tested jointly by a Wald z; a single-effect
-//! softmax selects one variant per round;
+//! effect by ABF weights and tested jointly by a Wald z of their
+//! overlap-weighted contrasts (below); a single-effect softmax selects one
+//! variant per round;
 //! and the selection re-enters only the *propensity* models of the other
 //! variants, as the confounder `eta_j = sum_{k != j} alpha_k theta_k G_k`. The
 //! outcome is never residualized.
@@ -22,10 +23,21 @@
 //! asymptotically equal to the plain form `mean((A - e)(Y - m) / (e (1 - e)))`.
 //! With [`Estimator::Hajek`] the expected outcome is a constant: the Hájek
 //! contrast.
+//!
+//! Reported and tested contrasts differ in their weights. The reported effect
+//! is the IPW-weighted contrast above (the average effect, on the samples
+//! whose propensity is inside `[trim, 1 - trim]`). The Wald z that selects and
+//! stops is of the overlap-weighted contrasts, weights `A (1 - e)` and
+//! `(1 - A) e`, on every sample: their target is zero exactly when the IPW
+//! one is, and bounded weights keep the IJ variance from resting on the few
+//! samples with `1/e` near `1/trim`, which made the null z heavy-tailed at
+//! QTL sample sizes. A cut whose smaller arm has an effective size under
+//! overlap weights below [`NattoParams::min_arm_ess`] is neither reported
+//! nor tested.
 
 use super::abf::{aggregate, Aggregate};
 use super::expected::{Features, KernelRidge};
-use super::ipw::{estimate_aipw, z_score, Contrast};
+use super::ipw::{estimate_aipw, estimate_overlap, overlap_ess, z_score, Contrast};
 use super::logistic::{crossfit_propensities, round6, CrossFit, FoldDesigns, Folds, LogitParams};
 use crate::genomics::alleles::exposed;
 use crate::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
@@ -93,6 +105,10 @@ pub struct NattoParams {
     pub prior_sd_ratio: f64,
     /// A cut is dropped if either arm has fewer samples in some training fold.
     pub min_arm: usize,
+    /// A cut is dropped if its smaller arm's effective size under overlap
+    /// weights, `(sum w)^2 / sum w^2` with `w = 1 - e` exposed and `e`
+    /// unexposed, is below this; it uses no outcome.
+    pub min_arm_ess: f64,
     /// `eta` enters as a factor of at most this many levels (else quantile bins).
     pub max_eta_levels: usize,
     /// Ridge on the propensity coefficients (all but the intercept).
@@ -125,6 +141,7 @@ impl Default for NattoParams {
             cutoff: None,
             prior_sd_ratio: 0.2,
             min_arm: 10,
+            min_arm_ess: 20.0,
             max_eta_levels: 8,
             ridge: logit.ridge,
             propensity_max_iter: logit.max_iter,
@@ -145,7 +162,8 @@ pub struct RoundStats {
     /// `theta / se` (0 where the variance is degenerate); anti-conservative
     /// under the null, as the weights favour the cut with the larger |z|.
     pub z: Vec<f64>,
-    /// Joint Wald z of the cuts, with the sign of `theta`: the selection z.
+    /// Joint Wald z of the cuts' overlap-weighted contrasts, with the sign of
+    /// `theta`: the selection z.
     pub z_wald: Vec<f64>,
     /// `[cut][variant]`; NaN where the cut was dropped.
     pub theta_cut: [Vec<f64>; NUM_CUTS],
@@ -297,6 +315,14 @@ struct VariantFit {
     agg: Aggregate,
     /// `(theta, IJ variance)` per cut; the influence functions are not kept.
     cuts: [Option<(f64, f64)>; NUM_CUTS],
+}
+
+/// `v` at `rows` (all of it for `None`).
+fn gather<'a, T: Clone>(v: &'a [T], rows: Option<&[usize]>) -> Cow<'a, [T]> {
+    match rows {
+        None => Cow::Borrowed(v),
+        Some(rows) => Cow::Owned(rows.iter().map(|&i| v[i].clone()).collect()),
+    }
 }
 
 /// Whether a propensity is inside `[trim, 1 - trim]` (and `(0, 1)`): its
@@ -514,6 +540,8 @@ struct Outcome {
     w0: f64,
     /// Fewest observed samples in each arm of a cut that is estimated.
     min_arm: usize,
+    /// See [`NattoParams::min_arm_ess`].
+    min_arm_ess: f64,
     /// A cut's samples with a propensity outside `[trim, 1 - trim]` are dropped.
     trim: f64,
     /// See [`NattoParams::max_trimmed`].
@@ -547,6 +575,7 @@ impl Outcome {
             obs: (obs.len() < n).then_some(obs),
             w0: (params.prior_sd_ratio * ysd).powi(2),
             min_arm: params.min_arm,
+            min_arm_ess: params.min_arm_ess,
             trim: params.trim,
             max_trimmed: params.max_trimmed,
         })
@@ -570,7 +599,11 @@ impl Outcome {
     /// `[trim, 1 - trim]`, and is set aside when more than `max_trimmed` of
     /// its samples are dropped that its `base_trimmed` (round 1's trimmed
     /// samples; `None`: never set aside) does not hold, or, on a subset, when
-    /// either arm has fewer than `min_arm` samples.
+    /// either arm has fewer than `min_arm` samples. A cut is also dropped when
+    /// its smaller arm's effective size under overlap weights is below
+    /// `min_arm_ess` ([`overlap_ess`]). Each kept cut is reported by its
+    /// trimmed IPW contrast and tested by its overlap contrast on all `n`
+    /// samples ([`estimate_overlap`]), which needs no trimming.
     /// `left_out`: samples (ascending) also left out, such as the variant's
     /// missing calls. `mu`: the expected outcomes, per sample.
     fn fit(
@@ -587,7 +620,11 @@ impl Outcome {
         let n = obs.as_ref().map_or(self.y_all.len(), Vec::len);
         let sample = |k: usize| obs.as_ref().map_or(k, |o| o[k]);
         let mut set_aside = 0;
-        let cuts: [Option<Contrast>; NUM_CUTS] = std::array::from_fn(|c| {
+        // the outcome and expected outcome on the n samples, for every cut
+        let y_n = gather(&self.y_all, obs.as_deref());
+        let m_n = mu.map(|m| gather(m, obs.as_deref()));
+        // per cut, its reported (IPW) and tested (overlap) contrasts
+        let cuts: [Option<(Contrast, Contrast)>; NUM_CUTS] = std::array::from_fn(|c| {
             let (a, p) = (arms[c].as_ref()?, props[c].as_ref()?);
             let e = &p.e;
             // the cut's trimmed samples among its n
@@ -612,8 +649,14 @@ impl Outcome {
                     return None;
                 }
             }
+            let (a_n, e_n) = (gather(a, obs.as_deref()), gather(e, obs.as_deref()));
+            if overlap_ess(&a_n, &e_n) < self.min_arm_ess {
+                return None;
+            }
+            let test = || estimate_overlap(&y_n, &a_n, &e_n, m_n.as_deref());
             if obs.is_none() && dropped.is_empty() {
-                return Some(estimate_aipw(&self.y_all, a, e, mu.map(|m| (m, m))));
+                let effect = estimate_aipw(&self.y_all, a, e, mu.map(|m| (m, m)));
+                return Some((effect, test()));
             }
             // positions among the n samples of the ones kept
             let mut skip = dropped.iter().peekable();
@@ -634,13 +677,16 @@ impl Outcome {
             let m = mu.map(at);
             let contrast =
                 estimate_aipw(&at(&self.y_all), &a, &at(e), m.as_deref().map(|m| (m, m)));
-            Some(contrast.spread(&kept, n))
+            Some((contrast.spread(&kept, n), test()))
         });
-        let agg = aggregate(&cuts.each_ref().map(Option::as_ref), self.w0);
+        let agg = aggregate(
+            &cuts.each_ref().map(|c| c.as_ref().map(|(e, t)| (e, t))),
+            self.w0,
+        );
         VariantFit {
             set_aside,
             agg,
-            cuts: cuts.map(|c| c.map(|c| (c.theta, c.ij_var()))),
+            cuts: cuts.map(|c| c.map(|(c, _)| (c.theta, c.ij_var()))),
         }
     }
 }
@@ -1224,6 +1270,10 @@ fn validate(g: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<
         "prior_sd_ratio must be positive"
     );
     ensure!(
+        params.min_arm_ess.is_finite() && params.min_arm_ess >= 0.0,
+        "min_arm_ess must be finite and not negative"
+    );
+    ensure!(
         params.max_eta_levels >= 2,
         "max_eta_levels must be at least 2"
     );
@@ -1725,6 +1775,81 @@ mod tests {
             let full = estimate_aipw(&y, a1, &p1.e, Some((&m, &m)));
             assert_eq!(fit.cuts[1].unwrap().0, full.theta);
         }
+    }
+
+    #[test]
+    fn a_cut_is_tested_by_its_overlap_contrast_on_every_sample() {
+        let (
+            y,
+            out,
+            Exposures {
+                arms, mut props, ..
+            },
+        ) = trim_case();
+        let m: Vec<f64> = y.iter().map(|v| 0.3 * v).collect();
+        // extreme propensities: trimmed from the reported contrast, kept by
+        // the overlap test, whose weights stay bounded
+        set_e(&mut props, 0, |e| {
+            e[5] = 0.001;
+            e[77] = 0.9995;
+        });
+        let fit = out.fit(&arms, &props, &[], Some(&m), &NO_BASELINE);
+        let tests: Vec<Option<Contrast>> = (0..NUM_CUTS)
+            .map(|c| {
+                let (a, p) = (arms[c].as_ref()?, props[c].as_ref()?);
+                Some(estimate_overlap(&y, a, &p.e, Some(&m)))
+            })
+            .collect();
+        let tests: Vec<_> = (tests.iter()).map(|t| t.as_ref().map(|t| (t, t))).collect();
+        let want = aggregate(&tests, 1.0).z_wald.abs();
+        let got = fit.agg.z_wald.abs();
+        assert!(
+            (got - want).abs() <= 1e-9 * want.max(1.0),
+            "{got} vs {want}"
+        );
+        // the reported effect is still the trimmed IPW contrast
+        let ipw = estimate_aipw(
+            &y,
+            arms[0].as_ref().unwrap(),
+            &props[0].as_ref().unwrap().e,
+            Some((&m, &m)),
+        );
+        assert_ne!(
+            fit.cuts[0].unwrap().0,
+            ipw.theta,
+            "IPW drops samples 5 and 77"
+        );
+    }
+
+    #[test]
+    fn a_cut_with_a_thin_effective_arm_is_dropped() {
+        let (y, out, ex) = trim_case();
+        let ess: Vec<f64> = (0..NUM_CUTS)
+            .map(|c| match (&ex.arms[c], &ex.props[c]) {
+                (Some(a), Some(p)) => overlap_ess(a, &p.e),
+                _ => 0.0,
+            })
+            .collect();
+        assert!(
+            ess[1] > 0.0 && ess[1] < ess[0],
+            "G>=2 is the thinner: {ess:?}"
+        );
+        let gated = Outcome {
+            min_arm_ess: (ess[0] + ess[1]) / 2.0,
+            ..out
+        };
+        let fit = gated.fit(&ex.arms, &ex.props, &[], None, &NO_BASELINE);
+        assert!(fit.cuts[1].is_none(), "below the effective size");
+        assert!(fit.cuts[0].is_some());
+        assert_eq!(fit.agg.weights[1], 0.0);
+        // and the test is then the one-cut test of G>=1
+        let (a0, e0) = (
+            ex.arms[0].as_ref().unwrap(),
+            &ex.props[0].as_ref().unwrap().e,
+        );
+        let t1 = estimate_overlap(&y, a0, e0, None);
+        let want = z_score(t1.theta, t1.ij_var()).abs();
+        assert!((fit.agg.z_wald.abs() - want).abs() <= 1e-9 * want);
     }
 
     #[test]

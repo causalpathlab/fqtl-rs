@@ -157,6 +157,14 @@ pub struct FitNattoArgs {
 
     #[arg(
         long,
+        default_value_t = 20.0,
+        help_heading = "NATTO",
+        help = "Drop a cut if its smaller arm's effective sample size under overlap weights is below this"
+    )]
+    pub min_arm_ess: f64,
+
+    #[arg(
+        long,
         default_value_t = 8,
         help_heading = "NATTO",
         help = "Max factor levels of each eta (else quantile bins)"
@@ -277,6 +285,7 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
             .or_else(|| args.genes.genes.is_none().then(|| bonferroni_cutoff(p))),
         prior_sd_ratio: args.prior_sd_ratio,
         min_arm: args.min_arm,
+        min_arm_ess: args.min_arm_ess,
         max_eta_levels: args.max_eta_levels,
         propensity_max_iter: args.propensity_num_iterations,
         propensity_tol: args.propensity_tol,

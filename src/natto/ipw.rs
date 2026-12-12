@@ -126,6 +126,83 @@ pub fn estimate_aipw(y: &[f64], a: &[bool], e: &[f64], mu: Option<(&[f64], &[f64
     }
 }
 
+/// Overlap-weighted AIPW contrast with an expected outcome `m` shared by both
+/// arms (`None`: `m = 0`, the overlap-weighted Hájek contrast):
+/// `theta = R1 - R0` with `R1 = sum A (1-e)(Y - m) / sum A (1-e)` and
+/// `R0 = sum (1-A) e (Y - m) / sum (1-A) e` (Li, Morgan & Zaslavsky 2018).
+///
+/// Its target is the overlap-weighted effect, which is zero whenever the
+/// exposure has no effect given the propensity's covariates, as the IPW
+/// contrast's is; its weights are bounded by 1, so no sample dominates the
+/// variance when a propensity is near 0 or 1. NATTO tests with it and reports
+/// the IPW contrast ([`estimate_aipw`]).
+///
+/// Influence function (`e` and `m` fixed, as under cross-fitting), with
+/// `s1 = mean(A(1-e))` and `s0 = mean((1-A)e)`:
+/// `psi_i = A_i(1-e_i)(Y_i - m_i - R1)/s1 - (1-A_i)e_i(Y_i - m_i - R0)/s0`.
+/// With `m = None` the contrast is not orthogonal to the propensity, so
+/// `psi`, which treats the cross-fitted `e` as known, leaves out the
+/// propensity's estimation; estimating it lowers the variance (Hirano, Imbens
+/// & Ridder 2003), so the IJ variance is then conservative.
+/// Both arms must have positive weight, or `theta` and `psi` are NaN.
+pub fn estimate_overlap(y: &[f64], a: &[bool], e: &[f64], m: Option<&[f64]>) -> Contrast {
+    let n = y.len();
+    assert!(a.len() == n && e.len() == n, "y, a and e differ in length");
+    let resid = |i: usize| y[i] - m.map_or(0.0, |m| m[i]);
+    let (mut sw1, mut sr1, mut sw0, mut sr0) = (0.0, 0.0, 0.0, 0.0);
+    for (i, &exposed) in a.iter().enumerate() {
+        let (w, r) = (overlap_weight(exposed, e[i]), resid(i));
+        if exposed {
+            sw1 += w;
+            sr1 += w * r;
+        } else {
+            sw0 += w;
+            sr0 += w * r;
+        }
+    }
+    let (r1, r0) = (sr1 / sw1, sr0 / sw0);
+    let (s1, s0) = (sw1 / n as f64, sw0 / n as f64);
+    let psi = (0..n)
+        .map(|i| {
+            let (w, r) = (overlap_weight(a[i], e[i]), resid(i));
+            if a[i] {
+                w * (r - r1) / s1
+            } else {
+                -w * (r - r0) / s0
+            }
+        })
+        .collect();
+    Contrast {
+        theta: r1 - r0,
+        psi,
+    }
+}
+
+/// Kish's effective sample size of the smaller arm under overlap weights
+/// (`1 - e` exposed, `e` unexposed): `(sum w)^2 / sum w^2` per arm. It uses
+/// no outcome, so gating a cut on it cannot bias the test.
+pub fn overlap_ess(a: &[bool], e: &[f64]) -> f64 {
+    // per arm (exposed, unexposed): (sum w, sum w^2)
+    let mut sums = [(0.0f64, 0.0f64); 2];
+    for (&x, &e) in a.iter().zip(e) {
+        let w = overlap_weight(x, e);
+        let s = &mut sums[usize::from(!x)];
+        s.0 += w;
+        s.1 += w * w;
+    }
+    let ess = |(sw, sw2): (f64, f64)| if sw2 > 0.0 { sw * sw / sw2 } else { 0.0 };
+    ess(sums[0]).min(ess(sums[1]))
+}
+
+/// A sample's overlap weight: `1 - e` exposed, `e` unexposed.
+fn overlap_weight(exposed: bool, e: f64) -> f64 {
+    if exposed {
+        1.0 - e
+    } else {
+        e
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +365,76 @@ mod tests {
         }
         let mean_z2 = z2 / reps as f64;
         assert!((0.7..1.3).contains(&mean_z2), "mean z^2 {mean_z2}");
+    }
+
+    #[test]
+    fn overlap_contrast_matches_its_formula() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let n = 400;
+        let e: Vec<f64> = (0..n).map(|_| rng.random_range(0.02..0.98)).collect();
+        let a: Vec<bool> = e.iter().map(|&e| rng.random::<f64>() < e).collect();
+        let m: Vec<f64> = (0..n).map(|_| rng.random::<f64>()).collect();
+        let y: Vec<f64> = (0..n)
+            .map(|i| m[i] + 0.3 * a[i] as u8 as f64 + rng.random::<f64>())
+            .collect();
+        let c = estimate_overlap(&y, &a, &e, Some(&m));
+        // written out: overlap-weighted arm means of y - m
+        let arm = |x: bool| {
+            let w = |i: usize| if x { 1.0 - e[i] } else { e[i] };
+            let idx = (0..n).filter(|&i| a[i] == x);
+            let sw: f64 = idx.clone().map(w).sum();
+            (
+                idx.map(|i| w(i) * (y[i] - m[i])).sum::<f64>() / sw,
+                sw / n as f64,
+            )
+        };
+        let ((r1, s1), (r0, s0)) = (arm(true), arm(false));
+        assert!((c.theta - (r1 - r0)).abs() < 1e-12);
+        for i in 0..n {
+            let want = if a[i] {
+                (1.0 - e[i]) * (y[i] - m[i] - r1) / s1
+            } else {
+                -e[i] * (y[i] - m[i] - r0) / s0
+            };
+            assert!((c.psi[i] - want).abs() < 1e-12);
+        }
+        assert!(c.psi.iter().sum::<f64>().abs() < 1e-9, "psi has mean zero");
+    }
+
+    #[test]
+    fn overlap_ess_counts_equal_weights_and_shrinks_with_unequal_ones() {
+        let a = [true, true, true, false, false];
+        assert!((overlap_ess(&a, &[0.5; 5]) - 2.0).abs() < 1e-12);
+        // one exposed sample carries almost all the weight
+        let ess = overlap_ess(&a, &[0.01, 0.99, 0.99, 0.5, 0.5]);
+        assert!(ess < 1.1, "{ess}");
+        assert_eq!(
+            overlap_ess(&[true, true], &[0.5, 0.5]),
+            0.0,
+            "no unexposed arm"
+        );
+    }
+
+    #[test]
+    fn overlap_null_z_is_calibrated_with_extreme_propensities() {
+        // propensities down to 0.005: IPW weights up to 200, overlap's at most 1
+        let (n, reps) = (500, 400);
+        let mut rng = StdRng::seed_from_u64(9);
+        let x: Vec<f64> = (0..n).map(|_| StandardNormal.sample(&mut rng)).collect();
+        let e: Vec<f64> = x.iter().map(|&x| sigmoid(-3.0 + 1.5 * x)).collect();
+        let a: Vec<bool> = e.iter().map(|&e| rng.random::<f64>() < e).collect();
+        let mut z2 = 0.0;
+        for _ in 0..reps {
+            let y: Vec<f64> = (0..n)
+                .map(|i| {
+                    let v: f64 = StandardNormal.sample(&mut rng);
+                    x[i] + v
+                })
+                .collect();
+            let c = estimate_overlap(&y, &a, &e, Some(&x));
+            z2 += c.theta * c.theta / c.ij_var();
+        }
+        let mean_z2 = z2 / reps as f64;
+        assert!((0.8..1.2).contains(&mean_z2), "mean z^2 {mean_z2}");
     }
 }

@@ -27,25 +27,33 @@ pub struct Aggregate {
     pub weights: Vec<f64>,
 }
 
-/// Combine the available cuts (`None` = dropped): weights `w_c ∝ ABF_c`, held
-/// fixed; `theta = sum w_c theta_c`; combined influence function
-/// `psi = sum w_c psi_c`, so the IJ variance accounts for the cut covariance.
-/// `z_wald` is the joint Wald z of the available cuts (those with a positive,
-/// finite variance), with the sign of `theta`. With no cut available, the
-/// variant gets `theta = 0`, infinite variance and `z_wald = 0`.
-pub fn aggregate(cuts: &[Option<&Contrast>], w0: f64) -> Aggregate {
-    // per cut, its IJ variance when positive and finite; cuts without one carry
-    // no weight and are not tested
-    let usable: Vec<Option<(&Contrast, f64)>> = cuts
-        .iter()
+/// A contrast's IJ variance when that is positive and finite.
+fn usable_var(c: &Contrast) -> Option<f64> {
+    Some(c.ij_var()).filter(|&v| v > 0.0 && v.is_finite())
+}
+
+/// Combine the available cuts (`None` = dropped), each given as its reported
+/// contrast and the contrast it is tested by (NATTO tests by the
+/// overlap-weighted one): weights `w_c ∝ ABF_c` of the reported effects,
+/// held fixed; `theta = sum w_c theta_c`; combined influence function
+/// `psi = sum w_c psi_c`, so the IJ variance accounts for the cut
+/// covariance. `z_wald` is the joint Wald z of the tested contrasts of the
+/// cuts usable in both (a positive, finite variance), with the sign of
+/// `theta`. With no cut available, the variant gets `theta = 0`, infinite
+/// variance and `z_wald = 0`.
+pub fn aggregate(cuts: &[Option<(&Contrast, &Contrast)>], w0: f64) -> Aggregate {
+    // per cut, its reported and tested contrasts with their variances when
+    // both are usable; other cuts carry no weight and are not tested
+    type Usable<'a> = ((&'a Contrast, f64), (&'a Contrast, f64));
+    let usable: Vec<Option<Usable>> = (cuts.iter())
         .map(|c| {
-            c.map(|c| (c, c.ij_var()))
-                .filter(|&(_, v)| v > 0.0 && v.is_finite())
+            let (e, t) = (*c)?;
+            Some(((e, usable_var(e)?), (t, usable_var(t)?)))
         })
         .collect();
     let labf: Vec<f64> = usable
         .iter()
-        .map(|u| u.map_or(f64::NEG_INFINITY, |(c, v)| log_abf(c.theta, v, w0)))
+        .map(|u| u.map_or(f64::NEG_INFINITY, |((c, v), _)| log_abf(c.theta, v, w0)))
         .collect();
     let Some(weights) = normalize_log_weights(&labf) else {
         return Aggregate {
@@ -56,11 +64,11 @@ pub fn aggregate(cuts: &[Option<&Contrast>], w0: f64) -> Aggregate {
         };
     };
 
-    let n = cuts.iter().flatten().next().map_or(0, |c| c.psi.len());
+    let n = cuts.iter().flatten().next().map_or(0, |(c, _)| c.psi.len());
     let mut psi = vec![0.0; n];
     let mut theta = 0.0;
     for (c, &w) in cuts.iter().zip(&weights) {
-        if let Some(c) = c {
+        if let Some((c, _)) = c {
             theta += w * c.theta;
             for (p, q) in psi.iter_mut().zip(&c.psi) {
                 *p += w * q;
@@ -68,7 +76,7 @@ pub fn aggregate(cuts: &[Option<&Contrast>], w0: f64) -> Aggregate {
         }
     }
     let var = ij_var(&psi);
-    let tested: Vec<(&Contrast, f64)> = usable.into_iter().flatten().collect();
+    let tested: Vec<(&Contrast, f64)> = usable.iter().flatten().map(|&(_, t)| t).collect();
     let z_wald = wald_z(&tested).copysign(theta);
     Aggregate {
         theta,
@@ -103,6 +111,11 @@ fn wald_z(cuts: &[(&Contrast, f64)]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cuts tested by their own contrasts.
+    fn same<'a>(cuts: &[Option<&'a Contrast>]) -> Vec<Option<(&'a Contrast, &'a Contrast)>> {
+        cuts.iter().map(|c| c.map(|c| (c, c))).collect()
+    }
     use crate::genomics::alleles::exposed;
     use crate::natto::ipw::{estimate_aipw, z_score};
     use rand::rngs::StdRng;
@@ -137,7 +150,7 @@ mod tests {
     #[test]
     fn wald_single_cut_is_the_cut_z() {
         let c = contrast(-0.3, vec![1.0, -1.0, 2.0, -2.0, 0.5, -0.5]);
-        let a = aggregate(&[None, Some(&c)], 0.04);
+        let a = aggregate(&same(&[None, Some(&c)]), 0.04);
         let zc = z_score(c.theta, c.ij_var());
         assert!((a.z_wald - zc).abs() < 1e-9, "{} vs {}", a.z_wald, zc);
     }
@@ -145,7 +158,7 @@ mod tests {
     #[test]
     fn wald_sign_follows_the_effect() {
         let [c1, c2] = cut_contrasts(2_000, 0.3, |g| -0.3 * g as f64, 5);
-        let a = aggregate(&[Some(&c1), Some(&c2)], 0.04);
+        let a = aggregate(&same(&[Some(&c1), Some(&c2)]), 0.04);
         assert!(
             a.theta < 0.0 && a.z_wald < 0.0,
             "theta {} z {}",
@@ -157,7 +170,7 @@ mod tests {
     #[test]
     fn wald_identical_cuts_fall_back_to_one_df() {
         let c = contrast(0.2, vec![1.0, -1.0, 2.0, -2.0, 0.5, -0.5]);
-        let a = aggregate(&[Some(&c), Some(&c)], 0.04);
+        let a = aggregate(&same(&[Some(&c), Some(&c)]), 0.04);
         let zc = z_score(c.theta, c.ij_var());
         assert!((a.z_wald - zc).abs() < 1e-6, "{} vs {}", a.z_wald, zc);
     }
@@ -166,10 +179,10 @@ mod tests {
     fn degenerate_cut_is_left_out_of_the_wald_test() {
         let good = contrast(0.3, vec![1.0, -1.0, 2.0, -2.0, 0.5, -0.5]);
         let flat = contrast(0.7, vec![0.0; 6]);
-        let a = aggregate(&[Some(&good), Some(&flat)], 0.04);
+        let a = aggregate(&same(&[Some(&good), Some(&flat)]), 0.04);
         let zc = z_score(good.theta, good.ij_var());
         assert!((a.z_wald - zc).abs() < 1e-9, "{} vs {}", a.z_wald, zc);
-        let b = aggregate(&[Some(&flat), Some(&flat)], 0.04);
+        let b = aggregate(&same(&[Some(&flat), Some(&flat)]), 0.04);
         assert_eq!(b.z_wald, 0.0);
     }
 
@@ -178,7 +191,7 @@ mod tests {
         let z: Vec<f64> = (0..500)
             .map(|r| {
                 let [c1, c2] = cut_contrasts(1_000, 0.3, |_| 0.0, 1_000 + r);
-                aggregate(&[Some(&c1), Some(&c2)], 0.04).z_wald
+                aggregate(&same(&[Some(&c1), Some(&c2)]), 0.04).z_wald
             })
             .collect();
         let n = z.len() as f64;
@@ -196,7 +209,7 @@ mod tests {
             let best = z_score(c1.theta, c1.ij_var())
                 .abs()
                 .max(z_score(c2.theta, c2.ij_var()).abs());
-            let a = aggregate(&[Some(&c1), Some(&c2)], 0.04);
+            let a = aggregate(&same(&[Some(&c1), Some(&c2)]), 0.04);
             assert!(
                 a.z_wald.abs() > 0.85 * best,
                 "{what}: wald {} best cut {best}",
@@ -208,7 +221,7 @@ mod tests {
     #[test]
     fn single_cut_passes_through() {
         let c = contrast(0.5, vec![1.0, -1.0, 2.0, -2.0]);
-        let a = aggregate(&[Some(&c), None], 0.04);
+        let a = aggregate(&same(&[Some(&c), None]), 0.04);
         assert_eq!(a.weights, vec![1.0, 0.0]);
         assert!((a.theta - 0.5).abs() < 1e-12);
         assert!((a.var - c.ij_var()).abs() < 1e-12);
@@ -222,13 +235,13 @@ mod tests {
             .collect();
         let strong = contrast(0.5, psi.clone());
         let weak = contrast(0.01, psi);
-        let a = aggregate(&[Some(&strong), Some(&weak)], 0.04);
+        let a = aggregate(&same(&[Some(&strong), Some(&weak)]), 0.04);
         assert!(a.weights[0] > 0.99, "{:?}", a.weights);
     }
 
     #[test]
     fn nothing_available_is_null() {
-        let a = aggregate(&[None, None], 0.04);
+        let a = aggregate(&same(&[None, None]), 0.04);
         assert_eq!(a.z_wald, 0.0);
     }
 }
