@@ -69,7 +69,7 @@ enum Commands {
     FitNatto(FitNattoArgs),
     /// SuSiE fine-mapping on individual-level genotypes and a phenotype (IBSS)
     FitSusie(FitSusieArgs),
-    /// SuSiE fine-mapping from GWAS summary statistics and an LD reference (IBSS, MCMC, or --prs)
+    /// SuSiE fine-mapping from GWAS summary statistics and an LD reference (IBSS or MCMC)
     FitSusieRss(FitSusieRssArgs),
     /// Generic SGVB regression (Gaussian/NB/Poisson likelihoods × mean-field/SuSiE variational)
     FitRegression(FitRegressionArgs),

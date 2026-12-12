@@ -19,14 +19,15 @@
 
 use anyhow::{ensure, Result};
 use candle_core::{DType, Tensor};
-use log::{log, Level};
+use log::{log, warn, Level};
 use nalgebra::DMatrix;
 
+use crate::finemap::result::BlockFitResult;
 use crate::linalg::traits::ConvertMatOps;
 use crate::stats::{
     brent_fmin, log_sum_exp_extended, mean_sd_sample, mixture_mean_se, ser_log_bf, ser_posterior,
 };
-use crate::susie::SUSIE_PRIOR_TOL;
+use crate::susie::{susie_credible_sets, SUSIE_PRIOR_TOL};
 
 /// Parameters for IBSS SuSiE.
 #[derive(Debug, Clone)]
@@ -38,14 +39,10 @@ pub struct IbssParams {
     /// ELBO convergence tolerance
     pub tol: f64,
     /// Prior effect size variance σ²_0: each effect's starting value when
-    /// estimated, else its fixed value. For an individual-level response
-    /// with [`Self::scale_prior_variance`], a fraction of the response's
-    /// variance (susieR's `scaled_prior_variance`).
+    /// estimated, else its fixed value. For an individual-level response, a
+    /// fraction of the response's variance (susieR's
+    /// `scaled_prior_variance`); an RSS response's variance is 1.
     pub prior_variance: f64,
-    /// Whether [`Self::prior_variance`] is a fraction of each individual-level
-    /// response's variance (susieR's default) or a variance itself. An RSS
-    /// response's variance is 1 either way.
-    pub scale_prior_variance: bool,
     /// Estimate each effect's prior variance by maximizing its evidence at
     /// every update (susieR's default); an effect whose best variance is 0
     /// is inactive.
@@ -65,7 +62,6 @@ impl Default for IbssParams {
             max_iter: 100,
             tol: 1e-3,
             prior_variance: 0.2,
-            scale_prior_variance: true,
             estimate_prior_variance: true,
             response: IbssResponse::Individual,
             prior_weights: None,
@@ -193,7 +189,7 @@ impl TraitFit {
         let (mean, sd) = mean_sd_sample(obs);
         let var_y = sd * sd;
         let is_rss = params.response == IbssResponse::Rss;
-        let v0 = if is_rss || !params.scale_prior_variance {
+        let v0 = if is_rss {
             params.prior_variance
         } else {
             params.prior_variance * var_y
@@ -523,6 +519,50 @@ impl Ser<'_> {
             lv.exp()
         }
     }
+}
+
+/// Per-trait IBSS fits (a failed trait gets zero results, with a warning) as
+/// one block result, with credible sets pure in `x` (the genotypes of the
+/// fitted variants), and the number of traits fitted. The ELBO is the mean
+/// over the fitted traits. Posterior means and sds are susieR's
+/// (`coef`, `susie_get_posterior_sd`) per unit of the design's columns.
+/// `traits` names each fit's trait (its column in the caller's block) in
+/// warnings.
+pub(crate) fn ibss_block_result(
+    fits: Vec<Result<IbssResult>>,
+    x: &DMatrix<f32>,
+    traits: &[usize],
+) -> (BlockFitResult, usize) {
+    let (p, t) = (x.ncols(), fits.len());
+    let mut out = BlockFitResult::zeros(p, t, 0.0);
+    let mut num_fitted = 0;
+    for (tt, result) in fits.into_iter().enumerate() {
+        let result = match result {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("IBSS: trait {} skipped: {e}", traits[tt]);
+                continue;
+            }
+        };
+        let (mean, sd) = (result.beta_mean(), result.beta_sd());
+        for j in 0..p {
+            out.pip[(j, tt)] = result.pip[j] as f32;
+            out.posterior_mean[(j, tt)] = mean[j] as f32;
+            out.posterior_se[(j, tt)] = sd[j] as f32;
+        }
+        let alpha: Vec<Vec<f32>> = result
+            .alpha
+            .iter()
+            .map(|a| a.iter().map(|&w| w as f32).collect())
+            .collect();
+        out.credible_sets[tt] = susie_credible_sets(&alpha, Some(&result.active()), x);
+        if let Some(&last_elbo) = result.elbo_trace.last() {
+            out.avg_elbo += last_elbo as f32;
+            num_fitted += 1;
+        }
+    }
+    out.avg_elbo /= num_fitted.max(1) as f32;
+    (out, num_fitted)
 }
 
 #[cfg(test)]

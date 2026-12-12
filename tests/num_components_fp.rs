@@ -145,7 +145,6 @@ fn test_ibss_fp_vs_num_components() -> Result<()> {
             max_iter: 200,
             tol: 1e-6,
             prior_variance: 1.0,
-            scale_prior_variance: false,
             ..IbssParams::default()
         };
         let fit = fit_susie_ibss(&x_t, &y_t, &params)?;
@@ -164,7 +163,6 @@ fn test_rss_ibss_fp_vs_num_components() -> Result<()> {
         ldsc_intercept: false,
         // z-scale: 0.2 of the phenotype variance per effect
         prior_var: Some(0.2 * N as f32),
-        prior_scale: N as f32,
         num_samples: N as f32,
     };
     sweep("IBSS SuSiE-RSS", |l| {

@@ -227,7 +227,6 @@ mod tests {
             lambda: 0.1,
             ldsc_intercept: false,
             prior_var: Some(0.1),
-            prior_scale: n as f32,
             num_samples: n as f32,
         };
         let seed = 9;
