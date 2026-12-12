@@ -184,9 +184,12 @@ impl RssSvd {
     /// LDSC model (Bulik-Sullivan et al. 2015) `z ~ N(0, c R + (n h²/M) R²)`
     /// for `M` variants, the projected scores satisfy
     /// `E[(V'z)²_k] = c λ_k + (n h²/M) λ_k²`, `λ_k = d²_k` the eigenvalues of
-    /// R. OLS of `(V'z)²_k / λ_k` on `λ_k` gives the inflation `c` (the
-    /// intercept, at least 1: no deflation) and `n h²/M` (the slope).
-    /// Components with `λ_k` near 0 carry no information and are left out.
+    /// R. Weighted least squares of `(V'z)²_k` on `(λ_k, λ_k²)`, with no
+    /// constant, gives the inflation `c` (at least 1: no deflation) and
+    /// `n h²/M` (the slope), with weights `1/λ_k²` from the null variance
+    /// `2 c² λ_k²`. Components below 1% of the largest eigenvalue are left
+    /// out: there a GWAS and its reference panel's LD disagree most, and
+    /// the weights would let them dominate.
     ///
     /// * `d_sq` - the eigenvalues λ_k, length K.
     /// * `y_raw` - projected z-scores V'z, as `y_raw[k][t]`.
@@ -197,35 +200,52 @@ impl RssSvd {
         y_raw: &[Vec<f32>],
         num_traits: usize,
     ) -> (Vec<f32>, Vec<f32>) {
-        let top = d_sq.iter().copied().fold(0.0f32, f32::max);
-        let used: Vec<usize> = (0..d_sq.len()).filter(|&k| d_sq[k] > 1e-6 * top).collect();
-        if used.len() < 2 || num_traits == 0 {
-            return (vec![1.0; num_traits], vec![0.0; num_traits]);
+        let null = (vec![1.0; num_traits], vec![0.0; num_traits]);
+        if d_sq.len() < 2 || num_traits == 0 {
+            return null;
         }
-        let k = used.len() as f32;
-        let mean_x = used.iter().map(|&i| d_sq[i]).sum::<f32>() / k;
-        let var_x: f32 = used.iter().map(|&i| (d_sq[i] - mean_x).powi(2)).sum();
-
+        // weighted normal equations of y = c λ + s λ², in f64
+        let floor = 0.01 * d_sq.iter().map(|&l| f64::from(l)).fold(0.0, f64::max);
+        let used: Vec<(usize, f64)> = (d_sq.iter().enumerate())
+            .map(|(k, &l)| (k, f64::from(l)))
+            .filter(|&(_, l)| l >= floor && l > 0.0)
+            .collect();
+        if used.len() < 2 {
+            return null;
+        }
+        let weight = |l: f64| 1.0 / (l * l);
+        let (mut a11, mut a12, mut a22) = (0.0f64, 0.0f64, 0.0f64);
+        for &(_, l) in &used {
+            let w = weight(l);
+            a11 += w * l * l;
+            a12 += w * l * l * l;
+            a22 += w * l * l * l * l;
+        }
+        let det = a11 * a22 - a12 * a12;
+        if det <= 1e-12 * a11 * a22 {
+            return null;
+        }
         (0..num_traits)
             .map(|tt| {
-                let y: Vec<f32> = (used.iter())
-                    .map(|&i| y_raw[i][tt] * y_raw[i][tt] / d_sq[i])
-                    .collect();
-                let mean_y = y.iter().sum::<f32>() / k;
-                let cov: f32 = (used.iter().zip(&y))
-                    .map(|(&i, &yi)| (d_sq[i] - mean_x) * (yi - mean_y))
-                    .sum();
-                let slope = if var_x > 1e-12 { cov / var_x } else { 0.0 };
-                ((mean_y - slope * mean_x).max(1.0), slope)
+                let (mut b1, mut b2) = (0.0f64, 0.0f64);
+                for &(k, l) in &used {
+                    let y2 = f64::from(y_raw[k][tt]).powi(2);
+                    let w = weight(l);
+                    b1 += w * l * y2;
+                    b2 += w * l * l * y2;
+                }
+                let c = (a22 * b1 - a12 * b2) / det;
+                let s = (a11 * b2 - a12 * b1) / det;
+                ((c as f32).max(1.0), s as f32)
             })
             .unzip()
     }
 
-    /// Per-trait LDSC h² of z-scores `z` (variants × traits) from `n`
-    /// samples in this block, at least 0: `slope · M / n` with `M` the
+    /// Per-trait LDSC h² of z-scores `z` (variants × traits) from a GWAS of
+    /// `n` samples in this block, within [0, 1]: `slope · M / n` with `M` the
     /// block's variants (see [`Self::estimate_ldsc_intercept`]). Zeros if the
     /// rank is 2 or less.
-    pub fn block_h2(&self, z: &DMatrix<f32>, n: usize) -> Vec<f32> {
+    pub fn block_h2(&self, z: &DMatrix<f32>, n: f32) -> Vec<f32> {
         let t = z.ncols();
         let kk = self.effective_rank();
         if kk <= 2 {
@@ -240,7 +260,7 @@ impl RssSvd {
         let m = z.nrows() as f32;
         slopes
             .iter()
-            .map(|&s| (s * m / n as f32).max(0.0))
+            .map(|&s| (s * m / n).clamp(0.0, 1.0))
             .collect()
     }
 
@@ -530,6 +550,21 @@ mod tests {
             (mean_z2 - 1.0).abs() < 0.15,
             "mean z² after rescaling {mean_z2}"
         );
+    }
+
+    #[test]
+    fn ld_mismatch_in_tiny_components_does_not_look_like_inflation() {
+        // null scores, plus 20 components of eigenvalue 1e-3 λ_max whose
+        // scores stay at 1 (the GWAS LD departs from the panel's there)
+        let mut lambda: Vec<f32> = (0..200).map(|i| 0.05 + 10.0 * (i as f32 / 200.0)).collect();
+        let mut y = ldsc_scores(&lambda, 1.0, 0.0, 50);
+        lambda.extend([0.01f32; 20]);
+        y.extend((0..20).map(|_| vec![1.0f32; 50]));
+        let (intercepts, slopes) = RssSvd::estimate_ldsc_intercept(&lambda, &y, 50);
+        let mean_a = intercepts.iter().sum::<f32>() / 50.0;
+        let mean_s = slopes.iter().sum::<f32>() / 50.0;
+        assert!(mean_a < 1.15, "intercept {mean_a}");
+        assert!(mean_s.abs() < 0.05, "slope {mean_s}");
     }
 
     #[test]

@@ -165,6 +165,7 @@ fn test_rss_ibss_fp_vs_num_components() -> Result<()> {
         // z-scale: 0.2 of the phenotype variance per effect
         prior_var: Some(0.2 * N as f32),
         prior_scale: N as f32,
+        num_samples: N as f32,
     };
     sweep("IBSS SuSiE-RSS", |l| {
         let fitter = IbssRss {

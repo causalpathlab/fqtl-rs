@@ -96,7 +96,7 @@ where
         // the cached basis is of every variant: only the full group's
         let cached = basis.take_if(|_| group.rows.len() == p);
         let svd = RssSvd::from_basis_or_genotypes(cached, &x_obs, rss.max_rank, rss.lambda)?;
-        let prior_var = rss.start_prior_var(&svd, &z_obs, x_obs.nrows(), num_components);
+        let prior_var = rss.start_prior_var(&svd, &z_obs, num_components);
         log::debug!(
             "{} traits on {} variants: prior_var {prior_var}",
             group.cols.len(),
@@ -124,23 +124,20 @@ pub struct RssParams {
     /// The scale of a prior variance: n (the GWAS sample size) for z-scores,
     /// 1 for phenotypes.
     pub prior_scale: f32,
+    /// The GWAS sample size the z-scores come from (the median over
+    /// variants), for the LDSC h².
+    pub num_samples: f32,
 }
 
 impl RssParams {
     /// The starting prior variance of one effect when fitting the z-scores
-    /// `z` (variants × traits, all observed) of one block whose `n` reference
+    /// `z` (variants × traits, all observed) of one block whose reference
     /// genotypes have the eigen-decomposition `svd`: the given value, else
-    /// h²/L × [`Self::prior_scale`], with h² the block's LDSC estimate averaged
-    /// over the traits.
-    pub fn start_prior_var(
-        &self,
-        svd: &RssSvd,
-        z: &DMatrix<f32>,
-        n: usize,
-        num_components: usize,
-    ) -> f32 {
+    /// h²/L × [`Self::prior_scale`], with h² the block's LDSC estimate (from
+    /// [`Self::num_samples`]) averaged over the traits.
+    pub fn start_prior_var(&self, svd: &RssSvd, z: &DMatrix<f32>, num_components: usize) -> f32 {
         self.prior_var.unwrap_or_else(|| {
-            let h2 = svd.block_h2(z, n);
+            let h2 = svd.block_h2(z, self.num_samples);
             compute_block_prior_var(&h2, num_components, self.prior_scale)
         })
     }
@@ -182,6 +179,7 @@ impl RssRunParams {
             ldsc_intercept: self.ldsc_intercept,
             prior_var: self.prior_var,
             prior_scale: input.median_n as f32,
+            num_samples: input.median_n as f32,
         }
     }
 }
@@ -339,6 +337,7 @@ mod tests {
             // z-scale: the causal z is about 0.3 sqrt(n)
             prior_var: Some(25.0),
             prior_scale: n as f32,
+            num_samples: n as f32,
         }
     }
 
@@ -503,17 +502,17 @@ mod tests {
         let svd = RssSvd::from_genotypes(&x, input.max_rank, 0.1 / 300.0).unwrap();
         let null_z = block_data(300, 15, 2, None, 6).1;
         let rss = run_params().rss_params(&input);
-        let with_signal = rss.start_prior_var(&svd, &input.zscores, 300, 3);
-        let without = rss.start_prior_var(&svd, &null_z, 300, 3);
+        let with_signal = rss.start_prior_var(&svd, &input.zscores, 3);
+        let without = rss.start_prior_var(&svd, &null_z, 3);
         assert!(with_signal > 10.0 * without, "{with_signal} vs {without}");
         // h² / L on the z-score scale: 300 × h² / 3
-        let h2 = svd.block_h2(&input.zscores, 300);
+        let h2 = svd.block_h2(&input.zscores, 300.0);
         let mean = h2.iter().sum::<f32>() / 2.0;
         assert!((with_signal - 100.0 * mean).abs() < 1e-4 * with_signal);
         let given = RssParams {
             prior_var: Some(0.5),
             ..rss
         };
-        assert_eq!(given.start_prior_var(&svd, &input.zscores, 300, 3), 0.5);
+        assert_eq!(given.start_prior_var(&svd, &input.zscores, 3), 0.5);
     }
 }
