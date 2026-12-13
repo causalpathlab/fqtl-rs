@@ -34,6 +34,15 @@
 //! QTL sample sizes. A cut whose smaller arm has an effective size under
 //! overlap weights below [`NattoParams::min_arm_ess`] is neither reported
 //! nor tested.
+//!
+//! The joint Wald test uses the cut covariance estimated from the influence
+//! functions. Where the `G >= 2` arm is small (about 25 homozygotes), that
+//! estimate is noisy and the test runs a little large: on 2000 null
+//! simulations (n = 2000, 40 variants) the rate of false credible sets was
+//! 6.1% at the 5% Bonferroni cutoff, 4.75% with [`Estimator::Hajek`].
+//! A larger `min_arm_ess` lowers it at a large cost in recessive power, and
+//! a pooled residual variance, though calibrated there, is not robust to a
+//! variance that differs by genotype or ancestry, so neither is the default.
 
 use super::abf::{aggregate, Aggregate};
 use super::expected::{Features, KernelRidge};
