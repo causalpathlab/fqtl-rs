@@ -2,7 +2,7 @@ use candle_core::{Result, Tensor};
 
 use super::super::ops::{clamp, fused_log_likelihood, Term};
 use super::super::traits::BlackBoxLikelihood;
-use super::{clamp_log_scale, MAX_LOG_SCALE};
+use super::{clamp_log_scale, clamped_log, mean_var, MAX_LOG_SCALE};
 
 /// y ~ N(η₁, exp(η₂)): η₁ the mean, η₂ the log-variance, clamped to
 /// [−10, 10].
@@ -49,6 +49,12 @@ impl BlackBoxLikelihood for GaussianLikelihood {
             candle_core::bail!("the Gaussian likelihood needs a mean and a log-variance");
         };
         fused_log_likelihood(GaussianTerm, &self.y, etas, || self.candle_ops(mu, log_var))
+    }
+
+    /// The mean and the log-variance of each output.
+    fn null_etas(&self) -> Result<Vec<Tensor>> {
+        let (mean, var) = mean_var(&self.y)?;
+        Ok(vec![mean, clamped_log(&var)?])
     }
 }
 

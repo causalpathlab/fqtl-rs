@@ -9,7 +9,10 @@ use super::common::{at_least, positive, DeviceArgs, RunArgs};
 use fqtl_rs::io::results::output_path;
 use fqtl_rs::io::text::read_lines;
 use fqtl_rs::io::TableFormat;
-use fqtl_rs::regression::{fit_regression, CoefPrior, Likelihood, RegressionParams};
+use fqtl_rs::regression::{
+    fit_regression, write_intercepts, CoefPrior, ConstantColumn, DesignKind, Likelihood,
+    RegressionParams,
+};
 use std::path::{Path, PathBuf};
 
 struct LoadedTensor {
@@ -102,7 +105,7 @@ pub struct FitRegressionArgs {
     #[arg(
         long,
         help_heading = "Input",
-        help = "Design matrix for the scale model, the variance (gaussian) or dispersion (negbin); default: intercept only"
+        help = "Design matrix for the scale model, the log-variance (gaussian) or log-dispersion (negbin), which has its own intercept; default: the intercept only"
     )]
     pub x_var: Option<PathBuf>,
 
@@ -239,14 +242,14 @@ pub fn run(args: &FitRegressionArgs) -> Result<serde_json::Value> {
     let y_loaded = load_tensor(&args.y, &device, args.with_row_names)?;
     info!("  Y shape: {:?}", y_loaded.tensor.dims());
 
-    let x_var = match &args.x_var {
+    let (x_var, x_var_names) = match &args.x_var {
         Some(path) => {
             info!("Loading X_var from {:?}", path);
             let loaded = load_tensor(path, &device, args.with_row_names)?;
             info!("  X_var shape: {:?}", loaded.tensor.dims());
-            Some(loaded.tensor)
+            (Some(loaded.tensor), loaded.col_names)
         }
-        None => None,
+        None => (None, None),
     };
 
     // Use column names from parquet if available, otherwise fall back to CLI args
@@ -265,16 +268,37 @@ pub fn run(args: &FitRegressionArgs) -> Result<serde_json::Value> {
         "Likelihood: {:?}, coefficients: {:?}",
         args.likelihood, args.model
     );
-    let fit = fit_regression(x, y, x_var, &args.params())?;
+    let fit = fit_regression(x, y, x_var, &args.params()).map_err(|e| {
+        // a constant column, by name where there are names
+        let Some(c) = e.downcast_ref::<ConstantColumn>() else {
+            return e;
+        };
+        let (names, design) = match c.design {
+            DesignKind::Mean => (feature_names.as_deref(), "X"),
+            DesignKind::Scale => (x_var_names.as_deref(), "--x-var"),
+        };
+        match names.and_then(|n| n.get(c.column)) {
+            Some(name) => anyhow::anyhow!(
+                "{name:?} of {design} is constant: fit-regression fits an intercept of its own, \
+                 so leave that column out"
+            ),
+            None => e,
+        }
+    })?;
 
     let output_names = output_names.as_deref();
     let path = output_path(&args.run.output, "mean.parquet");
     fit.mean
         .write_parquet(&path, feature_names.as_deref(), output_names)?;
     info!("Saved mean to {path}");
-    if let Some(scale) = &fit.scale {
+    let path = output_path(&args.run.output, "intercept.parquet");
+    write_intercepts(&path, output_names, &fit.intercepts()?)?;
+    info!("Saved intercepts to {path}");
+    if let Some(scale) = fit.scale.as_ref().filter(|s| s.model.has_coefs()) {
         let path = output_path(&args.run.output, &format!("{}.parquet", scale.name));
-        scale.model.write_parquet(&path, None, output_names)?;
+        scale
+            .model
+            .write_parquet(&path, x_var_names.as_deref(), output_names)?;
         info!("Saved {} to {path}", scale.name);
     }
     Ok(summary)

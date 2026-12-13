@@ -2,7 +2,7 @@ use candle_core::{Result, Tensor};
 
 use super::super::ops::{clamp, fused_log_likelihood, lgamma, lgamma_deriv, lgamma_value, Term};
 use super::super::traits::BlackBoxLikelihood;
-use super::{clamp_log_scale, MAX_LOG_SCALE};
+use super::{clamp_log_scale, clamped_log, mean_var, MAX_LOG_SCALE};
 
 /// y ~ NB(μ, r), μ = exp(η₁) the mean and r = exp(η₂) the dispersion, both
 /// log-scales clamped to [−10, 10]; Var(y) = μ + μ²/r.
@@ -73,6 +73,21 @@ impl BlackBoxLikelihood for NegativeBinomialLikelihood {
             fused_log_likelihood(NegbinTerm, &self.y, etas, || self.candle_ops(log_mu, log_r))?;
         ll.broadcast_sub(&self.lgamma_y_plus_1)
     }
+
+    /// The log of each output's mean μ, and its log-dispersion by moments,
+    /// r = μ² / (v − μ) for variance v; with no overdispersion (v ≤ μ), the
+    /// clamp's upper end.
+    fn null_etas(&self) -> Result<Vec<Tensor>> {
+        let (mean, var) = mean_var(&self.y)?;
+        let excess = (&var - &mean)?;
+        let by_moments =
+            clamped_log(&(mean.sqr()? / excess.clamp(f32::MIN_POSITIVE, f32::INFINITY)?)?)?;
+        let none = by_moments
+            .ones_like()?
+            .affine(f64::from(MAX_LOG_SCALE), 0.0)?;
+        let log_r = excess.gt(0.0)?.where_cond(&by_moments, &none)?;
+        Ok(vec![clamped_log(&mean)?, log_r])
+    }
 }
 
 #[cfg(test)]
@@ -80,6 +95,30 @@ mod tests {
     use super::*;
     use crate::regression::sgvb::ops::tests::agree_all;
     use candle_core::{Device, Var};
+
+    /// Each output's intercepts start within the clamp of a log-scale: an
+    /// output of zeros at the lower end of a log-mean, huge counts at the
+    /// upper, and no overdispersion at the upper end of a log-dispersion.
+    #[test]
+    fn null_etas_are_the_moments_within_the_clamp() -> Result<()> {
+        // columns: zeros; 1e9 each; 0, 0, 0, 8 (mean 2, variance 12)
+        let y = Tensor::new(
+            &[[0f32, 1e9, 0.], [0., 1e9, 0.], [0., 1e9, 0.], [0., 1e9, 8.]],
+            &Device::Cpu,
+        )?;
+        let etas = NegativeBinomialLikelihood::new(y)?.null_etas()?;
+        let got: Vec<Vec<f32>> = etas
+            .iter()
+            .map(|e| e.flatten_all()?.to_vec1())
+            .collect::<Result<_>>()?;
+        let want = [[-10.0, 10.0, 2f32.ln()], [10.0, 10.0, 0.4f32.ln()]];
+        for (g, w) in got.iter().zip(want) {
+            for (a, b) in g.iter().zip(w) {
+                assert!((a - b).abs() < 1e-4, "{got:?} vs {want:?}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn matches_the_exact_log_likelihood() -> Result<()> {

@@ -1,30 +1,33 @@
 //! Generic regression by stochastic gradient variational Bayes (SGVB):
 //! `fit-regression`.
 //!
-//! The mean (log-mean for Poisson and negative binomial) is `X β`, with a
-//! mean-field Gaussian or a sum-of-single-effects (SuSiE) posterior for β. The
+//! The mean (log-mean for Poisson and negative binomial) is `b + X β`, with
+//! a per-output intercept b, a point estimate as in a GLM, and a mean-field
+//! Gaussian or a sum-of-single-effects (SuSiE) posterior for β. The
 //! Gaussian and negative-binomial likelihoods also model their scale (the
-//! log-variance or log-dispersion) as `X_scale γ`, with a mean-field Gaussian
-//! posterior for γ; `X_scale` defaults to an intercept. Every model is fitted
-//! by AdamW on the local-reparameterization ELBO.
+//! log-variance or log-dispersion) as `c + X_scale γ`, with a per-output
+//! intercept c, a point estimate too, and a mean-field Gaussian posterior
+//! for γ; without `X_scale`, the intercept alone. Every intercept starts at
+//! the fit with no features. Every model is fitted by AdamW, without
+//! weight decay, on the local-reparameterization ELBO.
 
 mod sgvb;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use candle_core::{DType, Tensor};
-use candle_nn::{AdamW, Optimizer, VarBuilder, VarMap};
+use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap};
 use log::info;
-pub use sgvb::RegressionSgvb;
+pub use sgvb::{write_intercepts, RegressionSgvb};
 use sgvb::{BlackBoxLikelihood, GaussianLikelihood, NegativeBinomialLikelihood, PoissonLikelihood};
 
 /// Likelihood of the response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Likelihood {
-    /// `y ~ N(X β, exp(X_scale γ))`
+    /// `y ~ N(b + X β, exp(c + X_scale γ))`
     Gaussian,
-    /// `y ~ Poisson(exp(X β))`
+    /// `y ~ Poisson(exp(b + X β))`
     Poisson,
-    /// `y ~ NB(exp(X β), exp(X_scale γ))`
+    /// `y ~ NB(exp(b + X β), exp(c + X_scale γ))`
     Negbin,
 }
 
@@ -70,10 +73,25 @@ pub struct ScaleFit {
 
 /// A fitted regression.
 pub struct RegressionFit {
-    /// The model of the mean (`X β`).
+    /// The model of the mean (`b + X β`).
     pub mean: RegressionSgvb,
-    /// The model of the scale (`X_scale γ`); None for Poisson.
+    /// The model of the scale (`c + X_scale γ`); None for Poisson.
     pub scale: Option<ScaleFit>,
+}
+
+impl RegressionFit {
+    /// The intercepts by name, each (1, k): the mean's `intercept`, and the
+    /// scale's `var_intercept` or `disp_intercept`.
+    pub fn intercepts(&self) -> Result<Vec<(String, Tensor)>> {
+        let mut out = vec![("intercept".to_owned(), self.mean.intercept()?)];
+        if let Some(scale) = &self.scale {
+            out.push((
+                format!("{}_intercept", scale.name),
+                scale.model.intercept()?,
+            ));
+        }
+        Ok(out)
+    }
 }
 
 /// `num_iterations` AdamW steps on the negative ELBO of `models`, one per
@@ -105,9 +123,9 @@ fn train(
     Ok(())
 }
 
-/// Fit `y` (samples × outputs) on `x` (samples × features), and the scale on
-/// `x_scale` (default: an intercept; Poisson takes none). Every tensor is
-/// f32, on one device.
+/// Fit `y` (samples × outputs) on `x` (samples × features), and the scale
+/// on `x_scale` if given (Poisson takes none), each with a per-output
+/// intercept. Every tensor is f32, on one device.
 pub fn fit_regression(
     x: Tensor,
     y: Tensor,
@@ -121,11 +139,21 @@ pub fn fit_regression(
         scale_name.is_some() || x_scale.is_none(),
         "a scale design is not used with the Poisson likelihood"
     );
+    ensure_no_constant_column(&x, DesignKind::Mean)?;
 
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, x.device());
+    let device = y.device().clone();
+    let likelihood: Box<dyn BlackBoxLikelihood> = match params.likelihood {
+        Likelihood::Gaussian => Box::new(GaussianLikelihood::new(y)),
+        Likelihood::Poisson => Box::new(PoissonLikelihood::new(y)),
+        Likelihood::Negbin => Box::new(NegativeBinomialLikelihood::new(y)?),
+    };
+    // every intercept starts at the fit with no features
+    let mut starts = likelihood.null_etas()?.into_iter();
+    let mut start = || starts.next().context("a linear predictor with no start");
 
-    let mean = RegressionSgvb::new(vb.pp("mean"), x, k, params.coef_prior)?;
+    let mean = RegressionSgvb::new(vb.pp("mean"), x, k, params.coef_prior, start()?)?;
     match params.coef_prior {
         CoefPrior::Gaussian => info!("Mean module: {p} features"),
         CoefPrior::Susie { num_components } => {
@@ -134,28 +162,35 @@ pub fn fit_regression(
     }
     let scale = match scale_name {
         Some(name) => {
-            let x_scale =
-                x_scale.map_or_else(|| Tensor::ones((n, 1), DType::F32, y.device()), Ok)?;
-            ensure!(
-                x_scale.dim(0)? == n,
-                "the scale design must have as many rows as X"
-            );
+            let x_scale = match x_scale {
+                Some(x_scale) => {
+                    ensure!(
+                        x_scale.dim(0)? == n,
+                        "the scale design must have as many rows as X"
+                    );
+                    ensure_no_constant_column(&x_scale, DesignKind::Scale)?;
+                    x_scale
+                }
+                None => Tensor::zeros((n, 0), DType::F32, &device)?,
+            };
             info!("{name} module: {} features", x_scale.dim(1)?);
-            let model = RegressionSgvb::new(vb.pp(name), x_scale, k, CoefPrior::Gaussian)?;
+            let model =
+                RegressionSgvb::new(vb.pp(name), x_scale, k, CoefPrior::Gaussian, start()?)?;
             Some(ScaleFit { name, model })
         }
         None => None,
     };
 
-    let likelihood: Box<dyn BlackBoxLikelihood> = match params.likelihood {
-        Likelihood::Gaussian => Box::new(GaussianLikelihood::new(y)),
-        Likelihood::Poisson => Box::new(PoissonLikelihood::new(y)),
-        Likelihood::Negbin => Box::new(NegativeBinomialLikelihood::new(y)?),
-    };
     let mut models = vec![&mean];
     models.extend(scale.as_ref().map(|s| &s.model));
     // the optimizer is created after the models, so it holds all their variables
-    let mut optimizer = AdamW::new_lr(varmap.all_vars(), params.learning_rate)?;
+    // no weight decay: it would pull every parameter to 0, a prior of its own
+    let adam = ParamsAdamW {
+        lr: params.learning_rate,
+        weight_decay: 0.0,
+        ..ParamsAdamW::default()
+    };
+    let mut optimizer = AdamW::new(varmap.all_vars(), adam)?;
     train(
         &models,
         likelihood.as_ref(),
@@ -164,6 +199,56 @@ pub fn fit_regression(
         params.num_mc_samples,
     )?;
     Ok(RegressionFit { mean, scale })
+}
+
+/// Which design of [`fit_regression`] a column belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesignKind {
+    /// X, of the mean
+    Mean,
+    /// X_scale, of the scale
+    Scale,
+}
+
+/// A column of a design that is constant but not zero: it would duplicate
+/// the model's own intercept. (A column of zeros, such as a monomorphic
+/// variant, carries no information but duplicates nothing.)
+#[derive(Debug)]
+pub struct ConstantColumn {
+    pub design: DesignKind,
+    pub column: usize,
+}
+
+impl std::fmt::Display for ConstantColumn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let design = match self.design {
+            DesignKind::Mean => "X",
+            DesignKind::Scale => "the scale design",
+        };
+        write!(
+            f,
+            "column {} of {design} is constant: the model has an intercept of its own, \
+             so leave that column out",
+            self.column
+        )
+    }
+}
+
+impl std::error::Error for ConstantColumn {}
+
+/// Refuse a [`ConstantColumn`] of `x` (with two rows or more), found on its
+/// device: only a flag per column comes to the host.
+fn ensure_no_constant_column(x: &Tensor, design: DesignKind) -> Result<()> {
+    if x.dim(0)? < 2 || x.dim(1)? == 0 {
+        return Ok(());
+    }
+    let max = x.max_keepdim(0)?;
+    let constant = (max.eq(&x.min_keepdim(0)?)? * max.ne(0.0)?)?;
+    let flags = constant.flatten_all()?.to_vec1::<u8>()?;
+    match flags.iter().position(|&c| c != 0) {
+        Some(column) => Err(ConstantColumn { design, column }.into()),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -182,6 +267,17 @@ mod tests {
             .map(|i| (0..p).map(|j| x[i * p + j] * beta[j]).sum())
             .collect();
         (x, eta)
+    }
+
+    /// fit-regression's default steps and learning rate
+    /// (src/cli/fit_regression.rs), with 10 draws.
+    fn default_params(likelihood: Likelihood, coef_prior: CoefPrior) -> RegressionParams {
+        RegressionParams {
+            num_iterations: 500,
+            learning_rate: 0.01,
+            num_mc_samples: 10,
+            ..params(likelihood, coef_prior)
+        }
     }
 
     fn params(likelihood: Likelihood, coef_prior: CoefPrior) -> RegressionParams {
@@ -218,6 +314,108 @@ mod tests {
         t.unwrap().flatten_all().unwrap().to_vec1().unwrap()
     }
 
+    /// The mean has a per-output intercept outside the coefficients' prior,
+    /// so effects on a baseline far from 0 (a Gaussian mean of 3, a Poisson
+    /// log-rate of 1) come out unbiased, with the baseline as the intercept.
+    #[test]
+    fn an_offset_baseline_is_the_intercept_not_the_effects() -> Result<()> {
+        let (n, beta) = (2000, [0.25f32, -0.25, 0.0]);
+        let (x, eta) = design(n, 3, &beta, 11);
+        let mut rng = StdRng::seed_from_u64(12);
+        let gauss: Vec<f32> = eta
+            .iter()
+            .map(|e| 3.0 + e + rng.sample::<f32, _>(StandardNormal))
+            .collect();
+        let counts: Vec<f32> = eta
+            .iter()
+            .map(|e| rng.sample(Poisson::new((1.0 + e).exp() as f64).unwrap()) as f32)
+            .collect();
+        for (likelihood, y, baseline) in [
+            (Likelihood::Gaussian, gauss, 3.0),
+            (Likelihood::Poisson, counts, 1.0),
+        ] {
+            let fit = fit(&x, &y, n, 3, &params(likelihood, CoefPrior::Gaussian))?;
+            let got = coefs(&fit);
+            for (b, want) in got.iter().zip(beta) {
+                assert!(
+                    (b - want).abs() < 0.06,
+                    "{likelihood:?}: {got:?} vs {beta:?}"
+                );
+            }
+            let intercept = to_vec(fit.mean.intercept());
+            assert!(
+                (intercept[0] - baseline).abs() < 0.06,
+                "{likelihood:?}: intercept {intercept:?}, true {baseline}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The scale has a per-output intercept of its own, like the mean's:
+    /// the baseline log-variance, with the scale design's effects as its
+    /// coefficients.
+    #[test]
+    fn the_scale_has_its_own_intercept() -> Result<()> {
+        let n = 1000;
+        let (x, eta) = design(n, 2, &[1.0, 0.0], 13);
+        let (x_scale, log_var) = design(n, 1, &[0.5], 14);
+        let mut rng = StdRng::seed_from_u64(15);
+        // log-variance 1 + 0.5 x_scale
+        let y: Vec<f32> = eta
+            .iter()
+            .zip(&log_var)
+            .map(|(m, v)| m + (0.5 * (1.0 + v)).exp() * rng.sample::<f32, _>(StandardNormal))
+            .collect();
+        let fit = fit_regression(
+            Tensor::from_slice(&x, (n, 2), &Device::Cpu)?,
+            Tensor::from_slice(&y, (n, 1), &Device::Cpu)?,
+            Some(Tensor::from_slice(&x_scale, (n, 1), &Device::Cpu)?),
+            &params(Likelihood::Gaussian, CoefPrior::Gaussian),
+        )?;
+        let scale = fit.scale.unwrap().model;
+        let gamma = to_vec(scale.coef_mean());
+        assert_eq!(gamma.len(), 1, "{gamma:?}");
+        assert!((gamma[0] - 0.5).abs() < 0.15, "{gamma:?}");
+        let baseline = to_vec(scale.intercept())[0];
+        assert!((baseline - 1.0).abs() < 0.15, "{baseline}");
+        Ok(())
+    }
+
+    /// At fit-regression's default steps and learning rate, log-variances
+    /// far from 0 (here 8) and log-dispersions are fitted: each scale
+    /// intercept starts at the fit with no features, and no weight decay
+    /// pulls parameters to 0. Started at 0 with AdamW's default decay, a
+    /// log-variance of 8 stopped near 2.4.
+    #[test]
+    fn a_large_scale_is_reached_at_the_default_steps() -> Result<()> {
+        let n = 1000;
+        let (x, eta) = design(n, 1, &[1.0], 17);
+        let mut rng = StdRng::seed_from_u64(18);
+        let gauss: Vec<f32> = eta
+            .iter()
+            .map(|m| m + 4f32.exp() * rng.sample::<f32, _>(StandardNormal))
+            .collect();
+        // NB with mean e^(3 + x) and dispersion 2: log-dispersion ln 2
+        let counts: Vec<f32> = eta
+            .iter()
+            .map(|e| {
+                let mu = (3.0 + e).exp() as f64;
+                let rate: f64 = rng.sample(rand_distr::Gamma::new(2.0, mu / 2.0).unwrap());
+                rng.sample(Poisson::new(rate.max(1e-6)).unwrap()) as f32
+            })
+            .collect();
+        let defaults = |likelihood| default_params(likelihood, CoefPrior::Gaussian);
+        for (likelihood, y, want) in [
+            (Likelihood::Gaussian, gauss, 8.0),
+            (Likelihood::Negbin, counts, 2f32.ln()),
+        ] {
+            let fit = fit(&x, &y, n, 1, &defaults(likelihood))?;
+            let got = to_vec(fit.scale.unwrap().model.intercept())[0];
+            assert!((got - want).abs() < 0.2, "{likelihood:?}: {got} vs {want}");
+        }
+        Ok(())
+    }
+
     /// The mean and the log-variance each recover their effect from their
     /// own design, trained together through one ELBO.
     #[test]
@@ -231,12 +429,7 @@ mod tests {
             .zip(&log_var)
             .map(|(m, v)| m + (0.5 * v).exp() * rng.sample::<f32, _>(StandardNormal))
             .collect();
-        let params = RegressionParams {
-            num_iterations: 500,
-            learning_rate: 0.01,
-            num_mc_samples: 10,
-            ..params(Likelihood::Gaussian, CoefPrior::Gaussian)
-        };
+        let params = default_params(Likelihood::Gaussian, CoefPrior::Gaussian);
         let fit = fit_regression(
             Tensor::from_slice(&x, (n, 5), &Device::Cpu)?,
             Tensor::from_slice(&y, (n, 1), &Device::Cpu)?,
@@ -324,10 +517,10 @@ mod tests {
     }
 
     /// At fit-regression's default steps and learning rate (500, 0.01), a
-    /// Poisson fit lands on the maximum-likelihood estimate and reports
-    /// about its standard errors. With every variational SD starting at 1,
-    /// the fit was still far from both when it stopped: coefficients off by
-    /// up to 1 and SDs 30 times too wide.
+    /// Poisson fit lands on the maximum-likelihood estimate (its intercept
+    /// on the MLE's) and reports about its standard errors. With every
+    /// variational SD starting at 1, the fit was still far from both when it
+    /// stopped: coefficients off by up to 1 and SDs 30 times too wide.
     #[test]
     fn poisson_at_the_default_steps_reaches_the_mle_and_its_standard_errors() {
         let (n, p) = (1000, 6);
@@ -342,18 +535,21 @@ mod tests {
                 rng.sample(Poisson::new(eta.exp() as f64).unwrap()) as f32
             })
             .collect();
-        // fit-regression's default steps and learning rate
-        // (src/cli/fit_regression.rs); 10 draws, not 50, fail and pass the same
-        let defaults = RegressionParams {
-            num_iterations: 500,
-            learning_rate: 0.01,
-            num_mc_samples: 10,
-            ..params(Likelihood::Poisson, CoefPrior::Gaussian)
-        };
-        let got = fit(&x, &y, n, p, &defaults).unwrap();
-        let (b, sd) = (coefs(&got), coef_sds(&got));
+        // 10 draws, not 50, fail and pass the same
+        let defaults = default_params(Likelihood::Poisson, CoefPrior::Gaussian);
+        // the model's own intercept in place of X's column of ones
+        let features: Vec<f32> = x.chunks(p).flat_map(|row| row[1..].to_vec()).collect();
+        let got = fit(&features, &y, n, p - 1, &defaults).unwrap();
         let (mle, se) = poisson_mle(&x, &y, n, p);
-        for j in 0..p {
+        let intercept = to_vec(got.mean.intercept())[0];
+        assert!(
+            (intercept as f64 - mle[0]).abs() < 0.03,
+            "intercept {intercept} vs the MLE {}",
+            mle[0]
+        );
+        let (b, sd) = (coefs(&got), coef_sds(&got));
+        let (mle, se) = (&mle[1..], &se[1..]);
+        for j in 0..p - 1 {
             assert!(
                 (b[j] as f64 - mle[j]).abs() < 0.03,
                 "coefficient {j}: {b:?} vs the MLE {mle:?}"
@@ -384,18 +580,8 @@ mod tests {
                 rng.sample(Poisson::new(rate.max(1e-6)).unwrap()) as f32
             })
             .collect();
-        let x_ones: Vec<f32> = x
-            .chunks(p)
-            .flat_map(|row| row.iter().copied().chain([1.0]))
-            .collect();
-        let negbin = fit(
-            &x_ones,
-            &counts,
-            n,
-            p + 1,
-            &params(Likelihood::Negbin, susie),
-        )
-        .unwrap();
+        // the model's intercept takes the baseline 1
+        let negbin = fit(&x, &counts, n, p, &params(Likelihood::Negbin, susie)).unwrap();
         let b = coefs(&negbin);
         let top = (0..p)
             .max_by(|&i, &j| b[i].abs().total_cmp(&b[j].abs()))
@@ -413,5 +599,33 @@ mod tests {
         assert!(err.is_err());
         let short = Tensor::zeros((4, 1), DType::F32, &Device::Cpu).unwrap();
         assert!(fit_regression(x, short, None, &p).is_err());
+    }
+
+    /// A constant column of X or of the scale design, but zeros, would
+    /// duplicate the intercept: refused, with its design and index.
+    #[test]
+    fn a_constant_column_is_refused() -> Result<()> {
+        let n = 20;
+        let (x, _) = design(n, 2, &[0.0, 0.0], 16);
+        let mut with_ones = x.clone();
+        with_ones.chunks_mut(2).for_each(|row| row[1] = 1.0);
+        let t = |v: &[f32]| Tensor::from_slice(v, (n, 2), &Device::Cpu);
+        let y = Tensor::ones((n, 1), DType::F32, &Device::Cpu)?;
+        let p = params(Likelihood::Gaussian, CoefPrior::Gaussian);
+        let refused = |x, x_scale| {
+            let err = fit_regression(x, y.clone(), x_scale, &p).err().unwrap();
+            let c = err.downcast::<ConstantColumn>().unwrap();
+            (c.design, c.column)
+        };
+        assert_eq!(refused(t(&with_ones)?, None), (DesignKind::Mean, 1));
+        assert_eq!(
+            refused(t(&x)?, Some(t(&with_ones)?)),
+            (DesignKind::Scale, 1)
+        );
+        // a column of zeros (a monomorphic variant) duplicates nothing
+        let mut with_zeros = x.clone();
+        with_zeros.chunks_mut(2).for_each(|row| row[1] = 0.0);
+        fit_regression(t(&with_zeros)?, y.clone(), Some(t(&with_zeros)?), &p)?;
+        Ok(())
     }
 }
