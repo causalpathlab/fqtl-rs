@@ -73,11 +73,25 @@ leave-one-out PCs.
 
 - **`fit-natto`** — NATTO (Nuisance effect Accumulator to Test Treatment Outcome): causal selection of 0/1/2 variants (individual-level).
   Each cut's contrast is AIPW by default, with cross-fitted kernel-ridge expected outcomes on the
-  confounders and the selected effects; `--estimator hajek` gives the Hájek contrast
+  confounders and the selected effects; `--estimator hajek` gives the Hájek contrast.
+  A variant is selected while its joint Wald test of both cuts passes a Bonferroni cutoff
+  at 5% over the block's variants. On 2000 null simulations (n = 2000, 40 variants,
+  covariates driving the phenotype), the default gave a false credible set in 6.1% of
+  them (95% CI 5.1–7.1%).
+  The excess came from variants with about 25 homozygotes,
+  whose `G >= 2` cut has its covariance estimated from few samples.
+  `--estimator hajek` gave 4.75%.
+  Raising `--min-arm-ess` from 20 to 30 gave 5.5%,
+  but recall of a recessive effect at those variants fell from about 70% to under 10%
 - **`fit-susie`** — SuSiE on individual-level genotypes and a phenotype, per LD block,
   as susieR: covariates and an intercept are regressed out of both the phenotype and the
   genotypes (the finemapping vignette's recipe), then `susie()` at its defaults (checked
-  against susieR 0.14.2 in `tests/susier_reference.rs`)
+  against susieR 0.14.2 in `tests/susier_reference.rs`).
+  PIPs are susieR's (`susie_get_pip` with `prune_by_cs = FALSE`):
+  every effect with a nonzero prior variance counts, credible set or not,
+  so a PIP in the middle overstates the chance the variant is causal:
+  in our simulations about 4% of variants with a PIP of 0.2–0.4 were causal.
+  Call variants from the credible sets or a high PIP. The same holds for `fit-susie-rss`
 - **`fit-susie-rss`** — SuSiE from GWAS z-scores and an LD reference panel
   (`--algorithm ibss|mcmc`, IBSS as susieR's `susie_rss`). `--ld-svd FILE` reads each block's LD
   eigen basis from `ld-svd` instead of computing it
