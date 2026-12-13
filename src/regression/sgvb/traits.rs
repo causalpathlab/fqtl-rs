@@ -8,6 +8,11 @@ pub trait BlackBoxLikelihood {
     /// `etas`, each (S, n, k) for S draws, give the log-likelihood of each
     /// draw summed over the data, (S,).
     fn log_likelihood(&self, etas: &[&Tensor]) -> Result<Tensor>;
+
+    /// The linear predictors with no features, one (1, k) per η in the
+    /// order of `etas`, each within its clamp: where a model's intercepts
+    /// start.
+    fn null_etas(&self) -> Result<Vec<Tensor>>;
 }
 
 /// A variational family q(θ) of (p, k) coefficients.

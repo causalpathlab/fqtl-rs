@@ -11,7 +11,7 @@ mod variational_susie;
 
 use gaussian_prior::GaussianPrior;
 pub(super) use likelihood::{GaussianLikelihood, NegativeBinomialLikelihood, PoissonLikelihood};
-pub use model::RegressionSgvb;
+pub use model::{write_intercepts, RegressionSgvb};
 pub(super) use traits::BlackBoxLikelihood;
 
 /// Starting log-SD of every variational coefficient: SD 0.05. Started at 1,

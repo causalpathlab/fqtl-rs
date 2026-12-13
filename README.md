@@ -87,7 +87,10 @@ leave-one-out PCs.
   refuses a file of other individuals, blocks or rank. Traits missing some of a block's
   z-scores still get an SVD of their own variants
 - **`fit-regression`** — generic SGVB regression
-  (`--likelihood gaussian|poisson|negbin` × `--model gaussian|susie`)
+  (`--likelihood gaussian|poisson|negbin` × `--model gaussian|susie`). The mean and the scale
+  (log-variance or log-dispersion, on `--x-var`) each have a per-output intercept, a point
+  estimate outside the coefficients' prior started at the fit with no features
+  (`{out}.intercept.parquet`); a constant column of X or `--x-var` is refused
 
 Flags mean the same thing in every command: `-L/--num-components`, `--num-iterations`,
 `--jobs`, `-o/--output`; for IBSS (`fit-susie`, `fit-susie-rss`), `--tol`; for SGVB

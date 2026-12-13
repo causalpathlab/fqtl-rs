@@ -2,6 +2,7 @@ use candle_core::{Result, Tensor};
 
 use super::super::ops::{fused_log_likelihood, Term};
 use super::super::traits::BlackBoxLikelihood;
+use super::clamped_log;
 
 /// y ~ Poisson(exp(η)): log p = yη − exp(η), without log y!, which does
 /// not depend on η.
@@ -37,6 +38,11 @@ impl BlackBoxLikelihood for PoissonLikelihood {
             candle_core::bail!("the Poisson likelihood takes one linear predictor");
         };
         fused_log_likelihood(PoissonTerm, &self.y, etas, || self.candle_ops(eta))
+    }
+
+    /// The log of each output's mean.
+    fn null_etas(&self) -> Result<Vec<Tensor>> {
+        Ok(vec![clamped_log(&self.y.mean_keepdim(0)?)?])
     }
 }
 
