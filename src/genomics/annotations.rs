@@ -573,10 +573,7 @@ mod tests {
         let rec = parse_gff(words)
             .unwrap()
             .expect("a well-formed CDS line parses");
-        assert_eq!(
-            rec.transcript_id,
-            TranscriptId::Ensembl("TX1".into())
-        );
+        assert_eq!(rec.transcript_id, TranscriptId::Ensembl("TX1".into()));
         // …and the fields that were already parsed are untouched.
         assert_eq!(rec.gene_id, GeneId::Ensembl("GENE1".into()));
         assert_eq!(rec.gene_type, GeneType::CodingGene);
