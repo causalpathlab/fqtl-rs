@@ -36,13 +36,13 @@
 //! nor tested.
 //!
 //! The joint Wald test uses the cut covariance estimated from the influence
-//! functions. Where the `G >= 2` arm is small (about 25 homozygotes), that
-//! estimate is noisy and the test runs a little large: on 2000 null
-//! simulations (n = 2000, 40 variants) the rate of false credible sets was
-//! 6.1% at the 5% Bonferroni cutoff, 4.75% with [`Estimator::Hajek`].
-//! A larger `min_arm_ess` lowers it at a large cost in recessive power, and
-//! a pooled residual variance, though calibrated there, is not robust to a
-//! variance that differs by genotype or ancestry, so neither is the default.
+//! functions, with a small-sample correction of each arm's variance and
+//! Student's `t` on its Welch degrees of freedom as each cut's reference
+//! (see [`estimate_overlap`] and the aggregate's `wald_z`). With a normal
+//! reference the test ran large where an arm was small: on 2000 null
+//! simulations (n = 2000, 40 variants) the rate of false credible sets at the
+//! 5% Bonferroni cutoff was 6.1%, and 4.85% with the small-sample reference;
+//! at n = 200 with 1000 variants, 14% and 2%.
 
 use super::abf::{aggregate, Aggregate};
 use super::expected::{Features, KernelRidge};
@@ -171,8 +171,8 @@ pub struct RoundStats {
     /// `theta / se` (0 where the variance is degenerate); anti-conservative
     /// under the null, as the weights favour the cut with the larger |z|.
     pub z: Vec<f64>,
-    /// Joint Wald z of the cuts' overlap-weighted contrasts, with the sign of
-    /// `theta`: the selection z.
+    /// Joint Wald z of the cuts' overlap-weighted contrasts, each on its
+    /// small-sample reference, with the sign of `theta`: the selection z.
     pub z_wald: Vec<f64>,
     /// `[cut][variant]`; NaN where the cut was dropped.
     pub theta_cut: [Vec<f64>; NUM_CUTS],
@@ -1857,7 +1857,7 @@ mod tests {
             &ex.props[0].as_ref().unwrap().e,
         );
         let t1 = estimate_overlap(&y, a0, e0, None);
-        let want = z_score(t1.theta, t1.ij_var()).abs();
+        let want = t1.z(t1.ij_var()).abs();
         assert!((fit.agg.z_wald.abs() - want).abs() <= 1e-9 * want);
     }
 

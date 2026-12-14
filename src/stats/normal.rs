@@ -1,6 +1,6 @@
 //! Normal quantiles for test statistics, valid in the far tail.
 
-use statrs::distribution::{ContinuousCDF, Normal};
+use statrs::distribution::{ContinuousCDF, Normal, StudentsT};
 
 /// `|z|` of the two-sided normal test with the same p-value as a chi-square
 /// statistic `t` on 2 degrees of freedom (`p = exp(-t/2)`); 0 for `t <= 0`.
@@ -9,6 +9,23 @@ pub fn chi2_2df_to_z(t: f64) -> f64 {
         return 0.0;
     }
     normal_upper_quantile_ln(-0.5 * t - std::f64::consts::LN_2)
+}
+
+/// The normal `z` with the same two-sided p-value as Student's `t` on `df`
+/// degrees of freedom, with the sign of `t`; `t` itself for infinite `df` or
+/// one that is not positive.
+pub fn t_to_z(t: f64, df: f64) -> f64 {
+    let finite_df = df > 0.0 && df.is_finite();
+    if !finite_df || t.is_nan() {
+        return t;
+    }
+    let tail = StudentsT::new(0.0, 1.0, df).map_or(0.0, |d| d.sf(t.abs()));
+    // beyond f64's range the test is decided anyway: keep t
+    if tail > 0.0 {
+        normal_upper_quantile_ln(tail.ln()).copysign(t)
+    } else {
+        t
+    }
 }
 
 /// `z` with `ln P(Z > z) = ln_tail`, `Z ~ N(0, 1)`, for `ln_tail <= ln 0.5`;
@@ -58,5 +75,18 @@ mod tests {
             assert!(w[1] > w[0], "not increasing: {} -> {}", w[0], w[1]);
             assert!(w[1] - w[0] < 1e-2, "jump: {} -> {}", w[0], w[1]);
         }
+    }
+    #[test]
+    fn t_to_z_matches_students_t_tails() {
+        // scipy: norm.isf(t.sf(t, df))
+        for (t, df, want) in [
+            (2.0, 10.0, 1.790409932268829),
+            (4.0, 30.0, 3.552323126199353),
+            (-6.0, 25.0, -4.678818457227241),
+        ] {
+            let z = t_to_z(t, df);
+            assert!((z - want).abs() < 1e-6, "t {t} df {df}: {z} vs {want}");
+        }
+        assert_eq!(t_to_z(-3.5, f64::INFINITY), -3.5);
     }
 }

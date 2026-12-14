@@ -87,22 +87,25 @@ pub fn aggregate(cuts: &[Option<(&Contrast, &Contrast)>], w0: f64) -> Aggregate 
 }
 
 /// `|z|` of the joint Wald test that every cut effect is zero, given each cut
-/// with its (positive, finite) IJ variance; the cut covariance comes from the
-/// influence functions. Two nearly collinear cuts (squared correlation above
-/// `1 - 1e-8`) are tested as one: the cut with the smaller variance.
+/// with its (positive, finite) IJ variance. Each cut is first referred to
+/// Student's `t` on its own degrees of freedom and taken to the normal `z` of
+/// the same p-value; two cuts are then tested jointly on 2 degrees of freedom
+/// with the correlation of their influence functions, so a cut on few degrees
+/// of freedom cannot weaken one on many. Two nearly collinear cuts (squared
+/// correlation above `1 - 1e-8`) are tested as one: the cut with the larger
+/// `|z|`.
 fn wald_z(cuts: &[(&Contrast, f64)]) -> f64 {
     match *cuts {
         [] => 0.0,
-        [(c, v)] => c.theta.abs() / v.sqrt(),
+        [(c, v)] => c.z(v).abs(),
         [(c1, v1), (c2, v2)] => {
-            let v12 = ij_cov(&c1.psi, &c2.psi);
-            let det = v1 * v2 - v12 * v12;
-            if det <= 1e-8 * v1 * v2 {
-                return wald_z(&[if v1 <= v2 { (c1, v1) } else { (c2, v2) }]);
+            // each cut on its own t reference, then jointly on 2 df
+            let (z1, z2) = (c1.z(v1), c2.z(v2));
+            let rho = ij_cov(&c1.psi, &c2.psi) / (v1 * v2).sqrt();
+            if 1.0 - rho * rho <= 1e-8 {
+                return z1.abs().max(z2.abs());
             }
-            let (t1, t2) = (c1.theta, c2.theta);
-            let t = (v2 * t1 * t1 - 2.0 * v12 * t1 * t2 + v1 * t2 * t2) / det;
-            chi2_2df_to_z(t)
+            chi2_2df_to_z((z1 * z1 - 2.0 * rho * z1 * z2 + z2 * z2) / (1.0 - rho * rho))
         }
         _ => panic!("wald_z: at most two cuts"),
     }
@@ -111,6 +114,7 @@ fn wald_z(cuts: &[(&Contrast, f64)]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stats::t_to_z;
 
     /// Cuts tested by their own contrasts.
     fn same<'a>(cuts: &[Option<&'a Contrast>]) -> Vec<Option<(&'a Contrast, &'a Contrast)>> {
@@ -123,7 +127,7 @@ mod tests {
     use rand_distr::{Distribution, StandardNormal};
 
     fn contrast(theta: f64, psi: Vec<f64>) -> Contrast {
-        Contrast { theta, psi }
+        Contrast::normal(theta, psi)
     }
 
     /// Both cut contrasts of a randomized dosage `G ~ Binomial(2, maf)` (true
@@ -243,5 +247,27 @@ mod tests {
     fn nothing_available_is_null() {
         let a = aggregate(&same(&[None, None]), 0.04);
         assert_eq!(a.z_wald, 0.0);
+    }
+    /// A strong cut on many degrees of freedom keeps its strength next to a
+    /// null cut on few: each cut is referred to its own `t`, and the two are
+    /// tested jointly on 2 degrees of freedom.
+    #[test]
+    fn a_thin_null_cut_does_not_weaken_a_strong_one() {
+        // uncorrelated influence functions, each of IJ variance 1/4
+        let strong = Contrast {
+            theta: 10.0 * 0.5,
+            psi: vec![1.0, -1.0, 1.0, -1.0],
+            df: 1_000.0,
+        };
+        let thin = Contrast {
+            theta: 0.1 * 0.5,
+            psi: vec![1.0, 1.0, -1.0, -1.0],
+            df: 19.0,
+        };
+        let a = aggregate(&same(&[Some(&strong), Some(&thin)]), 0.04);
+        let (z1, z2) = (t_to_z(10.0, 1_000.0), t_to_z(0.1, 19.0));
+        let want = chi2_2df_to_z(z1 * z1 + z2 * z2);
+        assert!((a.z_wald - want).abs() < 1e-9, "{} vs {want}", a.z_wald);
+        assert!(a.z_wald > 9.0, "{}", a.z_wald);
     }
 }

@@ -11,15 +11,36 @@
 //! so its double robustness covers the null test only: the effect itself is
 //! consistent only if the propensity is correct.
 
+use crate::stats::t_to_z;
+
 /// Effect estimate of one binary exposure with its influence function.
 #[derive(Debug, Clone)]
 pub struct Contrast {
     pub theta: f64,
     /// `psi_i`, mean zero; IJ variance is `sum psi^2 / n^2`.
     pub psi: Vec<f64>,
+    /// Degrees of freedom of that variance, for a small-sample test
+    /// ([`Contrast::z`]); infinite for a normal one.
+    pub df: f64,
 }
 
 impl Contrast {
+    /// A contrast tested on the normal reference (infinite `df`).
+    pub fn normal(theta: f64, psi: Vec<f64>) -> Self {
+        Self {
+            theta,
+            psi,
+            df: f64::INFINITY,
+        }
+    }
+
+    /// `z` of the test of `theta = 0` given its IJ variance `var`, with
+    /// Student's `t` on [`Contrast::df`] as the reference: the normal `z` of
+    /// the same p-value, with the sign of `theta`.
+    pub fn z(&self, var: f64) -> f64 {
+        t_to_z(z_score(self.theta, var), self.df)
+    }
+
     /// Infinitesimal-jackknife variance `n^-2 sum psi_i^2`.
     pub fn ij_var(&self) -> f64 {
         ij_var(&self.psi)
@@ -120,10 +141,7 @@ pub fn estimate_aipw(y: &[f64], a: &[bool], e: &[f64], mu: Option<(&[f64], &[f64
             (mu1 - mu0 - mean_diff) + resid
         })
         .collect();
-    Contrast {
-        theta: mean_diff + r1 - r0,
-        psi,
-    }
+    Contrast::normal(mean_diff + r1 - r0, psi)
 }
 
 /// Overlap-weighted AIPW contrast with an expected outcome `m` shared by both
@@ -139,7 +157,12 @@ pub fn estimate_aipw(y: &[f64], a: &[bool], e: &[f64], mu: Option<(&[f64], &[f64
 ///
 /// Influence function (`e` and `m` fixed, as under cross-fitting), with
 /// `s1 = mean(A(1-e))` and `s0 = mean((1-A)e)`:
-/// `psi_i = A_i(1-e_i)(Y_i - m_i - R1)/s1 - (1-A_i)e_i(Y_i - m_i - R0)/s0`.
+/// `psi_i = A_i(1-e_i)(Y_i - m_i - R1)/s1 - (1-A_i)e_i(Y_i - m_i - R0)/s0`,
+/// each arm's terms scaled by `sqrt(k / (k - 1))`, `k` the arm's effective
+/// size under the weights (Kish), so that its variance is unbiased for a
+/// weighted mean, as `n / (n - 1)` is for a plain one. `df` is Welch and
+/// Satterthwaite's from the two arms' variances on `k - 1` each: at small
+/// arms the normal reference makes the null z too wide.
 /// With `m = None` the contrast is not orthogonal to the propensity, so
 /// `psi`, which treats the cross-fitted `e` as known, leaves out the
 /// propensity's estimation; estimating it lowers the variance (Hirano, Imbens
@@ -149,32 +172,53 @@ pub fn estimate_overlap(y: &[f64], a: &[bool], e: &[f64], m: Option<&[f64]>) -> 
     let n = y.len();
     assert!(a.len() == n && e.len() == n, "y, a and e differ in length");
     let resid = |i: usize| y[i] - m.map_or(0.0, |m| m[i]);
-    let (mut sw1, mut sr1, mut sw0, mut sr0) = (0.0, 0.0, 0.0, 0.0);
-    for (i, &exposed) in a.iter().enumerate() {
-        let (w, r) = (overlap_weight(exposed, e[i]), resid(i));
-        if exposed {
-            sw1 += w;
-            sr1 += w * r;
-        } else {
-            sw0 += w;
-            sr0 += w * r;
-        }
+    // per arm (exposed, unexposed): sum w, sum w r, sum w^2
+    let mut sums = [[0.0f64; 3]; 2];
+    for (i, &x) in a.iter().enumerate() {
+        let (w, r) = (overlap_weight(x, e[i]), resid(i));
+        let s = &mut sums[usize::from(!x)];
+        s[0] += w;
+        s[1] += w * r;
+        s[2] += w * w;
     }
-    let (r1, r0) = (sr1 / sw1, sr0 / sw0);
-    let (s1, s0) = (sw1 / n as f64, sw0 / n as f64);
-    let psi = (0..n)
+    let mean = sums.map(|[sw, swr, _]| swr / sw);
+    let share = sums.map(|[sw, _, _]| sw / n as f64);
+    let ess = sums.map(|[sw, _, sw2]| kish(sw, sw2));
+    // an arm of effective size 1 or less has no variance to correct: then the
+    // normal reference, uncorrected
+    let small_sample = ess.iter().all(|&k| k > 1.0);
+    let scale = ess.map(|k| {
+        if small_sample {
+            (k / (k - 1.0)).sqrt()
+        } else {
+            1.0
+        }
+    });
+    // per arm: sum psi^2, for the Welch df (the n^-2 cancels)
+    let mut arm_ss = [0.0f64; 2];
+    let psi: Vec<f64> = (0..n)
         .map(|i| {
+            let arm = usize::from(!a[i]);
             let (w, r) = (overlap_weight(a[i], e[i]), resid(i));
+            let p = scale[arm] * w * (r - mean[arm]) / share[arm];
+            arm_ss[arm] += p * p;
             if a[i] {
-                w * (r - r1) / s1
+                p
             } else {
-                -w * (r - r0) / s0
+                -p
             }
         })
         .collect();
+    let df = if small_sample {
+        let [v1, v0] = arm_ss;
+        (v1 + v0).powi(2) / (v1 * v1 / (ess[0] - 1.0) + v0 * v0 / (ess[1] - 1.0))
+    } else {
+        f64::INFINITY
+    };
     Contrast {
-        theta: r1 - r0,
+        theta: mean[0] - mean[1],
         psi,
+        df,
     }
 }
 
@@ -190,8 +234,17 @@ pub fn overlap_ess(a: &[bool], e: &[f64]) -> f64 {
         s.0 += w;
         s.1 += w * w;
     }
-    let ess = |(sw, sw2): (f64, f64)| if sw2 > 0.0 { sw * sw / sw2 } else { 0.0 };
-    ess(sums[0]).min(ess(sums[1]))
+    kish(sums[0].0, sums[0].1).min(kish(sums[1].0, sums[1].1))
+}
+
+/// Kish's effective size `(sum w)^2 / sum w^2` of weights with these sums; 0
+/// with no weight.
+fn kish(sw: f64, sw2: f64) -> f64 {
+    if sw2 > 0.0 {
+        sw * sw / sw2
+    } else {
+        0.0
+    }
 }
 
 /// A sample's overlap weight: `1 - e` exposed, `e` unexposed.
@@ -238,14 +291,7 @@ mod tests {
                 }
             })
             .collect();
-        (
-            m1,
-            m0,
-            Contrast {
-                theta: m1 - m0,
-                psi,
-            },
-        )
+        (m1, m0, Contrast::normal(m1 - m0, psi))
     }
 
     /// W -> A (through `e`) and W -> Y; true effect `effect`. `mu1`, `mu0` are
@@ -390,11 +436,21 @@ mod tests {
         };
         let ((r1, s1), (r0, s0)) = (arm(true), arm(false));
         assert!((c.theta - (r1 - r0)).abs() < 1e-12);
+        // each arm scaled by sqrt(k / (k - 1)), k its Kish effective size
+        let scale = |x: bool| {
+            let w: Vec<f64> = (0..n)
+                .filter(|&i| a[i] == x)
+                .map(|i| if x { 1.0 - e[i] } else { e[i] })
+                .collect();
+            let k = w.iter().sum::<f64>().powi(2) / w.iter().map(|w| w * w).sum::<f64>();
+            (k / (k - 1.0)).sqrt()
+        };
+        let (c1, c0) = (scale(true), scale(false));
         for i in 0..n {
             let want = if a[i] {
-                (1.0 - e[i]) * (y[i] - m[i] - r1) / s1
+                c1 * (1.0 - e[i]) * (y[i] - m[i] - r1) / s1
             } else {
-                -e[i] * (y[i] - m[i] - r0) / s0
+                -c0 * e[i] * (y[i] - m[i] - r0) / s0
             };
             assert!((c.psi[i] - want).abs() < 1e-12);
         }
@@ -436,5 +492,41 @@ mod tests {
         }
         let mean_z2 = z2 / reps as f64;
         assert!((0.8..1.2).contains(&mean_z2), "mean z^2 {mean_z2}");
+    }
+    /// Overlap z on pure noise with a known propensity and a small exposed
+    /// arm (about 16 of 200): with the normal reference its variance is about
+    /// 1.20 and its tail past 2.5 about twice nominal; with the t reference
+    /// but no small-sample variance correction, about 1.06 and 1.3 times.
+    #[test]
+    fn overlap_null_z_is_calibrated_with_a_small_arm() {
+        let (n, reps) = (200, 20_000);
+        let mut rng = StdRng::seed_from_u64(11);
+        let e = vec![0.08; n];
+        let (mut z2, mut beyond) = (0.0, 0usize);
+        for _ in 0..reps {
+            let a: Vec<bool> = (0..n).map(|_| rng.random::<f64>() < 0.08).collect();
+            let y: Vec<f64> = (0..n).map(|_| StandardNormal.sample(&mut rng)).collect();
+            let c = estimate_overlap(&y, &a, &e, None);
+            let z = c.z(c.ij_var());
+            z2 += z * z;
+            beyond += usize::from(z.abs() > 2.5);
+        }
+        let mean_z2 = z2 / reps as f64;
+        // P(|Z| > 2.5) = 0.0124
+        let tail = beyond as f64 / reps as f64 / 0.012_419;
+        assert!((0.97..1.03).contains(&mean_z2), "mean z^2 {mean_z2}");
+        assert!((0.85..1.15).contains(&tail), "tail ratio {tail}");
+    }
+
+    /// An arm of one sample has no variance to correct: the contrast stays
+    /// finite and is tested on the normal reference.
+    #[test]
+    fn a_single_sample_arm_stays_finite() {
+        let y = [0.3, -1.2, 0.8, 0.1, -0.4, 1.5];
+        let a = [true, false, false, false, false, false];
+        let c = estimate_overlap(&y, &a, &[0.2; 6], None);
+        assert!(c.theta.is_finite() && c.psi.iter().all(|p| p.is_finite()));
+        assert_eq!(c.df, f64::INFINITY);
+        assert!(c.z(c.ij_var()).is_finite());
     }
 }

@@ -75,14 +75,12 @@ leave-one-out PCs.
   Each cut's contrast is AIPW by default, with cross-fitted kernel-ridge expected outcomes on the
   confounders and the selected effects; `--estimator hajek` gives the Hájek contrast.
   A variant is selected while its joint Wald test of both cuts passes a Bonferroni cutoff
-  at 5% over the block's variants. On 2000 null simulations (n = 2000, 40 variants,
-  covariates driving the phenotype), the default gave a false credible set in 6.1% of
-  them (95% CI 5.1–7.1%).
-  The excess came from variants with about 25 homozygotes,
-  whose `G >= 2` cut has its covariance estimated from few samples.
-  `--estimator hajek` gave 4.75%.
-  Raising `--min-arm-ess` from 20 to 30 gave 5.5%,
-  but recall of a recessive effect at those variants fell from about 70% to under 10%
+  at 5% over the block's variants. Each cut's variance has a small-sample correction and
+  is referred to Student's t on its Welch degrees of freedom, so the test holds with few
+  carriers or homozygotes. On 2000 null simulations (n = 2000, 40 variants, ancestry
+  driving the phenotype), the default gave a false credible set in 4.85% of them
+  (95% CI 3.9–5.8%); with a normal reference it was 6.1%. At n = 200 with 1000
+  variants it gave 2% (200 simulations), against 14% with a normal reference
 - **`fit-susie`** — SuSiE on individual-level genotypes and a phenotype, per LD block,
   as susieR: covariates and an intercept are regressed out of both the phenotype and the
   genotypes (the finemapping vignette's recipe), then `susie()` at its defaults (checked
