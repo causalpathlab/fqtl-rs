@@ -9,7 +9,7 @@ use super::run::{now, write_json, RunDir, RunSpec, TaskSpec};
 use anyhow::{bail, ensure, Context, Result};
 use fqtl_rs::io::results::{output_path, PARAMETERS_FILE};
 use serde_json::json;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -265,6 +265,7 @@ fn hostname() -> String {
 /// with its wrapper, a job with the MCP server.
 #[cfg(target_os = "linux")]
 pub fn end_with_parent(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
     let parent = std::process::id() as libc::pid_t;
     // SAFETY: the hook runs in the forked child before exec and calls only
     // prctl(2) and getppid(2), which are async-signal-safe; it allocates
