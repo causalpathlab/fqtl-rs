@@ -13,6 +13,7 @@
 
 mod sgvb;
 
+use crate::progress::Progress;
 use anyhow::{ensure, Context, Result};
 use candle_core::{DType, Tensor};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap};
@@ -105,6 +106,7 @@ fn train(
     num_mc_samples: usize,
 ) -> Result<()> {
     info!("Training for {num_iterations} iterations");
+    let progress = Progress::new("trained", num_iterations, "iterations");
     for i in 0..num_iterations {
         let (etas, kls): (Vec<_>, Vec<_>) = models
             .iter()
@@ -119,6 +121,7 @@ fn train(
             let loss: f32 = loss.to_scalar()?;
             info!("iter {i:4}: loss = {loss:10.4}, ELBO = {:10.4}", -loss);
         }
+        progress.tick();
     }
     Ok(())
 }

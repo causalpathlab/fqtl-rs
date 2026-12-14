@@ -3,6 +3,7 @@ pub mod genomics;
 pub mod io;
 pub mod linalg;
 pub mod natto;
+pub mod progress;
 pub mod regression;
 pub mod simulation;
 pub mod stats;

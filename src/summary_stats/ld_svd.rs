@@ -16,6 +16,7 @@ use super::rss::RssEigenBasis;
 use crate::io::genotype::GenotypeMatrix;
 use crate::io::parquet::Staged;
 use crate::io::results::compute_fnv_key;
+use crate::progress::Progress;
 use anyhow::{ensure, Context, Result};
 use memmap2::Mmap;
 use nalgebra::{DMatrix, DVector};
@@ -206,11 +207,14 @@ pub fn compute_ld_svd(
     selected: &[usize],
     max_rank: usize,
 ) -> (LdSvdInfo, Vec<RssEigenBasis>) {
+    let progress = Progress::new("decomposed", selected.len(), "blocks");
     let computed: Vec<(usize, RssEigenBasis)> = selected
         .par_iter()
         .filter_map(|&b| {
             let x = block_genotypes(geno, &blocks[b]);
-            match RssEigenBasis::from_genotypes(&x, max_rank) {
+            let basis = RssEigenBasis::from_genotypes(&x, max_rank);
+            progress.tick();
+            match basis {
                 Ok(basis) => Some((b, basis)),
                 Err(e) => {
                     log::warn!("block {b}: no LD SVD ({e:#}); left out");

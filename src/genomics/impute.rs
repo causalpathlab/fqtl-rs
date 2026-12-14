@@ -13,6 +13,7 @@
 //! neighbour's own missing calls count as its mean in the regression.
 
 use crate::linalg::masked::{Masked, MaskedMatOps};
+use crate::progress::Progress;
 use anyhow::Result;
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
@@ -124,6 +125,7 @@ pub fn impute_ld_blocks(
         missing: 0,
         filled: 0,
     };
+    let progress = Progress::new("imputed", blocks.len(), "blocks");
     for cols in blocks {
         let block = x.columns(cols.start, cols.len()).clone_owned();
         counts.missing += block.iter().filter(|v| v.is_nan()).count();
@@ -131,6 +133,7 @@ pub fn impute_ld_blocks(
             x[(i, cols.start + j)] = c;
             counts.filled += 1;
         }
+        progress.tick();
     }
     Ok(counts)
 }

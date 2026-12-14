@@ -3,8 +3,10 @@
 /// per-crate pin is needed here.) Override via `RUST_LOG=...`.
 pub const VERBOSE_LOG_FILTER: &str = "info";
 
-/// Default `env_logger` filter when verbose mode is off.
-pub const QUIET_LOG_FILTER: &str = "warn";
+/// Default `env_logger` filter when verbose mode is off: warnings, and the
+/// progress of long loops (`progress::TARGET`). Jobs run by Slurm or the
+/// MCP server set `RUST_LOG=info` instead.
+pub const QUIET_LOG_FILTER: &str = "warn,fqtl_rs::progress=info";
 
 use crate::io::TableFormat;
 use anyhow::{bail, Context, Result};
