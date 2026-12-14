@@ -2,9 +2,10 @@
 //! shards of about equal cost.
 
 use crate::finemap::result::BlockFitResult;
+use crate::progress::Progress;
 use crate::summary_stats::ld_block::LdBlock;
 use anyhow::Result;
-use log::info;
+use log::debug;
 use rayon::prelude::*;
 
 /// Split blocks into `num_shards` runs of consecutive blocks of about equal
@@ -72,6 +73,7 @@ where
     E: Fn(&R) -> f32 + Sync,
 {
     let num_blocks = blocks.len();
+    let progress = Progress::new("fitted", selected.len(), "blocks");
     let fit_block_fn = |(block_idx, block): (usize, &LdBlock)| -> (usize, R) {
         let block_m = block.num_snps();
         if block_m < 10 {
@@ -81,7 +83,7 @@ where
             log::warn!("Block {} failed: {}, using zeros", block_idx, e);
             zeros(block_idx, block, f32::NEG_INFINITY)
         });
-        info!(
+        debug!(
             "Block {}/{}: {} SNPs, avg_elbo={:.2}",
             block_idx + 1,
             num_blocks,
@@ -95,6 +97,7 @@ where
         selected
             .iter()
             .map(|&b| fit_block_fn((b, &blocks[b])))
+            .inspect(|_| progress.tick())
             .collect()
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -104,6 +107,7 @@ where
             selected
                 .par_iter()
                 .map(|&b| fit_block_fn((b, &blocks[b])))
+                .inspect(|_| progress.tick())
                 .collect()
         })
     };

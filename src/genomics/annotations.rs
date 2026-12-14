@@ -553,18 +553,18 @@ mod tests {
         assert_eq!(genes.cis_snp_indices(0, &[5, 6, 7], &chromosomes), [1, 2]);
     }
 
-    /// A real GENCODE v46 CDS attribute column, verbatim. `transcript_id` used
+    /// A GENCODE-style CDS attribute column. `transcript_id` used
     /// to fall through the catch-all arm and be lost; every per-transcript
     /// model depends on it surviving, and on the version suffix being stripped
     /// the same way `gene_id` strips it.
     #[test]
     fn transcript_id_survives_parsing() {
-        let attrs = "gene_id \"ENSG00000186092.7\"; transcript_id \"ENST00000641515.2\"; \
-                     gene_type \"protein_coding\"; gene_name \"OR4F5\"; \
-                     transcript_type \"protein_coding\"; transcript_name \"OR4F5-201\"; \
+        let attrs = "gene_id \"GENE1.7\"; transcript_id \"TX1.2\"; \
+                     gene_type \"protein_coding\"; gene_name \"SYM1\"; \
+                     transcript_type \"protein_coding\"; transcript_name \"SYM1-201\"; \
                      exon_number 2;";
         let words: Vec<Box<str>> = [
-            "chr1", "HAVANA", "CDS", "65565", "65573", ".", "+", "0", attrs,
+            "chr1", "HAVANA", "CDS", "1000", "1008", ".", "+", "0", attrs,
         ]
         .iter()
         .map(|s| Box::from(*s))
@@ -573,12 +573,9 @@ mod tests {
         let rec = parse_gff(words)
             .unwrap()
             .expect("a well-formed CDS line parses");
-        assert_eq!(
-            rec.transcript_id,
-            TranscriptId::Ensembl("ENST00000641515".into())
-        );
+        assert_eq!(rec.transcript_id, TranscriptId::Ensembl("TX1".into()));
         // …and the fields that were already parsed are untouched.
-        assert_eq!(rec.gene_id, GeneId::Ensembl("ENSG00000186092".into()));
+        assert_eq!(rec.gene_id, GeneId::Ensembl("GENE1".into()));
         assert_eq!(rec.gene_type, GeneType::CodingGene);
         assert_eq!(rec.feature_type, FeatureType::CDS);
     }
@@ -586,10 +583,10 @@ mod tests {
     /// A `gene` row carries no transcript, and must not borrow one.
     #[test]
     fn a_gene_row_has_no_transcript_id() {
-        let attrs = "gene_id \"ENSG00000186092.7\"; gene_type \"protein_coding\"; \
-                     gene_name \"OR4F5\";";
+        let attrs = "gene_id \"GENE1.7\"; gene_type \"protein_coding\"; \
+                     gene_name \"SYM1\";";
         let words: Vec<Box<str>> = [
-            "chr1", "HAVANA", "gene", "65419", "71585", ".", "+", ".", attrs,
+            "chr1", "HAVANA", "gene", "900", "2000", ".", "+", ".", attrs,
         ]
         .iter()
         .map(|s| Box::from(*s))

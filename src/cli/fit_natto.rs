@@ -10,9 +10,10 @@ use fqtl_rs::natto::{self, NattoParams, NattoResult, TraitFit};
 use fqtl_rs::natto::{
     block_dosages, bonferroni_cutoff, compute_ancestry_pcs, write_history, Estimator, LogitParams,
 };
+use fqtl_rs::progress::Progress;
 use fqtl_rs::stats::CredibleSet;
 use fqtl_rs::summary_stats::ld_block::{select_ld_blocks, LdBlock};
-use log::{info, warn};
+use log::{debug, info, warn};
 use nalgebra::DMatrix;
 use serde::Serialize;
 
@@ -294,19 +295,18 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
         estimator: args.estimator.into(),
         ..NattoParams::default()
     };
-    let selected = args
+    let mut selected = args
         .shard
         .blocks(&block_costs(&blocks, &assigned.per_block));
     args.missing
         .apply(&mut geno, &blocks, &assigned.per_block, &selected)?;
     let mut fits: Vec<TraitFit> = Vec::new();
     let mut n_rounded = 0usize;
+    selected.retain(|&b| !assigned.per_block[b].is_empty());
+    let progress = Progress::new("fitted", selected.len(), "blocks");
     for b in selected {
         let (block, traits) = (&blocks[b], &assigned.per_block[b]);
-        if traits.is_empty() {
-            continue;
-        }
-        info!(
+        debug!(
             "Block {}/{}: {} variants, {} traits",
             b + 1,
             blocks.len(),
@@ -334,6 +334,7 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
                 Err(_) => {}
             }
         }
+        progress.tick();
     }
 
     if n_rounded > 0 {
