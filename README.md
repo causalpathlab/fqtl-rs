@@ -133,7 +133,7 @@ lookups of a variant or a gene are fast, e.g. in DuckDB:
 
 ```sql
 SELECT * FROM 'run.results.parquet' WHERE chr = '1' AND pos BETWEEN 1e6 AND 2e6 AND pip > 0.5;
-SELECT * FROM 'run.credible_sets.parquet' WHERE trait = 'ENSG00000141510';
+SELECT * FROM 'run.credible_sets.parquet' WHERE trait = 'GENE1';
 ```
 
 pandas, polars and R's arrow read them too. Chromosomes are named one way (`1`–`22`, `X`,
