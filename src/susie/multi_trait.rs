@@ -16,24 +16,21 @@
 //! The traits must be independent given the covariates, which are regressed
 //! out of the traits and the design beforehand; the design's columns are
 //! centred and scaled to unit sd. An environment every trait of a sample
-//! shares breaks that: with [`SharedEnvironment`] the traits are first
-//! whitened by its correlation ([`Whitening`]), given or estimated as the
-//! mean correlation between traits. The fit is then of the whitened traits:
-//! each is mostly its trait, minus a share of the sample's mean over
-//! traits. With one trait, and no prior weight on no effect, the fit is
+//! shares breaks that, unless the covariates carry it
+//! ([`crate::stats::multi_trait::trait_correlation`] measures what they
+//! leave). With one trait, and no prior weight on no effect, the fit is
 //! fqtl's SuSiE with a fixed prior variance ([`crate::susie::ibss`]).
 //!
 //! On summary statistics ([`IbssResponse::Rss`]) the traits are z-scores
 //! projected into the eigen-space of the LD reference
 //! ([`crate::summary_stats::rss::RssSvd`]) against its design: they are not
 //! centred, their residual variance is 1, and the prior variance is
-//! absolute. Their whitening is on that scale, and the correlation is
-//! estimated from them as from samples.
+//! absolute.
 
 use anyhow::{ensure, Result};
 use nalgebra::DMatrix;
 
-use crate::stats::multi_trait::{mean_trait_correlation, single_effect, trait_weights, Whitening};
+use crate::stats::multi_trait::{single_effect, trait_weights};
 use crate::stats::{mean_sd_sample, ser_log_bf, ser_posterior};
 use crate::summary_stats::rss::{observed_groups, ObservedGroup};
 use crate::susie::ibss::IbssResponse;
@@ -55,24 +52,9 @@ pub struct MtSusieParams {
     pub trait_prior: f64,
     /// `π_0`, the prior probability that an effect is absent, in [0, 1).
     pub null_prior: f64,
-    pub shared_environment: SharedEnvironment,
     /// What the traits are: individual-level outcomes, or projected
     /// z-scores (RSS).
     pub response: IbssResponse,
-}
-
-/// How a correlation between traits from an environment they share is
-/// handled.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SharedEnvironment {
-    /// The traits are taken as independent given the covariates.
-    Ignore,
-    /// Whiten the traits with this correlation.
-    Known(f64),
-    /// Whiten with the mean correlation between traits: first of the traits,
-    /// then of the residuals of a fit with it (so that a pleiotropic effect
-    /// the fit found is not taken for environment), and fit again.
-    Estimate,
 }
 
 impl Default for MtSusieParams {
@@ -84,7 +66,6 @@ impl Default for MtSusieParams {
             prior_variance: 0.2,
             trait_prior: 0.5,
             null_prior: 0.5,
-            shared_environment: SharedEnvironment::Ignore,
             response: IbssResponse::Individual,
         }
     }
@@ -117,8 +98,6 @@ pub struct MtSusieResult {
     pub elbo_trace: Vec<f64>,
     /// Whether the ELBO converged within the sweeps allowed.
     pub converged: bool,
-    /// The correlation the traits were whitened by (0: not whitened).
-    pub env_correlation: f64,
 }
 
 impl MtSusieResult {
@@ -200,40 +179,14 @@ pub fn fit_mt_susie(
     y: &DMatrix<f64>,
     params: &MtSusieParams,
 ) -> Result<MtSusieResult> {
-    let rss = params.response == IbssResponse::Rss;
-    let whitened = |w: Whitening| -> Result<MtSusieResult> {
-        let mut out = fit(x, &w.apply(y), None, params)?;
-        out.env_correlation = w.rho;
-        Ok(out)
-    };
-    // projected z-scores are on the standardized scale already
-    let whitening = |rho: f64| {
-        if rss {
-            Whitening::standard(y.ncols(), rho)
-        } else {
-            Whitening::new(y, rho)
-        }
-    };
-    match params.shared_environment {
-        SharedEnvironment::Ignore => fit(x, y, None, params),
-        SharedEnvironment::Known(rho) => whitened(whitening(rho)),
-        SharedEnvironment::Estimate => {
-            let w = whitening(mean_trait_correlation(y));
-            let first = whitened(w.clone())?;
-            // the first fit's residuals, back on the traits' scale
-            let resid = w.invert(&(w.apply(y) - x * first.beta_mean()));
-            let w = whitening(mean_trait_correlation(&resid));
-            whitened(if rss { w } else { w.with_sd_of(&resid) })
-        }
-    }
+    fit(x, y, None, params)
 }
 
 /// [`fit_mt_susie`] with the covariates `w` (n × c, all observed) and an
 /// intercept regressed out of each trait and the design over the samples the
 /// trait is observed in, whichever those are: trait `t`'s design is
 /// `M_t x`, with `M_t` the projection off the covariates on its samples.
-/// The traits are taken as independent given the covariates
-/// ([`SharedEnvironment::Ignore`]).
+/// The traits are taken as independent given the covariates.
 pub fn fit_mt_susie_given_covariates(
     x: &DMatrix<f64>,
     y: &DMatrix<f64>,
@@ -241,9 +194,8 @@ pub fn fit_mt_susie_given_covariates(
     params: &MtSusieParams,
 ) -> Result<MtSusieResult> {
     ensure!(
-        params.shared_environment == SharedEnvironment::Ignore
-            && params.response == IbssResponse::Individual,
-        "covariates go with individual-level traits, not whitened"
+        params.response == IbssResponse::Individual,
+        "covariates go with individual-level traits"
     );
     ensure!(
         w.nrows() == y.nrows(),
@@ -472,6 +424,5 @@ fn fit(
         intercept: scale.iter().map(|s| s.mean).collect(),
         elbo_trace,
         converged,
-        env_correlation: 0.0,
     })
 }
