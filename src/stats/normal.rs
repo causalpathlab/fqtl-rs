@@ -1,6 +1,7 @@
 //! Normal quantiles for test statistics, valid in the far tail.
 
 use statrs::distribution::{ContinuousCDF, Normal, StudentsT};
+use statrs::function::beta::ln_beta;
 
 /// `|z|` of the two-sided normal test with the same p-value as a chi-square
 /// statistic `t` on 2 degrees of freedom (`p = exp(-t/2)`); 0 for `t <= 0`.
@@ -16,16 +17,35 @@ pub fn chi2_2df_to_z(t: f64) -> f64 {
 /// one that is not positive.
 pub fn t_to_z(t: f64, df: f64) -> f64 {
     let finite_df = df > 0.0 && df.is_finite();
-    if !finite_df || t.is_nan() {
+    if !finite_df || !t.is_finite() {
         return t;
     }
     let tail = StudentsT::new(0.0, 1.0, df).map_or(0.0, |d| d.sf(t.abs()));
-    // beyond f64's range the test is decided anyway: keep t
-    if tail > 0.0 {
-        normal_upper_quantile_ln(tail.ln()).copysign(t)
+    let ln_tail = if tail >= f64::MIN_POSITIVE {
+        tail.ln()
     } else {
-        t
+        ln_t_tail(t, df)
+    };
+    normal_upper_quantile_ln(ln_tail).copysign(t)
+}
+
+/// `ln P(T > |t|)` of Student's `t` on `df` degrees of freedom, however small:
+/// half the incomplete beta function `I_x(a, 1/2)` at `x = df / (df + t^2)`
+/// and `a = df / 2`, by its power series, whose terms are positive and
+/// each less than `x` times the last.
+fn ln_t_tail(t: f64, df: f64) -> f64 {
+    let a = 0.5 * df;
+    let ratio = t * t / df;
+    let x = 1.0 / (1.0 + ratio);
+    let (mut term, mut sum, mut k) = (1.0, 1.0, 1.0);
+    while term > f64::EPSILON * (1.0 - x) * sum {
+        term *= x * (a + k - 0.5) / (a + k);
+        sum += term;
+        k += 1.0;
     }
+    // ln(x^a (1 - x)^(1/2) / (a B(a, 1/2))), and the half
+    -a * ratio.ln_1p() + 0.5 * (ratio * x).ln() - a.ln() - ln_beta(a, 0.5) + sum.ln()
+        - std::f64::consts::LN_2
 }
 
 /// `z` with `ln P(Z > z) = ln_tail`, `Z ~ N(0, 1)`, for `ln_tail <= ln 0.5`;
@@ -52,41 +72,4 @@ fn normal_upper_quantile_ln(ln_tail: f64) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chi2_2df_to_z_matches_normal_quantiles() {
-        assert_eq!(chi2_2df_to_z(0.0), 0.0);
-        // 2 df: p = exp(-t/2); p = 0.05 is |z| = 1.959964
-        assert!((chi2_2df_to_z(-2.0 * 0.05f64.ln()) - 1.959964).abs() < 1e-6);
-        // far tail: finite, increasing, close to sqrt(t) for large t
-        let (a, b) = (chi2_2df_to_z(4_000.0), chi2_2df_to_z(5_000.0));
-        assert!(a.is_finite() && b > a, "{a} {b}");
-        assert!((b - 5_000f64.sqrt()).abs() < 0.2, "{b}");
-    }
-
-    #[test]
-    fn chi2_2df_to_z_is_continuous_and_increasing_in_the_far_tail() {
-        // the switch to the asymptotic quantile is at ln P = -700, t ~ 1398.6
-        let ts: Vec<f64> = (0..400).map(|k| 1_380.0 + 0.1 * k as f64).collect();
-        let z: Vec<f64> = ts.iter().map(|&t| chi2_2df_to_z(t)).collect();
-        for w in z.windows(2) {
-            assert!(w[1] > w[0], "not increasing: {} -> {}", w[0], w[1]);
-            assert!(w[1] - w[0] < 1e-2, "jump: {} -> {}", w[0], w[1]);
-        }
-    }
-    #[test]
-    fn t_to_z_matches_students_t_tails() {
-        // scipy: norm.isf(t.sf(t, df))
-        for (t, df, want) in [
-            (2.0, 10.0, 1.790409932268829),
-            (4.0, 30.0, 3.552323126199353),
-            (-6.0, 25.0, -4.678818457227241),
-        ] {
-            let z = t_to_z(t, df);
-            assert!((z - want).abs() < 1e-6, "t {t} df {df}: {z} vs {want}");
-        }
-        assert_eq!(t_to_z(-3.5, f64::INFINITY), -3.5);
-    }
-}
+mod tests;

@@ -1,48 +1,31 @@
 //! NATTO (Nuisance effect Accumulator to Test Treatment Outcome): one round.
 //!
-//! Each variant is two binary exposures (cuts `G >= 1` and `G >= 2`); each
-//! cut's effect is an AIPW contrast of potential-outcome means with its own
-//! cross-fitted logistic propensity and a cross-fitted expected outcome on the
-//! same covariates: the confounders `W`, and the genotypes of the variants
-//! selected so far, shared by every variant. The two cuts are merged into one
-//! effect by ABF weights, and tested jointly by a Wald z of their
-//! overlap-weighted contrasts (below), which also give the Bayes factor that
-//! selects. The outcome is never residualized. How the rounds select and
+//! Each variant is two binary exposures, the cuts `G >= 1` and `G >= 2`. A
+//! cut's effect on a trait is one contrast of its arms ([`estimate_overlap`]),
+//! with a cross-fitted logistic propensity `e` and a cross-fitted expected
+//! outcome `m = E[Y | covariates]` that both arms share, on the same
+//! covariates: the confounders `W`, and the genotypes of the variants selected
+//! so far, shared by every variant. The outcome is never residualized. That one
+//! contrast is reported, tested, and gives the Bayes factor that selects; the
+//! two cuts are put together in [`super::abf`]. How the rounds select and
 //! accumulate is [`super::multi_trait`]'s.
 //!
-//! Both arms use one expected outcome `m = E[Y | covariates]` (`mu_1 = mu_0 =
-//! m`), for the selection z and the reported effect alike. Under the null it is
-//! the right one, so the null z is calibrated if either the propensity or the
-//! expected outcome is right (the test is doubly robust under the null). The
-//! reported effect is consistent only if the propensity is right; a wrong
-//! propensity biases it. The expected outcome is kernel ridge on a fixed set
-//! of random features, an approximation that need not converge to the true
-//! `m`. The contrast is normalized AIPW (each arm's weights sum to one),
-//! asymptotically equal to the plain form `mean((A - e)(Y - m) / (e (1 - e)))`.
-//! With [`Estimator::Hajek`] the expected outcome is a constant: the Hájek
-//! contrast.
+//! Without an effect `m` is the right expected outcome of both arms, so the
+//! null z is calibrated if either the propensity or the expected outcome is
+//! right. An effect is consistent only if the propensity is. The expected
+//! outcome is kernel ridge on a fixed set of random features, an approximation
+//! that need not converge to the true `m`. With [`Estimator::Hajek`] it is a
+//! constant.
 //!
-//! Reported and tested contrasts differ in their weights. The reported effect
-//! is the IPW-weighted contrast above (the average effect, on the samples
-//! whose propensity is inside `[trim, 1 - trim]`). The Wald z that selects and
-//! stops is of the overlap-weighted contrasts, weights `A (1 - e)` and
-//! `(1 - A) e`, on every sample: their target is zero exactly when the IPW
-//! one is, and bounded weights keep the IJ variance from resting on the few
-//! samples with `1/e` near `1/trim`, which made the null z heavy-tailed at
-//! QTL sample sizes. A cut whose smaller arm has an effective size under
-//! overlap weights below [`NattoParams::min_arm_ess`] is neither reported
-//! nor tested.
-//!
-//! The joint Wald test uses the cut covariance estimated from the influence
-//! functions, with a small-sample correction of each arm's variance and
-//! Student's `t` on its Welch degrees of freedom as each cut's reference
-//! (see [`estimate_overlap`] and [`aggregate`]). With a normal reference the
-//! test runs large where an arm is small.
+//! A cut whose arms have too little overlap ([`Outcome::comparable`]) is
+//! dropped: neither reported nor tested.
 
 use super::abf::{aggregate, Aggregate};
+use super::contrast::{estimate_overlap, Contrast, Overlap};
 use super::expected::{Features, KernelRidge};
-use super::ipw::{estimate_aipw, estimate_overlap, z_score, Contrast, Overlap};
-use super::logistic::{crossfit_propensities, CrossFit, FoldDesigns, Folds, LogitParams};
+use super::logistic::{
+    crossfit_propensities, CrossFit, FoldDesigns, Folds, LogitParams, Unfinished,
+};
 use super::multi_trait::joint_p_value;
 use crate::genomics::alleles::exposed;
 use crate::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
@@ -50,6 +33,7 @@ use crate::linalg::rand::mix_seed;
 use crate::linalg::traits::MatOps;
 use crate::stats::mean_sd;
 use anyhow::{ensure, Result};
+use log::warn;
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -57,6 +41,7 @@ use rand::SeedableRng;
 use rayon::prelude::*;
 use statrs::distribution::{ContinuousCDF, Normal};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Number of cut points of a 0/1/2 dosage.
@@ -69,7 +54,7 @@ const RFF_SALT: u64 = 0x0052_4646;
 /// How each cut's contrast adjusts for the outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Estimator {
-    /// AIPW with cross-fitted kernel-ridge expected outcomes.
+    /// Cross-fitted kernel-ridge expected outcomes (augmented weighting).
     #[default]
     Aipw,
     /// A constant expected outcome: the Hájek contrast.
@@ -85,11 +70,6 @@ pub struct NattoParams {
     pub coverage: f64,
     /// The prior probability that a round's effect is absent, in [0, 1).
     pub null_prior: f64,
-    /// A cut's samples with a propensity outside `[trim, 1 - trim]` are
-    /// dropped from its contrast (not clipped: a clipped propensity is wrong),
-    /// so the cut estimates the effect in its overlap population, which can
-    /// differ between cuts, variants and rounds.
-    pub trim: f64,
     /// Stopping cutoff on `|z|`; `None` = `qnorm(1 - 0.05 / (2p))`.
     pub cutoff: Option<f64>,
     /// ABF prior sd of an effect, as a fraction of `sd(Y)`.
@@ -102,7 +82,8 @@ pub struct NattoParams {
     pub min_arm_ess: f64,
     /// Ridge on the propensity coefficients (all but the intercept).
     pub ridge: f64,
-    /// Newton iterations a propensity fit takes at most.
+    /// Newton iterations a propensity fit takes at most; a cut whose fit needs
+    /// more is dropped.
     pub propensity_max_iter: usize,
     /// A propensity fit stops once a Newton step changes the penalized
     /// log-likelihood by at most this times `1 + |log-likelihood|`. Later
@@ -125,7 +106,6 @@ impl Default for NattoParams {
             num_folds: 5,
             coverage: 0.95,
             null_prior: 0.5,
-            trim: 0.01,
             cutoff: None,
             prior_sd_ratio: 0.2,
             min_arm: 10,
@@ -146,18 +126,16 @@ pub struct RoundStats {
     /// ABF-weighted effect of the cuts and its IJ se.
     pub theta: Vec<f64>,
     pub se: Vec<f64>,
-    /// `theta / se` (0 where the variance is degenerate); anti-conservative
-    /// under the null, as the weights favour the cut with the larger |z|.
+    /// The z that selects: the joint Wald test of the cuts, with the sign of
+    /// `theta` (0 without a cut). It is not `theta / se`, which is too wide
+    /// without an effect, as the weights favour the cut with the larger |z|.
     pub z: Vec<f64>,
-    /// Joint Wald z of the cuts' overlap-weighted contrasts, each on its
-    /// small-sample reference, with the sign of `theta`: the selection z.
-    pub z_wald: Vec<f64>,
     /// `[cut][variant]`; NaN where the cut was dropped.
     pub theta_cut: [Vec<f64>; NUM_CUTS],
     pub se_cut: [Vec<f64>; NUM_CUTS],
-    /// Per-cut z (0 where the variance is degenerate; the joint z leaves such a
-    /// cut out, and is 0 when no cut is left).
+    /// Each cut's own z, on its small-sample reference.
     pub z_cut: [Vec<f64>; NUM_CUTS],
+    /// Each cut's weight in `theta` (0 where it was dropped).
     pub w_cut: [Vec<f64>; NUM_CUTS],
     /// Whether a cut is usable (a finite se).
     pub selectable: Vec<bool>,
@@ -165,8 +143,8 @@ pub struct RoundStats {
 
 pub(super) struct VariantFit {
     pub(super) agg: Aggregate,
-    /// `(theta, IJ variance)` per cut; the influence functions are not kept.
-    cuts: [Option<(f64, f64)>; NUM_CUTS],
+    /// `(theta, se, z)` per cut; the influence functions are not kept.
+    cuts: [Option<(f64, f64, f64)>; NUM_CUTS],
 }
 
 /// `v` at `rows` (all of it for `None`).
@@ -175,12 +153,6 @@ fn gather<'a, T: Clone>(v: &'a [T], rows: Option<&[usize]>) -> Cow<'a, [T]> {
         None => Cow::Borrowed(v),
         Some(rows) => Cow::Owned(rows.iter().map(|&i| v[i].clone()).collect()),
     }
-}
-
-/// Whether a propensity is inside `[trim, 1 - trim]` (and `(0, 1)`): its
-/// sample stays in the cut's contrast.
-fn inside(e: f64, trim: f64) -> bool {
-    e > 0.0 && e < 1.0 && e >= trim && e <= 1.0 - trim
 }
 
 /// Per cut, its cross-fitted propensity per sample (`None`: not estimated).
@@ -328,6 +300,8 @@ pub(super) struct Shared<'a> {
     pub(super) confounders: &'a Confounders,
     pub(super) cut_ok: Vec<[bool; NUM_CUTS]>,
     pub(super) cutoff: f64,
+    /// Propensity fits that did not finish.
+    unfinished: AtomicUsize,
 }
 
 impl<'a> Shared<'a> {
@@ -358,6 +332,7 @@ impl<'a> Shared<'a> {
             confounders,
             cut_ok,
             cutoff: params.cutoff.unwrap_or_else(|| bonferroni_cutoff(p)),
+            unfinished: AtomicUsize::new(0),
         }
     }
 
@@ -398,7 +373,9 @@ impl<'a> Shared<'a> {
 
     /// Cross-fitted propensity of each of the exposures `arms` on `designs`,
     /// with its fold coefficients; the `left_out` samples are weighted 0. Fits
-    /// start from `starts` (per exposure, per fold).
+    /// start from `starts` (per exposure, per fold). `None` also where a fit
+    /// does not finish: short of its optimum it would leave confounding in the
+    /// contrast, and arms an overlap they do not have.
     fn propensities<const K: usize>(
         &self,
         arms: &[Option<Vec<bool>>; K],
@@ -420,6 +397,23 @@ impl<'a> Shared<'a> {
             designs,
             &self.confounders.logit,
         )
+        .map(|fit| {
+            fit.unwrap_or_else(|Unfinished| {
+                self.unfinished.fetch_add(1, Ordering::Relaxed);
+                None
+            })
+        })
+    }
+
+    /// Say how many propensity fits did not finish, if any.
+    pub(super) fn report_unfinished(&self) {
+        let count = self.unfinished.load(Ordering::Relaxed);
+        if count > 0 {
+            warn!(
+                "{count} propensity fits did not converge in {} iterations: their cuts are left out",
+                self.confounders.logit.max_iter
+            );
+        }
     }
 }
 
@@ -449,8 +443,6 @@ pub(super) struct Outcome {
     pub(super) min_arm: usize,
     /// See [`NattoParams::min_arm_ess`].
     min_arm_ess: f64,
-    /// See [`NattoParams::trim`].
-    trim: f64,
 }
 
 impl Outcome {
@@ -481,12 +473,11 @@ impl Outcome {
             w0: (params.prior_sd_ratio * ysd).powi(2),
             min_arm: params.min_arm,
             min_arm_ess: params.min_arm_ess,
-            trim: params.trim,
         })
     }
 
     /// The observed samples (ascending) without `skip` (ascending).
-    fn rows_without(&self, skip: &[usize]) -> Vec<usize> {
+    pub(super) fn rows_without(&self, skip: &[usize]) -> Vec<usize> {
         let mut skip = skip.iter().peekable();
         let mut kept = |i: usize| {
             while skip.next_if(|&&s| s < i).is_some() {}
@@ -498,88 +489,46 @@ impl Outcome {
         }
     }
 
-    /// The samples whose propensity is inside `[trim, 1 - trim]`, on which the
-    /// arms of the exposure `a` can be compared; `None` when they cannot be:
-    /// either arm has fewer than `min_arm` of them, an effective size under
-    /// overlap weights below `min_arm_ess`, or weights that add up to less than
-    /// one sample ([`Overlap`]), as when the covariates hold the variant's own
-    /// genotype. A split is never set aside for its share of extreme
-    /// propensities: a variant set aside has not been compared, and a neighbour
-    /// in less LD would be selected in its place.
-    fn comparable(&self, a: &[bool], e: &[f64]) -> Option<Vec<usize>> {
+    /// The samples of a variant's contrasts, of which `left_out` (ascending)
+    /// are not; `None` for every sample.
+    fn rows(&self, left_out: &[usize]) -> Option<Vec<usize>> {
+        (self.obs.is_some() || !left_out.is_empty()).then(|| self.rows_without(left_out))
+    }
+
+    /// Whether the arms of the exposure `a` can be compared: each has
+    /// `min_arm` samples, an effective size under overlap weights of
+    /// `min_arm_ess`, and weights that add up to one sample ([`Overlap`]),
+    /// which they do not when the covariates hold the variant's own genotype.
+    fn comparable(&self, a: &[bool], e: &[f64]) -> bool {
         let overlap = Overlap::new(a, e);
-        if overlap.ess < self.min_arm_ess || overlap.total < 1.0 {
-            return None;
-        }
-        let kept: Vec<usize> = (0..e.len()).filter(|&k| inside(e[k], self.trim)).collect();
-        let exposed = kept.iter().filter(|&&k| a[k]).count();
-        (exposed.min(kept.len() - exposed) >= self.min_arm.max(1)).then_some(kept)
+        let exposed = a.iter().filter(|&&a| a).count();
+        exposed.min(a.len() - exposed) >= self.min_arm
+            && overlap.ess >= self.min_arm_ess
+            && overlap.total >= 1.0
     }
 
-    /// The overlap-weighted contrast of each exposure, all on the same observed
-    /// samples (the first returned); `None` where its arms cannot be compared.
-    pub(super) fn contrasts<'e>(
+    /// The contrast of each exposure, given with its propensities, all on the
+    /// samples `rows` ([`Outcome::rows`]); `None` where its arms cannot be
+    /// compared. `mu`: the expected outcomes, per sample.
+    pub(super) fn contrasts<const K: usize>(
         &self,
-        exposures: impl Iterator<Item = Option<(&'e [bool], &'e [f64])>>,
-        left_out: &[usize],
+        exposures: [Option<(&[bool], &[f64])>; K],
+        rows: Option<&[usize]>,
         mu: Option<&[f64]>,
-    ) -> (Vec<usize>, Vec<Option<Contrast>>) {
-        let rows = self.rows_without(left_out);
-        let at = |v: &[f64]| gather(v, Some(&rows)).into_owned();
-        let (y, m) = (at(&self.y_all), mu.map(at));
-        let contrasts = exposures
-            .map(|x| {
-                let (a, e) = (gather(x?.0, Some(&rows)), at(x?.1));
-                self.comparable(&a, &e)?;
-                Some(estimate_overlap(&y, &a, &e, m.as_deref()))
-            })
-            .collect();
-        (rows, contrasts)
+    ) -> [Option<Contrast>; K] {
+        let (y, m) = (gather(&self.y_all, rows), mu.map(|m| gather(m, rows)));
+        exposures.map(|x| {
+            let (a, e) = (gather(x?.0, rows), gather(x?.1, rows));
+            (self.comparable(&a, &e)).then(|| estimate_overlap(&y, &a, &e, m.as_deref()))?
+        })
     }
 
-    /// Both cut contrasts of one variant on the observed samples, and their
-    /// aggregate. A cut whose arms can be compared is reported by its IPW
-    /// contrast on the samples kept ([`Outcome::comparable`]) and tested by its
-    /// overlap contrast on all `n` ([`estimate_overlap`]), which needs no
-    /// trimming.
-    /// `left_out`: samples (ascending) also left out, such as the variant's
-    /// missing calls. `mu`: the expected outcomes, per sample.
-    pub(super) fn fit(
-        &self,
-        arms: &[Option<Vec<bool>>; NUM_CUTS],
-        props: &Propensities,
-        left_out: &[usize],
-        mu: Option<&[f64]>,
-    ) -> VariantFit {
-        // the trait's observed samples without the left-out ones; `None`:
-        // every sample
-        let obs = (self.obs.is_some() || !left_out.is_empty()).then(|| self.rows_without(left_out));
-        let obs = obs.as_deref();
-        // the outcome and expected outcome on those samples, for every cut
-        let (y, m) = (gather(&self.y_all, obs), mu.map(|m| gather(m, obs)));
-        // per cut, its reported (IPW) and tested (overlap) contrasts
-        let cuts: [Option<(Contrast, Contrast)>; NUM_CUTS] = std::array::from_fn(|c| {
-            let a = gather(arms[c].as_ref()?, obs);
-            let e = gather(props[c].as_ref()?, obs);
-            let kept = self.comparable(&a, &e)?;
-            let kept_rows = (kept.len() < e.len()).then_some(&kept[..]);
-            let m_kept = m.as_ref().map(|m| gather(m, kept_rows));
-            let effect = estimate_aipw(
-                &gather(&y, kept_rows),
-                &gather(&a, kept_rows),
-                &gather(&e, kept_rows),
-                m_kept.as_deref().map(|m| (m, m)),
-            )
-            .spread(&kept, e.len());
-            Some((effect, estimate_overlap(&y, &a, &e, m.as_deref())))
-        });
-        let agg = aggregate(
-            &cuts.each_ref().map(|c| c.as_ref().map(|(e, t)| (e, t))),
-            self.w0,
-        );
+    /// Both cuts of a variant, and the two together.
+    pub(super) fn fit(&self, ex: &Exposures, mu: Option<&[f64]>) -> VariantFit {
+        let cuts = self.contrasts(ex.cuts(), self.rows(&ex.left_out).as_deref(), mu);
         VariantFit {
-            agg,
-            cuts: cuts.map(|c| c.map(|(c, _)| (c.theta, c.ij_var()))),
+            agg: aggregate(&cuts, self.w0),
+            cuts: cuts.map(|c| c.map(|c| (c.theta, c.var.sqrt(), c.z))),
         }
     }
 }
@@ -590,6 +539,13 @@ pub(super) struct Exposures {
     pub(super) arms: [Option<Vec<bool>>; NUM_CUTS],
     pub(super) props: Propensities,
     pub(super) left_out: Vec<usize>,
+}
+
+impl Exposures {
+    /// Each cut's exposure with its propensities.
+    pub(super) fn cuts(&self) -> [Option<(&[bool], &[f64])>; NUM_CUTS] {
+        std::array::from_fn(|c| self.arms[c].as_deref().zip(self.props[c].as_deref()))
+    }
 }
 
 /// What every variant and trait of one round share: the covariates, `W` and
@@ -678,7 +634,7 @@ pub(super) fn round_fits(
         .map(|j| {
             let (ex, coefs) = inp.exposures(starts.map(|s| &s[j]), j);
             let fits = (outs.iter().zip(mus))
-                .map(|(o, m)| o.fit(&ex.arms, &ex.props, &ex.left_out, m.as_deref()))
+                .map(|(o, m)| o.fit(&ex, m.as_deref()))
                 .collect();
             (fits, coefs)
         })
@@ -771,11 +727,6 @@ fn validate(y: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<
         "covariates have non-finite values"
     );
     ensure!(
-        (0.0..0.5).contains(&params.trim),
-        "trim must be in [0, 0.5), got {}",
-        params.trim
-    );
-    ensure!(
         params.coverage > 0.0 && params.coverage < 1.0,
         "coverage must be in (0, 1), got {}",
         params.coverage
@@ -816,23 +767,18 @@ fn validate(y: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<
 
 /// The statistics of one trait's fits of every variant.
 pub(super) fn round_stats(fits: &[VariantFit]) -> RoundStats {
-    let per_cut = |c: usize, f: &dyn Fn(&(f64, f64)) -> f64| -> Vec<f64> {
-        fits.iter()
-            .map(|v| v.cuts[c].as_ref().map_or(f64::NAN, f))
-            .collect()
+    let all = |v: &dyn Fn(&VariantFit) -> f64| fits.iter().map(v).collect::<Vec<f64>>();
+    let per_cut = |v: &dyn Fn((f64, f64, f64)) -> f64| {
+        std::array::from_fn(|c| all(&|f| f.cuts[c].map_or(f64::NAN, v)))
     };
     RoundStats {
-        theta: fits.iter().map(|f| f.agg.theta).collect(),
-        se: fits.iter().map(|f| f.agg.var.sqrt()).collect(),
-        z: fits
-            .iter()
-            .map(|f| z_score(f.agg.theta, f.agg.var))
-            .collect(),
-        z_wald: fits.iter().map(|f| f.agg.z_wald).collect(),
-        theta_cut: std::array::from_fn(|c| per_cut(c, &|&(t, _)| t)),
-        se_cut: std::array::from_fn(|c| per_cut(c, &|&(_, v)| v.sqrt())),
-        z_cut: std::array::from_fn(|c| per_cut(c, &|&(t, v)| z_score(t, v))),
-        w_cut: std::array::from_fn(|c| fits.iter().map(|f| f.agg.weights[c]).collect()),
+        theta: all(&|f| f.agg.theta),
+        se: all(&|f| f.agg.var.sqrt()),
+        z: all(&|f| f.agg.z),
+        theta_cut: per_cut(&|(theta, _, _)| theta),
+        se_cut: per_cut(&|(_, se, _)| se),
+        z_cut: per_cut(&|(_, _, z)| z),
+        w_cut: std::array::from_fn(|c| all(&|f| f.agg.weights[c])),
         selectable: fits.iter().map(|f| f.agg.var.is_finite()).collect(),
     }
 }

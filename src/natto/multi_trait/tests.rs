@@ -109,10 +109,10 @@ fn a_traits_round_is_its_own() {
         let round = fit.round(&selected);
         for (t, joint) in round.stats.iter().enumerate() {
             let own = &o.alone(t).round(&selected).stats[0];
-            assert!(same(&joint.z_wald, &own.z_wald), "trait {t}");
+            assert!(same(&joint.z, &own.z), "trait {t}");
             assert!(same(&joint.theta, &own.theta) && same(&joint.se, &own.se));
         }
-        z.push(round.stats[0].z_wald.clone());
+        z.push(round.stats[0].z.clone());
     }
     // variant 2 only tags variant 0: the first effect takes its signal away;
     // the second keeps the first's adjustment, and takes variant 7's
@@ -124,7 +124,7 @@ fn a_traits_round_is_its_own() {
     let first = first(&fit);
     let again = fit.round(&[]);
     for (a, b) in first.stats.iter().zip(&again.stats) {
-        for (u, v) in a.z_wald.iter().zip(&b.z_wald) {
+        for (u, v) in a.z.iter().zip(&b.z) {
             // the propensities start elsewhere
             assert!((u - v).abs() < 1e-3, "{u} {v}");
         }
@@ -210,29 +210,22 @@ fn an_effect_adds_its_top_variants_genotype() {
     // every variant is then adjusted for that genotype: its own copies at once
     let given = fit.given(std::iter::once(&e));
     let same_round = fit.round(&[e.cs[0]]);
-    assert_eq!(given.stats[0].z_wald, same_round.stats[0].z_wald);
+    assert_eq!(given.stats[0].z, same_round.stats[0].z);
     assert!(given.evidence.p_value[..2].iter().all(|p| p.is_nan()));
 }
 
 /// Once accumulated, a variant has nothing left to test, nor has its copy, at
-/// either cut: whatever the sample size, the allele frequency, the effect, the
-/// trimming and the estimator.
+/// either cut: whatever the sample size, the allele frequency, the effect and
+/// the estimator.
 #[test]
 fn a_selected_variant_has_nothing_left_to_test() {
-    let natto = |estimator, trim| NattoParams {
-        estimator,
-        trim,
-        ..NattoParams::default()
-    };
-    for natto in [
-        NattoParams::default(),
-        natto(Estimator::Aipw, 0.0),
-        natto(Estimator::Hajek, 0.0),
-        natto(Estimator::Hajek, 1e-5),
-    ] {
+    for estimator in [Estimator::Aipw, Estimator::Hajek] {
         let (mut left, mut tested) = (Vec::new(), 0);
         let params = MtNattoParams {
-            natto,
+            natto: NattoParams {
+                estimator,
+                ..NattoParams::default()
+            },
             ..MtNattoParams::default()
         };
         for n in [100, 300, 1200] {
@@ -260,16 +253,15 @@ fn a_selected_variant_has_nothing_left_to_test() {
                     let round = fit.round(&[0]);
                     for j in 0..2 {
                         if !round.evidence.p_value[j].is_nan() {
-                            left.push((n, freq, size, j, round.stats[0].z_wald[j]));
+                            left.push((n, freq, size, j, round.stats[0].z[j]));
                         }
                     }
                 }
             }
         }
-        let trim = params.natto.trim;
         assert!(
             left.is_empty(),
-            "trim {trim}: (n, freq, effect, variant, z) {left:?}"
+            "{estimator:?}: (n, freq, effect, variant, z) {left:?}"
         );
         // before its own effect, all but the rarest variant in the fewest
         // samples
@@ -453,10 +445,9 @@ fn correlated_traits_inflate_the_joint_test() {
 #[test]
 fn without_evidence_the_posterior_is_the_prior() {
     let (p, m) = (5, 3);
-    let lbf = DMatrix::zeros(p, m);
-    let mut z = DMatrix::zeros(p, m);
-    z.row_mut(2).fill(f64::NAN);
-    let ev = Evidence::new(&lbf, &z, 0.5);
+    let mut unknown = DMatrix::zeros(p, m);
+    unknown.row_mut(2).fill(f64::NAN);
+    let ev = Evidence::new(&unknown, &unknown, 0.5);
     for null_prior in [0.0, 0.5, 0.8] {
         let alpha = ev.posterior(null_prior).unwrap();
         for j in 0..p {
@@ -468,7 +459,8 @@ fn without_evidence_the_posterior_is_the_prior() {
             assert!((alpha[j] - want).abs() < 1e-12, "{alpha:?}");
         }
     }
-    let none = Evidence::new(&lbf, &DMatrix::from_element(p, m, f64::NAN), 0.5);
+    unknown.fill(f64::NAN);
+    let none = Evidence::new(&unknown, &unknown, 0.5);
     assert!(none.posterior(0.5).is_none());
 }
 

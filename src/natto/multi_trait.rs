@@ -51,11 +51,10 @@
 //! changes nothing: every effect then passes given the others, and no other
 //! variant does.
 
-use super::abf::log_abf;
-use super::ipw::{ij_var, Contrast};
+use super::contrast::{ij_cov, Contrast};
 use super::rounds::{
     round_fits, round_stats, validate_dosages, ExpectedOutcome, NattoTraits, Outcome, RoundInputs,
-    RoundStats, Shared, Starts, VariantFit,
+    RoundStats, Shared, Starts, VariantFit, NUM_CUTS,
 };
 use super::NattoParams;
 use crate::genomics::alleles::exposed;
@@ -258,20 +257,13 @@ impl Evidence {
     /// and its joint z over the cuts, `z[(j, t)]`; both NaN without a usable
     /// cut there, which is no evidence either way.
     fn new(log_bf: &DMatrix<f64>, z: &DMatrix<f64>, trait_prior: f64) -> Self {
-        let known = log_bf.map(|v| if v.is_nan() { 0.0 } else { v });
-        let (mut log_bf, gamma) = over_trait_sets(&known, trait_prior);
-        let p_value: Vec<f64> = (z.row_iter())
-            .map(|z| joint_p_value(z.iter().copied()))
-            .collect();
-        for (b, p) in log_bf.iter_mut().zip(&p_value) {
-            if p.is_nan() {
-                *b = f64::NEG_INFINITY;
-            }
-        }
+        let (log_bf, gamma) = over_known_trait_sets(log_bf, trait_prior);
         Self {
             log_bf,
             gamma,
-            p_value,
+            p_value: (z.row_iter())
+                .map(|z| joint_p_value(z.iter().copied()))
+                .collect(),
         }
     }
 
@@ -284,6 +276,20 @@ impl Evidence {
         let each = ((1.0 - null_prior) / testable as f64).ln();
         (testable > 0).then(|| select(&self.log_bf, null_prior, &vec![each; self.log_bf.len()]).0)
     }
+}
+
+/// [`over_trait_sets`] with a trait on which a row's log Bayes factor is
+/// unknown (NaN) no evidence either way, and a row unknown on every trait
+/// without any: `-inf`.
+fn over_known_trait_sets(log_bf: &DMatrix<f64>, trait_prior: f64) -> (Vec<f64>, DMatrix<f64>) {
+    let known = log_bf.map(|v| if v.is_nan() { 0.0 } else { v });
+    let (mut logs, gamma) = over_trait_sets(&known, trait_prior);
+    for (l, row) in logs.iter_mut().zip(log_bf.row_iter()) {
+        if row.iter().all(|v| v.is_nan()) {
+            *l = f64::NEG_INFINITY;
+        }
+    }
+    (logs, gamma)
 }
 
 /// The p-value of the sum of the squares of independent standard normal `z`
@@ -319,9 +325,10 @@ fn upper_quantile(chi2: &ChiSquared, level: f64) -> f64 {
 
 /// How often the joint test of `m` traits passes by chance when the traits are
 /// correlated given the covariates, over how often it should: at `cutoff`, on
-/// one trait's `|z|` and with a p-value above 0. `r` is the root mean square of the correlations. The
-/// worst case for it, one factor every trait shares equally, is taken: the sum
-/// of the squared z is then `(1 + (m - 1) r) chi2_1 + (1 - r) chi2_(m - 1)`.
+/// one trait's `|z|` and with a p-value above 0. `r` is the root mean square of
+/// the correlations. The worst case for it, one factor every trait shares
+/// equally, is taken: the sum of the squared z is then
+/// `(1 + (m - 1) r) chi2_1 + (1 - r) chi2_(m - 1)`.
 pub fn joint_test_inflation(m: usize, r: f64, cutoff: f64) -> f64 {
     const STEPS: u32 = 1000;
     if m < 2 || r <= 0.0 {
@@ -359,7 +366,7 @@ fn together(fits: &[Vec<VariantFit>], mus: Vec<ExpectedOutcome>, trait_prior: f6
         })
     };
     let log_bf = usable(&|j, t| fits[t][j].agg.log_bf);
-    let z = usable(&|j, t| stats[t].z_wald[j]);
+    let z = usable(&|j, t| stats[t].z[j]);
     Round {
         evidence: Evidence::new(&log_bf, &z, trait_prior),
         stats,
@@ -374,17 +381,16 @@ fn together(fits: &[Vec<VariantFit>], mus: Vec<ExpectedOutcome>, trait_prior: f6
 /// With one cut only, the arm that mixes has mostly one copy, and the contrast
 /// stands for that. With fewer than `min_arm` samples of one copy their own
 /// effects are unknown, and without any both cuts are two copies against none.
-/// `e`: the cuts' propensities; `g`: the dosages; `rows`: the contrasts'
-/// samples.
+/// `cuts`: the contrasts with their propensities; `g`: the dosages; `rows`: the
+/// contrasts' samples.
 fn copy_effects(
-    contrasts: &[Option<Contrast>],
-    e: [Option<&[f64]>; 2],
+    cuts: [Option<(&Contrast, &[f64])>; NUM_CUTS],
     g: &[f64],
     rows: &[usize],
     min_arm: usize,
 ) -> CopyEffects {
     const UNKNOWN: (f64, f64) = (f64::NAN, f64::NAN);
-    let of = |c: &Contrast| (c.theta, c.ij_var().sqrt());
+    let of = |c: &Contrast| (c.theta, c.var.sqrt());
     let one_copy = (rows.iter())
         .filter(|&&i| exposed(g[i], 0) && !exposed(g[i], 1))
         .count();
@@ -395,13 +401,12 @@ fn copy_effects(
             UNKNOWN
         }
     };
-    let cut = |c: usize| contrasts[c].as_ref().zip(e[c]);
-    let (one, second, two) = match (cut(0), cut(1)) {
-        (None, None) => (UNKNOWN, UNKNOWN, UNKNOWN),
-        (Some((c, _)), None) => (known(of(c)), UNKNOWN, UNKNOWN),
-        (None, Some((c, _))) => (UNKNOWN, known(of(c)), UNKNOWN),
-        (Some(_), Some((c, _))) if one_copy == 0 => (UNKNOWN, UNKNOWN, of(c)),
-        (Some((c1, e1)), Some((c2, e2))) => {
+    let (one, second, two) = match cuts {
+        [None, None] => (UNKNOWN, UNKNOWN, UNKNOWN),
+        [Some((c, _)), None] => (known(of(c)), UNKNOWN, UNKNOWN),
+        [None, Some((c, _))] => (UNKNOWN, known(of(c)), UNKNOWN),
+        [Some(_), Some((c, _))] if one_copy == 0 => (UNKNOWN, UNKNOWN, of(c)),
+        [Some((c1, e1)), Some((c2, e2))] => {
             // (s, 1 - s) and (q, 1 - q), before dividing by their sums
             let mut share = [[0.0; 2]; 2];
             for &i in rows {
@@ -420,7 +425,7 @@ fn copy_effects(
                 let psi: Vec<f64> = (c1.psi.iter().zip(&c2.psi))
                     .map(|(x, y)| a * x + b * y)
                     .collect();
-                (a * c1.theta + b * c2.theta, ij_var(&psi).sqrt())
+                (a * c1.theta + b * c2.theta, ij_cov(&psi, &psi).sqrt())
             };
             (
                 known(combine(1.0 / d, -s / d)),
@@ -544,33 +549,24 @@ impl<'a> Fit<'a> {
         };
         let (ex, _) = inp.exposures(Some(&self.starts[j]), j);
         let het = inp.heterozygous(j, &ex.left_out);
-        let splits = || {
-            (ex.arms.iter().zip(&ex.props))
-                .map(|(a, p)| a.as_deref().zip(p.as_deref()))
-                .chain([het.as_ref().map(|(a, e)| (a.as_slice(), e.as_slice()))])
-        };
-        let mut log_bf = DMatrix::zeros(3, self.outs.len());
-        let mut usable = [false; 3];
+        let [first, second] = ex.cuts();
+        let splits = [first, second, het.as_ref().map(|(a, e)| (&a[..], &e[..]))];
+        let mut log_bf = DMatrix::from_element(3, self.outs.len(), f64::NAN);
         let copies = (self.outs.iter().zip(&mus).enumerate())
             .map(|(t, (o, m))| {
-                let (rows, contrasts) = o.contrasts(splits(), &ex.left_out, m.as_deref());
+                let rows = o.rows_without(&ex.left_out);
+                let contrasts = o.contrasts(splits, Some(&rows), m.as_deref());
                 for (s, c) in contrasts.iter().enumerate() {
-                    let v = c.as_ref().map_or(0.0, Contrast::ij_var);
-                    if let Some(c) = c.as_ref().filter(|_| v > 0.0 && v.is_finite()) {
-                        log_bf[(s, t)] = log_abf(c.z(v) * v.sqrt(), v, o.w0);
-                        usable[s] = true;
+                    if let Some(c) = c {
+                        log_bf[(s, t)] = c.log_bf(o.w0);
                     }
                 }
-                let e = ex.props.each_ref().map(|p| p.as_deref());
-                copy_effects(&contrasts, e, self.shared.col(j), &rows, o.min_arm)
+                let cuts =
+                    std::array::from_fn(|c| contrasts[c].as_ref().zip(ex.props[c].as_deref()));
+                copy_effects(cuts, self.shared.col(j), &rows, o.min_arm)
             })
             .collect();
-        let (mut logs, _) = over_trait_sets(&log_bf, self.trait_prior);
-        for (l, usable) in logs.iter_mut().zip(usable) {
-            if !usable {
-                *l = f64::NEG_INFINITY;
-            }
-        }
+        let (logs, _) = over_known_trait_sets(&log_bf, self.trait_prior);
         EffectShape {
             splits: normalize_log_weights(&logs)
                 .map_or([f64::NAN; 3], |w| std::array::from_fn(|s| w[s])),
@@ -683,6 +679,7 @@ impl NattoTraits {
         );
         let mus = self.first_mus.clone();
         let res = run(&shared, &starts, outs, &fits, mus, trait_prior);
+        shared.report_unfinished();
         let sweeps = res.sweeps_run;
         if !res.settled && sweeps > 0 {
             warn!("mt-natto: the effects still changed after {sweeps} sweeps");

@@ -91,7 +91,7 @@ fn one_trait_is_fit_natto_exactly() {
                 .chain(mt.last.iter().filter(|_| !mt.alpha.is_empty()));
             assert_eq!(rounds.clone().count(), one.history.len());
             for (a, b) in rounds.zip(&one.history) {
-                assert_eq!((&a.z_wald, &a.theta, &a.se), (&b.z_wald, &b.theta, &b.se));
+                assert_eq!((&a.z, &a.theta, &a.se), (&b.z, &b.theta, &b.se));
             }
         }
     }
@@ -163,7 +163,7 @@ fn each_traits_part_of_a_fit() {
             .collect();
         assert_eq!(part.history.len(), rounds.len());
         for (a, b) in part.history.iter().zip(rounds) {
-            assert_eq!(a.z_wald, b.z_wald);
+            assert_eq!(a.z, b.z);
         }
         for (l, e) in part.effects.iter().enumerate() {
             let acts = b.iter().any(|&(j, s, _)| (j, s) == (e.variant, t));
@@ -231,8 +231,8 @@ fn missing_values_and_unusable_traits() {
         y[(i, 1)] = f64::NAN;
     }
     let part = fit(&y, &g, &w);
-    assert_eq!(full.first[0].z_wald, part.first[0].z_wald);
-    assert_ne!(full.first[1].z_wald, part.first[1].z_wald);
+    assert_eq!(full.first[0].z, part.first[0].z);
+    assert_ne!(full.first[1].z, part.first[1].z);
     assert_eq!(top(&part.alpha[0]), 5);
     y.column_mut(2).fill(1.0);
     let e = fit_mt_natto(&y, &g, &w, &MtNattoParams::default()).unwrap_err();
@@ -363,7 +363,7 @@ fn every_block_is_fitted_as_if_alone() {
         assert_eq!(got.alpha, want.alpha);
         assert_eq!(got.credible_sets, want.credible_sets);
         for (a, b) in got.last.iter().zip(&want.last) {
-            assert_eq!(a.z_wald, b.z_wald);
+            assert_eq!(a.z, b.z);
         }
     }
 }

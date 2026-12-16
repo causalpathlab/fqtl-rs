@@ -33,7 +33,7 @@ fn a_variant_of_the_variance_alone_has_a_standard_z() {
     let fits = fit_natto_traits(&y, &g, &DMatrix::zeros(n, 0), &params).unwrap();
     let z2: f64 = fits
         .iter()
-        .map(|f| f.as_ref().unwrap().first().z_wald[0].powi(2))
+        .map(|f| f.as_ref().unwrap().first().z[0].powi(2))
         .sum();
     let rms = (z2 / traits as f64).sqrt();
     // 1 +- 3 standard errors

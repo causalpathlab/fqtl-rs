@@ -198,10 +198,10 @@ fn main() {
                 // of a variant in an effect's set, the round that selected it: the
                 // last is adjusted for the effect itself
                 let zlast = (effect.iter().enumerate())
-                    .map(|(j, l)| l.map_or(res.last(), |l| &res.history[l + 1]).z_wald[j])
+                    .map(|(j, l)| l.map_or(res.last(), |l| &res.history[l + 1]).z[j])
                     .collect();
                 Fit {
-                    z1: res.first().z_wald.clone(),
+                    z1: res.first().z.clone(),
                     zlast,
                     pip: res.pip,
                     effect,

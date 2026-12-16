@@ -45,7 +45,7 @@ fn assert_same(a: &NattoResult, b: &NattoResult) {
     assert_eq!(a.pip, b.pip);
     assert_eq!(a.history.len(), b.history.len());
     for (x, y) in a.history.iter().zip(&b.history) {
-        assert_eq!(x.z_wald, y.z_wald);
+        assert_eq!(x.z, y.z);
         assert_eq!(x.theta, y.theta);
         assert_eq!(x.se, y.se);
     }
@@ -113,7 +113,7 @@ fn aipw_round_one_uses_one_expected_outcome_on_w() {
             let (Some(a), Some(p)) = (&arms[c], &props[c]) else {
                 continue;
             };
-            let want = estimate_aipw(&y0, a, &p.e, Some((&m, &m)));
+            let want = estimate_overlap(&y0, a, &p.e, Some(&m)).unwrap();
             assert_eq!(
                 res.first().theta_cut[c][j],
                 want.theta,
@@ -166,7 +166,7 @@ fn aipw_fits_a_missing_outcomes_expected_outcome_on_its_observed_rows() {
                 continue;
             };
             let a_obs: Vec<bool> = obs.iter().map(|&i| a[i]).collect();
-            let want = estimate_aipw(&y_obs, &a_obs, &at(&p.e), Some((&m_obs, &m_obs)));
+            let want = estimate_overlap(&y_obs, &a_obs, &at(&p.e), Some(&m_obs)).unwrap();
             assert_eq!(first.theta_cut[c][j], want.theta, "variant {j} cut {c}");
         }
     }
@@ -272,14 +272,13 @@ fn missing_outcome_uses_observed_rows_with_shared_propensities() {
             };
             let a_obs: Vec<bool> = obs.iter().map(|&i| a[i]).collect();
             let e_obs: Vec<f64> = obs.iter().map(|&i| e[i]).collect();
-            match trimmed(&y_obs, &a_obs, &e_obs, &prm) {
-                None => assert!(first.theta_cut[c][j].is_nan(), "variant {j} cut {c}"),
-                Some((theta, var)) => {
-                    assert_eq!(first.theta_cut[c][j], theta, "variant {j} cut {c}");
-                    let se = first.se_cut[c][j];
-                    assert!((se - var.sqrt()).abs() <= 1e-12 * se, "variant {j} cut {c}");
-                }
+            if Overlap::new(&a_obs, &e_obs).ess < prm.min_arm_ess {
+                assert!(first.theta_cut[c][j].is_nan(), "variant {j} cut {c}");
+                continue;
             }
+            let want = estimate_overlap(&y_obs, &a_obs, &e_obs, None).unwrap();
+            assert_eq!(first.theta_cut[c][j], want.theta, "variant {j} cut {c}");
+            assert_eq!(first.se_cut[c][j], want.var.sqrt(), "variant {j} cut {c}");
         }
     }
 }
@@ -325,7 +324,7 @@ fn a_missing_call_leaves_its_sample_out_of_that_variant_only() {
         };
         let a_k: Vec<bool> = kept.iter().map(|&i| a[i]).collect();
         let e_k: Vec<f64> = kept.iter().map(|&i| e[i]).collect();
-        let want = estimate_aipw(&y_k, &a_k, &e_k, None);
+        let want = estimate_overlap(&y_k, &a_k, &e_k, None).unwrap();
         assert_eq!(fm.theta_cut[c][4], want.theta, "cut {c}");
         assert_ne!(fm.theta_cut[c][4], fa.theta_cut[c][4], "cut {c}");
         estimated += 1;
@@ -342,25 +341,10 @@ fn a_missing_call_leaves_its_sample_out_of_that_variant_only() {
         &confounders.logit,
     );
     for c in 0..NUM_CUTS {
-        if let (Some(d), Some(e)) = (&direct[c], &props[c]) {
+        if let (Ok(Some(d)), Some(e)) = (&direct[c], &props[c]) {
             assert_eq!(&d.e, e);
         }
     }
-}
-
-/// The round-1 Hájek contrast `(theta, IJ variance)` on the samples whose
-/// propensity is inside `[trim, 1 - trim]`, written out; `None` when an
-/// arm is thinner than `min_arm`.
-fn trimmed(y: &[f64], a: &[bool], e: &[f64], prm: &NattoParams) -> Option<(f64, f64)> {
-    let kept: Vec<usize> = (0..y.len()).filter(|&i| inside(e[i], prm.trim)).collect();
-    let a: Vec<bool> = kept.iter().map(|&i| a[i]).collect();
-    let exposed = a.iter().filter(|&&x| x).count();
-    if exposed.min(a.len() - exposed) < prm.min_arm.max(1) {
-        return None;
-    }
-    let at = |v: &[f64]| -> Vec<f64> { kept.iter().map(|&i| v[i]).collect() };
-    let c = estimate_aipw(&at(y), &a, &at(e), None);
-    Some((c.theta, c.ij_var()))
 }
 
 /// `props`' cut `c` with its propensities changed by `f`.
@@ -369,121 +353,54 @@ fn set_e(props: &mut Propensities, c: usize, f: impl FnOnce(&mut [f64])) {
 }
 
 /// Variant 3's arms and round-1 propensities, and trait 0's outcome.
-fn trim_case() -> (Vec<f64>, Outcome, Exposures) {
+fn one_variant() -> (Vec<f64>, Outcome, Exposures) {
     let (y, g, w) = three_traits(600, 20);
     let prm = hajek();
     let confounders = Confounders::new(&w, &prm);
     let shared = Shared::new(&g, &confounders);
-    let arms = shared.arms(3, &[]);
-    let props = shared
-        .propensities(&arms, None, &confounders.base, &[])
-        .map(|fit| fit.map(|fit| fit.e));
+    let (ex, _) = RoundInputs::new(&shared, &[]).exposures(None, 3);
     let ym = Masked::<DMatrix<f64>>::from_nan(&y).unwrap();
     let y0: Vec<f64> = y.column(0).iter().copied().collect();
-    let ex = Exposures {
-        arms,
-        props,
-        left_out: vec![],
-    };
     (y0, Outcome::new(&ym, 0, &prm).unwrap(), ex)
 }
 
+/// One contrast of every sample, however extreme its propensity, is a cut's
+/// effect, se and z; a variant with one usable cut has that cut's, and the
+/// Bayes factor of the same estimate.
 #[test]
-fn a_cut_drops_its_samples_with_extreme_propensities() {
-    let (
-        y,
-        out,
-        Exposures {
-            arms, mut props, ..
-        },
-    ) = trim_case();
-    let n = y.len();
+fn a_cut_is_reported_and_tested_by_one_contrast() {
+    let (y, out, mut ex) = one_variant();
     let m: Vec<f64> = y.iter().map(|v| 0.3 * v).collect();
-    // three samples outside [trim, 1 - trim] in cut 0: 0.5% of 600
-    let extreme = [5, 77, 400];
-    set_e(&mut props, 0, |e| {
-        for (k, &i) in extreme.iter().enumerate() {
-            e[i] = if k % 2 == 0 { 0.001 } else { 0.9995 };
-        }
-    });
-    let fit = out.fit(&arms, &props, &[], Some(&m));
-    let kept: Vec<usize> = (0..n).filter(|i| !extreme.contains(i)).collect();
-    let at = |v: &[f64]| -> Vec<f64> { kept.iter().map(|&i| v[i]).collect() };
-    let a: Vec<bool> = kept.iter().map(|&i| arms[0].as_ref().unwrap()[i]).collect();
-    let mk = at(&m);
-    let want = estimate_aipw(
-        &at(&y),
-        &a,
-        &at(props[0].as_ref().unwrap()),
-        Some((&mk, &mk)),
-    );
-    let (theta, var) = fit.cuts[0].expect("cut 0 kept");
-    assert_eq!(theta, want.theta);
-    assert!(
-        (var - want.ij_var()).abs() <= 1e-12 * var,
-        "{var} vs {}",
-        want.ij_var()
-    );
-    // cut 1 has no extreme propensity: all samples
-    if let (Some(a1), Some(p1)) = (&arms[1], &props[1]) {
-        let full = estimate_aipw(&y, a1, p1, Some((&m, &m)));
-        assert_eq!(fit.cuts[1].unwrap().0, full.theta);
-    }
-}
-
-#[test]
-fn a_cut_is_tested_by_its_overlap_contrast_on_every_sample() {
-    let (
-        y,
-        out,
-        Exposures {
-            arms, mut props, ..
-        },
-    ) = trim_case();
-    let m: Vec<f64> = y.iter().map(|v| 0.3 * v).collect();
-    // extreme propensities: trimmed from the reported contrast, kept by
-    // the overlap test, whose weights stay bounded
-    set_e(&mut props, 0, |e| {
+    set_e(&mut ex.props, 0, |e| {
         e[5] = 0.001;
         e[77] = 0.9995;
     });
-    let fit = out.fit(&arms, &props, &[], Some(&m));
-    let tests: Vec<Option<Contrast>> = (0..NUM_CUTS)
-        .map(|c| {
-            let (a, e) = (arms[c].as_ref()?, props[c].as_ref()?);
-            Some(estimate_overlap(&y, a, e, Some(&m)))
-        })
-        .collect();
-    let tests: Vec<_> = (tests.iter()).map(|t| t.as_ref().map(|t| (t, t))).collect();
-    let want = aggregate(&tests, 1.0).z_wald.abs();
-    let got = fit.agg.z_wald.abs();
-    assert!(
-        (got - want).abs() <= 1e-9 * want.max(1.0),
-        "{got} vs {want}"
-    );
-    // the reported effect is still the trimmed IPW contrast
-    let ipw = estimate_aipw(
-        &y,
-        arms[0].as_ref().unwrap(),
-        props[0].as_ref().unwrap(),
-        Some((&m, &m)),
-    );
-    assert_ne!(
-        fit.cuts[0].unwrap().0,
-        ipw.theta,
-        "IPW drops samples 5 and 77"
-    );
+    let want = |c: usize| {
+        let (a, e) = ex.cuts()[c].unwrap();
+        estimate_overlap(&y, a, e, Some(&m)).unwrap()
+    };
+    let fit = out.fit(&ex, Some(&m));
+    let cuts = std::array::from_fn(|c| {
+        let want = want(c);
+        Some((want.theta, want.var.sqrt(), want.z))
+    });
+    assert_eq!(fit.cuts, cuts);
+    let alone = Exposures {
+        arms: [ex.arms[0].clone(), None],
+        props: [ex.props[0].clone(), None],
+        left_out: vec![],
+    };
+    let (fit, want) = (out.fit(&alone, Some(&m)), want(0));
+    assert_eq!(fit.agg.log_bf, want.log_bf(out.w0));
+    let stats = round_stats(&[fit]);
+    assert_eq!((stats.theta[0], stats.z[0]), (want.theta, want.z));
+    assert_eq!(stats.se[0], want.var.sqrt());
 }
 
 #[test]
 fn a_cut_with_a_thin_effective_arm_is_dropped() {
-    let (y, out, ex) = trim_case();
-    let ess: Vec<f64> = (0..NUM_CUTS)
-        .map(|c| match (&ex.arms[c], &ex.props[c]) {
-            (Some(a), Some(e)) => Overlap::new(a, e).ess,
-            _ => 0.0,
-        })
-        .collect();
+    let (y, out, ex) = one_variant();
+    let ess = (ex.cuts()).map(|cut| cut.map_or(0.0, |(a, e)| Overlap::new(a, e).ess));
     assert!(
         ess[1] > 0.0 && ess[1] < ess[0],
         "G>=2 is the thinner: {ess:?}"
@@ -492,22 +409,20 @@ fn a_cut_with_a_thin_effective_arm_is_dropped() {
         min_arm_ess: (ess[0] + ess[1]) / 2.0,
         ..out
     };
-    let fit = gated.fit(&ex.arms, &ex.props, &[], None);
+    let fit = gated.fit(&ex, None);
     assert!(fit.cuts[1].is_none(), "below the effective size");
     assert!(fit.cuts[0].is_some());
     assert_eq!(fit.agg.weights[1], 0.0);
     // and the test is then the one-cut test of G>=1
-    let (a0, e0) = (ex.arms[0].as_ref().unwrap(), ex.props[0].as_ref().unwrap());
-    let t1 = estimate_overlap(&y, a0, e0, None);
-    let want = t1.z(t1.ij_var()).abs();
-    assert!((fit.agg.z_wald.abs() - want).abs() <= 1e-9 * want);
+    let (a0, e0) = ex.cuts()[0].unwrap();
+    assert_eq!(fit.agg.z, estimate_overlap(&y, a0, e0, None).unwrap().z);
 }
 
 /// A split that the covariates nearly decide is not compared, for the tests
 /// nor for an effect's shape, however even its tiny weights are.
 #[test]
 fn a_split_the_covariates_decide_is_not_compared() {
-    let (_, out, mut ex) = trim_case();
+    let (_, out, mut ex) = one_variant();
     let a = ex.arms[0].clone().unwrap();
     set_e(&mut ex.props, 0, |e| {
         for (e, &a) in e.iter_mut().zip(&a) {
@@ -516,9 +431,9 @@ fn a_split_the_covariates_decide_is_not_compared() {
     });
     let e = ex.props[0].as_deref().unwrap();
     assert!(Overlap::new(&a, e).ess > out.min_arm_ess);
-    assert!(out.fit(&ex.arms, &ex.props, &[], None).cuts[0].is_none());
-    let (_, contrasts) = out.contrasts([Some((&a[..], e))].into_iter(), &[], None);
-    assert!(contrasts[0].is_none());
+    assert!(out.fit(&ex, None).cuts[0].is_none());
+    let [contrast] = out.contrasts([Some((&a[..], e))], None, None);
+    assert!(contrast.is_none());
 }
 
 /// A later round gives every variant the selected genotypes as factors, and
@@ -560,15 +475,20 @@ fn a_later_round_adjusts_for_the_selected_genotypes() {
     let arms = shared.arms(0, &left_out);
     let props =
         (shared.propensities(&arms, None, &designs, &left_out)).map(|fit| fit.map(|fit| fit.e));
-    let want = out.fit(&arms, &props, &left_out, None);
+    let written_out = Exposures {
+        arms,
+        props,
+        left_out,
+    };
+    let want = out.fit(&written_out, None);
     let mut estimated = 0;
     for c in 0..NUM_CUTS {
-        let (Some((a, _)), Some((b, v))) = (fits[0][0].cuts[c], want.cuts[c]) else {
+        let (Some((a, ..)), Some((b, se, _))) = (fits[0][0].cuts[c], want.cuts[c]) else {
             assert!(fits[0][0].cuts[c].is_none() && want.cuts[c].is_none());
             continue;
         };
         // the columns' scale changes the small ridge
-        assert!((a - b).abs() < 0.02 * v.sqrt(), "cut {c}: {a} {b}");
+        assert!((a - b).abs() < 0.02 * se, "cut {c}: {a} {b}");
         estimated += 1;
     }
     assert!(estimated > 0);
@@ -615,7 +535,7 @@ fn a_cut_with_a_thin_observed_arm_is_left_out() {
     for st in &res.history {
         assert!(st.theta_cut[c][0].is_nan(), "cut {c} kept");
         assert!(st.theta.iter().all(|v| v.is_finite()));
-        assert!(st.z_wald.iter().all(|v| v.is_finite()));
+        assert!(st.z.iter().all(|v| v.is_finite()));
     }
     assert!(res.pip.iter().all(|v| v.is_finite()));
 }

@@ -76,8 +76,9 @@ leave-one-out PCs.
 ### Fine-mapping and regression
 
 - **`fit-natto`** — NATTO (Nuisance effect Accumulator to Test Treatment Outcome): causal selection of 0/1/2 variants (individual-level).
-  Each cut's contrast is AIPW by default, with cross-fitted kernel-ridge expected outcomes on the
-  confounders and the selected effects; `--estimator hajek` gives the Hájek contrast.
+  Each cut's contrast weighs the samples by overlap (the exposed by one minus their propensity, the
+  others by it) and adjusts for cross-fitted kernel-ridge expected outcomes on the confounders and the
+  selected effects; `--estimator hajek` takes a constant expected outcome instead.
   Each round selects one effect by the variants' Bayes factors, of both cuts jointly, while its
   credible set holds a variant whose joint Wald test of both cuts passes a Bonferroni cutoff
   at 5% over the block's variants. The selected variant's genotype then joins the covariates

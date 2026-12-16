@@ -104,7 +104,9 @@ existing code in line with them; new code follows them from the start.
       these sum to the coverage. `cs` is the same effect on every trait. It
       adds `pip_any`: the probability that the variant acts on some trait.
     - NATTO adds `theta theta_se`: the unshrunk contrast adjusted for the
-      selected effects other than the variant's own, and its IJ se.
+      selected effects other than the variant's own, and its IJ se. The contrast
+      is the one tested, overlap-weighted: an effect that varies with the
+      covariates is averaged with weight e(1 − e), e the propensity.
     - NATTO's history table has the first round (adjusted for the covariates
       alone), the round that selected each effect (for the others too) and the
       last (for all). A selected variant has nothing left to estimate in the

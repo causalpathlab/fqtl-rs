@@ -1049,10 +1049,9 @@ pub fn warn_correlated_traits(correlation: f64, consequence: &str) {
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NattoEstimator {
-    /// AIPW with a cross-fitted kernel-ridge expected outcome shared by both
-    /// arms
+    /// With a cross-fitted kernel-ridge expected outcome shared by both arms
     Aipw,
-    /// Hájek contrast (a constant expected outcome)
+    /// With a constant expected outcome: the Hájek contrast
     Hajek,
 }
 
@@ -1115,15 +1114,6 @@ pub struct NattoArgs {
 
     #[arg(
         long,
-        value_parser = within(0.0..0.5),
-        default_value_t = 0.01,
-        help_heading = "NATTO",
-        help = "Drop a cut's samples with a propensity outside [trim, 1-trim]"
-    )]
-    pub trim: f64,
-
-    #[arg(
-        long,
         value_parser = positive::<f64>(),
         help_heading = "NATTO",
         help = "Stopping cutoff on |z| (default: Bonferroni, qnorm(1 - 0.05/(2p)))",
@@ -1163,7 +1153,7 @@ pub struct NattoArgs {
         long,
         default_value_t = LogitParams::default().max_iter,
         help_heading = "NATTO",
-        help = "Newton iterations a propensity fit takes at most"
+        help = "Newton iterations a propensity fit takes at most; a cut whose fit needs more is left out"
     )]
     pub propensity_num_iterations: usize,
 
@@ -1201,7 +1191,6 @@ impl NattoArgs {
             num_components: self.num_components,
             num_folds: self.num_folds,
             coverage: self.coverage,
-            trim: self.trim,
             cutoff: self.cutoff.or(cutoff),
             prior_sd_ratio: self.prior_sd_ratio,
             min_arm: self.min_arm,

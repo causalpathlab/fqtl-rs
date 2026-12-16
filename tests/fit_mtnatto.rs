@@ -148,6 +148,48 @@ fn one_trait_gives_fit_nattos_tables() {
     }
 }
 
+/// The history table has one z per row, the test of that row's effect: a cut's
+/// own, and on the aggregate's (cut 0) the one of both cuts that selects, which
+/// is the cut's where only one is usable.
+#[test]
+fn the_history_has_the_z_that_tests() {
+    let data = data();
+    data.ok("fit-natto", "t2", "fit");
+    let history = data.table("fit.history.parquet");
+    let names: Vec<&str> = history.iter().map(|(n, _)| n.as_ref()).collect();
+    assert_eq!(
+        names.join(" "),
+        "trait block round snp_id cut theta se z w_abf alpha selectable"
+    );
+    let I32(cut) = column(&history, "cut") else {
+        panic!("types");
+    };
+    let of = |name: &str, row: usize| numbers(&history, name)[row];
+    let mut alone = 0;
+    for row in (0..cut.len()).step_by(3) {
+        assert_eq!(cut[row..row + 3], [0, 1, 2]);
+        let dropped = |c: usize| of("theta", row + c).is_nan();
+        for c in (1..3).filter(|&c| !dropped(c)) {
+            // the t's normal z: the same sign, and no larger
+            let ratio = of("theta", row + c) / of("se", row + c);
+            let z = of("z", row + c);
+            assert!(
+                z * ratio >= 0.0 && z.abs() <= ratio.abs() * 1.001,
+                "{z} {ratio}"
+            );
+        }
+        for (c, other) in [(1, 2), (2, 1)] {
+            if !dropped(c) && dropped(other) {
+                for name in ["theta", "se", "z"] {
+                    assert_eq!(of(name, row), of(name, row + c), "{name}");
+                }
+                alone += 1;
+            }
+        }
+    }
+    assert!(alone > 0, "no variant with one usable cut");
+}
+
 /// Several traits: each effect is one number on the traits it acts on, with
 /// its mode; a trait that cannot be fitted is left out and named.
 #[test]

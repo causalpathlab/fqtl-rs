@@ -169,8 +169,9 @@ pub struct CausalEffect {
     pub effect: f64,
     /// Hájek targets of the two cuts (`G ≥ 1`, `G ≥ 2`) on the observed
     /// trait's scale, under Hardy–Weinberg: given each individual's ancestry
-    /// for admixed genotypes, else at the sample allele frequency. (`effect`
-    /// is on the liability scale.)
+    /// for admixed genotypes, else at the sample allele frequency, every
+    /// individual alike; NATTO's effects weigh them by overlap instead.
+    /// (`effect` is on the liability scale.)
     pub theta_cut: [f64; 2],
 }
 

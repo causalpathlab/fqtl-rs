@@ -14,12 +14,9 @@ use log::info;
 /// confounders alone; with effects, round `l + 1` is the one that selected
 /// effect `l` (from 1), adjusted for the others, with its `alpha` (of a joint
 /// fit, that of acting on the trait too), and one more is adjusted for all of
-/// them (`alpha` NaN in the first and the last). `z` is
-/// theta / se on every row (0 where the variance is degenerate). On aggregate
-/// rows it is that of the ABF-weighted effect, which is anti-conservative under
-/// the null (the weights favour the cut with the larger |z|): test with `z_wald`,
-/// the joint Wald z of the cuts used for selection, on aggregate rows only (NaN
-/// on cut rows).
+/// them (`alpha` NaN in the first and the last). `z` tests the row's effect: a
+/// cut's own, and on the aggregate's row both cuts jointly, the z that selects,
+/// which is not that row's theta / se ([`RoundStats`](crate::natto::RoundStats)).
 pub fn write_history(
     path: &str,
     fits: &[TraitFit],
@@ -36,7 +33,6 @@ pub fn write_history(
         ("theta", ColumnType::F32),
         ("se", ColumnType::F32),
         ("z", ColumnType::F32),
-        ("z_wald", ColumnType::F32),
         ("w_abf", ColumnType::F32),
         ("alpha", ColumnType::F32),
         ("selectable", ColumnType::I32),
@@ -67,7 +63,6 @@ fn write_block(
     let mut theta = Vec::new();
     let mut se = Vec::new();
     let mut z = Vec::new();
-    let mut z_wald = Vec::new();
     let mut weight = Vec::new();
     let mut alpha = Vec::new();
     let mut selectable = Vec::new();
@@ -76,18 +71,17 @@ fn write_block(
         for (l, st) in res.history.iter().enumerate() {
             let a = l.checked_sub(1).and_then(|l| res.alpha.get(l));
             for j in 0..st.theta.len() {
-                let aggregate = (0, st.theta[j], st.se[j], st.z[j], st.z_wald[j], 1.0);
+                let aggregate = (0, st.theta[j], st.se[j], st.z[j], 1.0);
                 let cuts = (0..NUM_CUTS).map(|c| {
                     (
                         c as i32 + 1,
                         st.theta_cut[c][j],
                         st.se_cut[c][j],
                         st.z_cut[c][j],
-                        f64::NAN,
                         st.w_cut[c][j],
                     )
                 });
-                for (c, t, s, zz, zw, wt) in std::iter::once(aggregate).chain(cuts) {
+                for (c, t, s, zz, wt) in std::iter::once(aggregate).chain(cuts) {
                     trait_name.push(names[f.trait_idx].clone());
                     block.push(f.block as i32);
                     round.push(l as i32 + 1);
@@ -96,7 +90,6 @@ fn write_block(
                     theta.push(t as f32);
                     se.push(s as f32);
                     z.push(zz as f32);
-                    z_wald.push(zw as f32);
                     weight.push(wt as f32);
                     alpha.push(a.map_or(f32::NAN, |a| a[j] as f32));
                     selectable.push(st.selectable[j] as i32);
@@ -113,7 +106,6 @@ fn write_block(
         Column::F32(&theta),
         Column::F32(&se),
         Column::F32(&z),
-        Column::F32(&z_wald),
         Column::F32(&weight),
         Column::F32(&alpha),
         Column::I32(&selectable),

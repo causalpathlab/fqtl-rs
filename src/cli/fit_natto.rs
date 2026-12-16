@@ -257,7 +257,7 @@ fn block_results(fits: &[TraitFit], blocks: &[LdBlock]) -> Vec<(usize, BlockTrai
                     avg_elbo: f32::NAN,
                     credible_sets,
                 },
-                z: col(|r| &r.first().z_wald),
+                z: col(|r| &r.first().z),
                 extra: vec![col(|r| &r.theta), col(|r| &r.theta_se)],
             };
             (fs[0].block, fit)

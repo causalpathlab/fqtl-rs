@@ -56,10 +56,10 @@ fn natto_recovers_causal_dosage_variants() {
             c.effect,
             c.theta_cut[0],
             c.theta_cut[1],
-            first.z_wald[j],
+            first.z[j],
             last.theta_cut[0][j],
             last.theta_cut[1][j],
-            last.z_wald[j],
+            last.z[j],
             res.pip[j]
         );
     }
@@ -67,12 +67,9 @@ fn natto_recovers_causal_dosage_variants() {
     let max_null_pip = null.iter().map(|&j| res.pip[j]).fold(0.0, f64::max);
     let n_null_r1 = null
         .iter()
-        .filter(|&&j| first.z_wald[j].abs() > res.cutoff)
+        .filter(|&&j| first.z[j].abs() > res.cutoff)
         .count();
-    let max_null_final_z = null
-        .iter()
-        .map(|&j| last.z_wald[j].abs())
-        .fold(0.0, f64::max);
+    let max_null_final_z = null.iter().map(|&j| last.z[j].abs()).fold(0.0, f64::max);
     eprintln!(
         "null: round-1 |z| > cutoff: {} / {}; final max |z| {:.2}; max PIP {:.3}",
         n_null_r1,

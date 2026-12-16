@@ -5,10 +5,10 @@ use fqtl_rs::finemap::result::BlockFitResult;
 use fqtl_rs::susie::ibss::IbssParams;
 use fqtl_rs::susie::individual::{
     estimate_trait_correlation, fit_block_mt_susie, fit_block_susie, remove_covariate_effects,
-    MtBlockFit,
+    unusable_traits, MtBlockFit,
 };
 use fqtl_rs::susie::multi_trait::{fit_mt_susie_given_covariates, MtSusieParams};
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rand_distr::{Distribution, StandardNormal};
@@ -208,6 +208,19 @@ fn an_unusable_trait_is_refused() {
     let err = fit_block_mt_susie(&x, &with, &w, &MtSusieParams::default());
     let err = err.err().expect("refused").to_string();
     assert!(err.contains("trait 1"), "{err}");
+}
+
+/// A trait that is constant, or is but for rounding, has no variance to
+/// explain: what the covariates leave of it is rounding too. Its scale does
+/// not matter.
+#[test]
+fn a_constant_trait_is_refused() {
+    let (_, y, w) = data(400, 9);
+    let rounded = DVector::from_fn(400, |i, _| 3.7 * (1.0 + (i % 3) as f64 * f64::EPSILON));
+    let columns = [DVector::from_element(400, 3.7), rounded, y.column(0) * 1e-9];
+    let skipped = unusable_traits(&DMatrix::from_columns(&columns), &w);
+    let which: Vec<usize> = skipped.iter().map(|(t, _)| *t).collect();
+    assert_eq!(which, [0, 1], "{skipped:?}");
 }
 
 /// Traits observed in different individuals, the covariates driving both

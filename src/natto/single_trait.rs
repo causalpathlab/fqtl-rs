@@ -212,6 +212,7 @@ impl NattoTraits {
                 res.into_traits().pop().expect("one trait")
             })
             .collect();
+        shared.report_unfinished();
         let params = &self.confounders.params;
         let unsettled = fits.iter().filter(|f| !f.settled).count();
         if unsettled > 0 && params.backfit_sweeps > 0 {

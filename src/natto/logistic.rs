@@ -7,7 +7,8 @@
 //! given the genotype of an LD neighbour already selected, and the resulting
 //! misspecified propensities leave LD proxies confounded.
 
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{Cholesky, DMatrix, DVector, Dyn, RealField};
+use num_traits::AsPrimitive;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,9 +41,10 @@ impl Default for LogitParams {
 /// combination of levels rather than as columns of zeros and ones: one pass
 /// over the rows then serves every factor. The dense block depends only on `W`
 /// and the rows, so designs that differ only in their factors share it.
-/// Newton's Hessian has its dense block in f32: the Hessian only steers
-/// Newton's steps, while the linear predictor, gradient and likelihood stay
-/// f64, so the fit's fixed point is the f64 optimum.
+/// Newton's Hessian has its dense block in f32 unless its rounding matters
+/// ([`factor_hessian`]): the Hessian only steers Newton's steps, while the linear
+/// predictor, gradient and likelihood stay f64, so the fit's fixed point is the
+/// f64 optimum.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Design {
     dense: Arc<DMatrix<f64>>,
@@ -161,20 +163,24 @@ impl Design {
         g
     }
 
-    /// `X' diag(w) X`, the dense block from `(sqrt(w) X)'(sqrt(w) X)` in f32
-    /// (`xw` a buffer the dense block's shape); the factor blocks from the
-    /// cells' sums.
-    fn weighted_gram(&self, w: &DVector<f64>, xw: &mut DMatrix<f32>) -> DMatrix<f64> {
+    /// `X' diag(w) X`, the dense block from `(sqrt(w) X)'(sqrt(w) X)` in the
+    /// precision of `xw`, a buffer the dense block's shape; the factor blocks
+    /// from the cells' sums.
+    fn weighted_gram<T>(&self, w: &DVector<f64>, xw: &mut DMatrix<T>) -> DMatrix<f64>
+    where
+        T: RealField + Copy + AsPrimitive<f64>,
+        f64: AsPrimitive<T>,
+    {
         let pd = self.dense.ncols();
         let mut h = DMatrix::zeros(self.ncols, self.ncols);
         let sqrt_w = w.map(f64::sqrt);
         for (mut out, x) in xw.column_iter_mut().zip(self.dense.column_iter()) {
             for ((o, &xi), &s) in out.iter_mut().zip(x.iter()).zip(sqrt_w.iter()) {
-                *o = (xi * s) as f32;
+                *o = (xi * s).as_();
             }
         }
         h.view_mut((0, 0), (pd, pd))
-            .copy_from(&xw.tr_mul(xw).map(f64::from));
+            .copy_from(&xw.tr_mul(xw).map(AsPrimitive::as_));
         if self.ncols == pd {
             return h;
         }
@@ -204,6 +210,28 @@ fn weight(weights: Option<&[f64]>, i: usize) -> f64 {
     weights.map_or(1.0, |w| w[i])
 }
 
+/// The Cholesky factor of a penalized Hessian, given with its sums over `n`
+/// rows in `single` precision; `double` gives it again in double, for when the
+/// first's rounding could decide the factor. A sum's error is at most `n`
+/// times the precision of its column's own sum of squares, so each pivot, what
+/// the columns before it leave of a column's, must be above that. Collinear
+/// covariates and many samples bring it below, and the step of the rounded
+/// Hessian need not go uphill. `None` when singular.
+fn factor_hessian(
+    n: usize,
+    single: DMatrix<f64>,
+    double: impl FnOnce() -> DMatrix<f64>,
+) -> Option<Cholesky<f64, Dyn>> {
+    let error = n as f64 * f64::from(f32::EPSILON);
+    let sums = single.diagonal();
+    (single.cholesky())
+        .filter(|f| {
+            let pivots = f.l_dirty().diagonal();
+            (pivots.iter().zip(&sums)).all(|(l, s)| l * l > error * s)
+        })
+        .or_else(|| double().cholesky())
+}
+
 /// Penalized Bernoulli log-likelihood, and each row's probability.
 fn log_lik(
     x: &Design,
@@ -231,14 +259,15 @@ fn log_lik(
 /// left out), by Newton with step halving, as `params` say. Column 0 of `x`
 /// is the intercept (not penalized). Newton starts from `start` (its leading
 /// coefficients; the rest 0), such as the fit on the first columns of `x`, or
-/// else from the intercept-only fit. Returns `beta`.
+/// else from the intercept-only fit. Returns `beta`; `None` when the iterations
+/// allowed do not reach the optimum, or it is not unique.
 pub fn fit_logit(
     x: &Design,
     y: &[f64],
     weights: Option<&[f64]>,
     params: &LogitParams,
     start: Option<&DVector<f64>>,
-) -> DVector<f64> {
+) -> Option<DVector<f64>> {
     let ridge = params.ridge;
     let (n, d) = (x.nrows(), x.ncols());
     debug_assert_eq!(n, y.len());
@@ -268,7 +297,7 @@ pub fn fit_logit(
 
     let mut pen = DVector::from_element(d, ridge);
     pen[0] = 0.0;
-    let mut xw = DMatrix::zeros(n, x.dense.ncols());
+    let mut xw = DMatrix::<f32>::zeros(n, x.dense.ncols());
 
     for _ in 0..params.max_iter {
         let resid = DVector::from_iterator(
@@ -284,19 +313,22 @@ pub fn fit_logit(
                 .enumerate()
                 .map(|(i, pi)| weight(weights, i) * (pi * (1.0 - pi)).max(1e-10)),
         );
-        let mut hess = x.weighted_gram(&wt, &mut xw);
         let mut grad = x.tr_mul(&resid);
         for a in 0..d {
             grad[a] -= pen[a] * beta[a];
-            hess[(a, a)] += pen[a] + 1e-10;
         }
-        let step = match hess.clone().cholesky() {
-            Some(ch) => ch.solve(&grad),
-            None => match hess.lu().solve(&grad) {
-                Some(s) => s,
-                None => break,
-            },
+        let penalized = |mut hess: DMatrix<f64>| {
+            for a in 0..d {
+                hess[(a, a)] += pen[a] + 1e-10;
+            }
+            hess
         };
+        let hess = penalized(x.weighted_gram(&wt, &mut xw));
+        let step = factor_hessian(n, hess, || {
+            let mut xw = DMatrix::<f64>::zeros(n, x.dense.ncols());
+            penalized(x.weighted_gram(&wt, &mut xw))
+        })?
+        .solve(&grad);
 
         // step halving keeps the penalized likelihood non-decreasing
         let mut t = 1.0;
@@ -314,10 +346,10 @@ pub fn fit_logit(
             t *= 0.5;
         }
         if !improved {
-            break;
+            return Some(beta);
         }
     }
-    beta
+    None
 }
 
 /// How a selected variant's genotype enters the propensity design: as a factor
@@ -481,6 +513,10 @@ pub struct CrossFit {
     pub coef: Vec<DVector<f64>>,
 }
 
+/// A fold's fit did not reach its optimum ([`fit_logit`]).
+#[derive(Debug)]
+pub struct Unfinished;
+
 /// Cross-fitted propensities `Pr(A_i = 1 | covariates)` of several binary
 /// exposures sharing one set of covariates (the cuts of one variant), on the
 /// fold `designs`; an exposure's folds run in parallel, each fit started from
@@ -494,7 +530,7 @@ pub fn crossfit_propensities<const K: usize>(
     starts: [Option<&[DVector<f64>]>; K],
     designs: &FoldDesigns,
     params: &LogitParams,
-) -> [Option<CrossFit>; K] {
+) -> [Result<Option<CrossFit>, Unfinished>; K] {
     let folds = designs.folds();
     let n: usize = folds.test.iter().map(Vec::len).sum();
     // weight of the exposed and unexposed training samples of each fold
@@ -513,33 +549,32 @@ pub fn crossfit_propensities<const K: usize>(
         })
     };
     std::array::from_fn(|c| {
-        exposures[c]
-            .filter(|a| weights.is_none() || both_arms_weighted(a))
-            .map(|a| {
-                let fits: Vec<(Vec<f64>, DVector<f64>)> = (0..folds.len())
-                    .into_par_iter()
-                    .map(|f| {
-                        let (xtr, xte) = &designs.designs[f];
-                        let train = &folds.train[f];
-                        let ytr: Vec<f64> = train.iter().map(|&i| f64::from(a[i])).collect();
-                        let wtr: Option<Vec<f64>> =
-                            weights.map(|w| train.iter().map(|&i| w[i]).collect());
-                        let beta =
-                            fit_logit(xtr, &ytr, wtr.as_deref(), params, starts[c].map(|s| &s[f]));
-                        let pred = xte.linear_predictor(&beta).map(sigmoid).data.into();
-                        (pred, beta)
-                    })
-                    .collect();
-                let mut e = vec![0.0; n];
-                let mut coef = Vec::with_capacity(folds.len());
-                for (test, (pred, beta)) in folds.test.iter().zip(fits) {
-                    for (&i, v) in test.iter().zip(pred) {
-                        e[i] = v;
-                    }
-                    coef.push(beta);
-                }
-                CrossFit { e, coef }
+        let usable = |a: &&[bool]| weights.is_none() || both_arms_weighted(a);
+        let Some(a) = exposures[c].filter(usable) else {
+            return Ok(None);
+        };
+        let fits: Option<Vec<(Vec<f64>, DVector<f64>)>> = (0..folds.len())
+            .into_par_iter()
+            .map(|f| {
+                let (xtr, xte) = &designs.designs[f];
+                let train = &folds.train[f];
+                let ytr: Vec<f64> = train.iter().map(|&i| f64::from(a[i])).collect();
+                let wtr: Option<Vec<f64>> = weights.map(|w| train.iter().map(|&i| w[i]).collect());
+                let start = starts[c].map(|s| &s[f]);
+                let beta = fit_logit(xtr, &ytr, wtr.as_deref(), params, start)?;
+                let pred = xte.linear_predictor(&beta).map(sigmoid).data.into();
+                Some((pred, beta))
             })
+            .collect();
+        let mut e = vec![0.0; n];
+        let mut coef = Vec::with_capacity(folds.len());
+        for (test, (pred, beta)) in folds.test.iter().zip(fits.ok_or(Unfinished)?) {
+            for (&i, v) in test.iter().zip(pred) {
+                e[i] = v;
+            }
+            coef.push(beta);
+        }
+        Ok(Some(CrossFit { e, coef }))
     })
 }
 

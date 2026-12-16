@@ -52,18 +52,19 @@ pub fn remove_covariate_effects(m: &DMatrix<f64>, w: &DMatrix<f64>) -> Result<DM
     Ok(m - z * coef)
 }
 
-/// Whether a column with sd `before` has none left once the covariates are
-/// regressed out (sd `after`): the covariates explain it, and what remains is
-/// rounding. Data may come in f32 (precision about 1e-7), so the threshold
-/// sits above that.
-fn explained_by_covariates(before: f64, after: f64) -> bool {
-    after <= 1e-6 * before
+/// Whether a column of mean `mean` and sd `before` has none left once the
+/// covariates are regressed out (sd `after`): the covariates explain it, or it
+/// is constant, and what remains is rounding. Data may come in f32 (precision
+/// about 1e-7), so the first threshold sits above that; a constant is off its
+/// mean by f64's rounding of a sum alone.
+fn no_variance_left(mean: f64, before: f64, after: f64) -> bool {
+    after <= 1e-6 * before || before <= 1e-12 * mean.abs()
 }
 
 /// The traits (columns of `y`, NaN = missing) that cannot be fitted with the
 /// covariates `w`, with the reason: too few observed values for the
 /// covariates, or no variance left once they are regressed out on the
-/// trait's observed rows.
+/// trait's observed rows, as of a constant trait.
 pub fn unusable_traits(y: &DMatrix<f64>, w: &DMatrix<f64>) -> Vec<(usize, String)> {
     let mut skipped = Vec::new();
     for group in observed_groups(y) {
@@ -82,9 +83,9 @@ pub fn unusable_traits(y: &DMatrix<f64>, w: &DMatrix<f64>) -> Vec<(usize, String
             }
         };
         for (k, &c) in group.cols.iter().enumerate() {
-            let (_, before) = mean_sd_sample(y_obs.column(k).as_slice());
+            let (mean, before) = mean_sd_sample(y_obs.column(k).as_slice());
             let (_, after) = mean_sd_sample(resid.column(k).as_slice());
-            if explained_by_covariates(before, after) {
+            if no_variance_left(mean, before, after) {
                 skipped.push((c, "no variance left after regressing out covariates".into()));
             }
         }
@@ -112,7 +113,7 @@ struct Prepared {
 /// scaled by their sd (n - 1), as `susie(standardize = TRUE)`. A missing
 /// call is filled with the variant's mean on these rows first (susieR takes
 /// no missing genotypes). A variant with no variance left
-/// ([`explained_by_covariates`]) is left out: it carries no information, and
+/// ([`no_variance_left`]) is left out: it carries no information, and
 /// susieR would hand it about p times the prior weight of the others.
 fn prepare(
     x: &DMatrix<f32>,
@@ -129,7 +130,7 @@ fn prepare(
     );
     // [X | y] on the group's rows
     let mut xy = DMatrix::<f64>::zeros(n, p + k);
-    let mut raw_sd = Vec::with_capacity(p);
+    let mut raw = Vec::with_capacity(p);
     for j in 0..p {
         let obs = rows
             .iter()
@@ -141,7 +142,7 @@ fn prepare(
             let v = f64::from(x[(i, j)]);
             col[r] = if v.is_nan() { mean } else { v };
         }
-        raw_sd.push(mean_sd_sample(col.as_slice()).1);
+        raw.push(mean_sd_sample(col.as_slice()));
     }
     for (c, &t) in group.cols.iter().enumerate() {
         for (r, &i) in rows.iter().enumerate() {
@@ -152,9 +153,9 @@ fn prepare(
     drop(xy);
     let mut kept = Vec::new();
     let mut csd = Vec::new();
-    for (j, &before) in raw_sd.iter().enumerate() {
+    for (j, &(mean, before)) in raw.iter().enumerate() {
         let (_, sd) = mean_sd_sample(resid.column(j).as_slice());
-        if before > 0.0 && !explained_by_covariates(before, sd) {
+        if !no_variance_left(mean, before, sd) {
             kept.push(j);
             csd.push(sd);
         }

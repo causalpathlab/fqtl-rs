@@ -4,11 +4,11 @@
 //! [`fit_natto`] on one; the `multi_trait` module describes it.
 
 pub(crate) mod abf;
+pub(crate) mod contrast;
 pub(crate) mod dosages;
 pub(crate) mod effects;
 pub(crate) mod expected;
 pub(crate) mod history;
-pub(crate) mod ipw;
 pub(crate) mod logistic;
 pub(crate) mod multi_trait;
 pub(crate) mod pcs;

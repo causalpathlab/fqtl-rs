@@ -1,5 +1,5 @@
-//! Cross-fitted expected outcome `E[Y | X]`, the AIPW nuisance, by kernel
-//! ridge regression on random Fourier features.
+//! Cross-fitted expected outcome `E[Y | X]`, which the contrasts adjust for, by
+//! kernel ridge regression on random Fourier features.
 //!
 //! The features depend on `X` only, so one [`Features`] serves every fit on
 //! the same inputs, such as several traits' expected outcomes. A [`KernelRidge`] holds each fold's
