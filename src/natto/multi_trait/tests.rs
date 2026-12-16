@@ -68,19 +68,22 @@ fn first(fit: &Fit) -> Rc<Round> {
     fit.rounds[&Vec::new()].clone()
 }
 
-/// The effect of variant `k`, as a selection would make it.
-fn effect(shared: &Shared, k: usize) -> MtEffect {
-    let p = shared.g.ncols();
+/// The effect of variant `k`, as a selection in the `round` would make it.
+fn effect(round: &Rc<Round>, k: usize) -> MtEffect {
     MtEffect {
-        alpha: vec![0.0; p],
+        alpha: vec![0.0; round.p_value.len()],
         p_value: 0.0,
         cs: vec![k],
-        round: Rc::new(Round {
-            stats: Vec::new(),
-            evidence: Evidence::new(&DMatrix::zeros(p, 1), &DMatrix::zeros(p, 1), 1.0),
-            mus: Vec::new(),
-        }),
+        round: round.clone(),
     }
+}
+
+/// A copy of `round` whose evidence `change` changes.
+fn with_evidence(fit: &Fit, round: &Round, change: impl Fn(&mut Evidence)) -> Round {
+    let mut round = round.clone();
+    fit.evidence(&round);
+    change(round.evidence.get_mut().unwrap());
+    round
 }
 
 /// Equal up to the order their terms were summed in; an unusable variant's
@@ -131,49 +134,113 @@ fn a_traits_round_is_its_own() {
     }
 }
 
-/// The evidence is the sum over every non-empty set of traits, computed one by
-/// one; a trait without a usable cut has none either way.
+/// The evidence is the mean over the modes of action, each the sum over every
+/// non-empty set of traits, computed one by one: an effect has one mode on all
+/// its traits. A trait without a usable cut has none either way.
 #[test]
-fn the_evidence_averages_over_trait_sets() {
+fn the_evidence_averages_over_modes_and_trait_sets() {
     let mut rng = StdRng::seed_from_u64(4);
     let (p, m, q) = (6, 4, 0.3);
-    let mut normal = |s: f64| -> f64 {
-        let z: f64 = StandardNormal.sample(&mut rng);
-        s * z
-    };
-    let mut log_bf = DMatrix::from_fn(p, m, |_, _| normal(3.0));
-    let mut z = DMatrix::from_fn(p, m, |_, _| normal(1.5));
-    // none on trait 2 for variant 2; none at all for variant 3
-    for v in [&mut log_bf, &mut z] {
+    let mut normal = || {
+        let mut v = DMatrix::from_fn(p, m, |_, _| {
+            let z: f64 = StandardNormal.sample(&mut rng);
+            3.0 * z
+        });
+        // none on trait 2 for variant 2; none at all for variant 3
         v[(2, 2)] = f64::NAN;
         v.row_mut(3).fill(f64::NAN);
-    }
-    let ev = Evidence::new(&log_bf, &z, q);
-    for j in 0..p {
-        if j == 3 {
-            assert_eq!(ev.log_bf[j], f64::NEG_INFINITY);
-            assert!(ev.p_value[j].is_nan());
-            continue;
-        }
-        let (mut total, mut with) = (0.0, vec![0.0; m]);
-        let empty = (1.0 - q).powi(m as i32);
-        for set in 1..1usize << m {
-            let mut term = 1.0 / (1.0 - empty);
+        v
+    };
+    for num_modes in [1, 3] {
+        let log_bf: Vec<DMatrix<f64>> = (0..num_modes).map(|_| normal()).collect();
+        let ev = Evidence::new(&log_bf, q);
+        for j in 0..p {
+            if j == 3 {
+                assert_eq!(ev.log_bf[j], f64::NEG_INFINITY);
+                assert!(ev.modes.row(j).iter().all(|w| w.is_nan()));
+                continue;
+            }
+            let (mut of_mode, mut with) = (vec![0.0; num_modes], vec![0.0; m]);
+            let empty = (1.0 - q).powi(m as i32);
+            for (s, log_bf) in log_bf.iter().enumerate() {
+                for set in 1..1usize << m {
+                    let mut term = 1.0 / (1.0 - empty) / num_modes as f64;
+                    for t in 0..m {
+                        let l = log_bf[(j, t)];
+                        let bf = if l.is_nan() { 1.0 } else { l.exp() };
+                        term *= if set >> t & 1 == 1 { q * bf } else { 1.0 - q };
+                    }
+                    of_mode[s] += term;
+                    for (t, w) in with.iter_mut().enumerate() {
+                        *w += if set >> t & 1 == 1 { term } else { 0.0 };
+                    }
+                }
+            }
+            let total: f64 = of_mode.iter().sum();
+            assert!((ev.log_bf[j] - total.ln()).abs() < 1e-9, "variant {j}");
             for t in 0..m {
-                let l = log_bf[(j, t)];
-                let bf = if l.is_nan() { 1.0 } else { l.exp() };
-                term *= if set >> t & 1 == 1 { q * bf } else { 1.0 - q };
+                assert!((ev.gamma[(j, t)] - with[t] / total).abs() < 1e-9);
             }
-            total += term;
-            for (t, w) in with.iter_mut().enumerate() {
-                *w += if set >> t & 1 == 1 { term } else { 0.0 };
+            for (s, w) in of_mode.iter().enumerate() {
+                assert!((ev.modes[(j, s)] - w / total).abs() < 1e-9);
             }
-        }
-        assert!((ev.log_bf[j] - total.ln()).abs() < 1e-9, "variant {j}");
-        for t in 0..m {
-            assert!((ev.gamma[(j, t)] - with[t] / total).abs() < 1e-9);
         }
     }
+}
+
+/// The nested PIP of two traits, the second seen in too few samples to be
+/// tested.
+fn nested_with_a_rare_trait() -> (DMatrix<f64>, DMatrix<f64>, DMatrix<f64>, MtNattoParams) {
+    let (mut y, g, w) = data(400, 10, 2, 5);
+    for i in 12..400 {
+        y[(i, 1)] = f64::NAN;
+    }
+    let mut params = MtNattoParams::default();
+    params.natto.pip = PipModel::Nested;
+    (y, g, w, params)
+}
+
+/// The modes reported are those of the round that gave the effect its PIP, also
+/// when another has changed since; a trait on which the variant cannot be
+/// tested has no say in them.
+#[test]
+fn an_effects_modes_are_those_of_its_bayes_factor() {
+    let (mut y, g, w, params) = nested_with_a_rare_trait();
+    let shapes = |y: &DMatrix<f64>| {
+        let traits = NattoTraits::new(y, &w, &params.natto).unwrap();
+        let o = Owned::new(&traits, &g);
+        let fit = o.fit(&params);
+        let round = Rc::new(fit.round(&[7]));
+        assert!(round.stats[1].z.iter().all(|z| *z == 0.0), "not tested");
+        // selected given variant 7, reported beside variant 5
+        let effects = [effect(&round, 0), effect(&round, 5)];
+        let modes = fit.shape(&effects, 0).modes;
+        let want = &fit.evidence(&round).modes;
+        assert_eq!(modes.to_vec(), Vec::from_iter(want.row(0).iter().copied()));
+        assert!((modes.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        modes
+    };
+    let before = shapes(&y);
+    for i in 0..12 {
+        y[(i, 1)] += 30.0 * g[(i, 0)];
+    }
+    assert_eq!(before, shapes(&y));
+}
+
+/// The Bayes factors of a round in which no variant passes the test are not
+/// computed: there is no effect whatever they are.
+#[test]
+fn a_round_that_adds_no_effect_weighs_no_evidence() {
+    let (y, g, w, params) = nested_with_a_rare_trait();
+    let traits = NattoTraits::new(&y, &w, &params.natto).unwrap();
+    let o = Owned::new(&traits, &g);
+    let mut fit = o.fit(&params);
+    let mut effects = Vec::new();
+    fit.add(&mut effects);
+    assert_eq!(effects.len(), 2);
+    let last = fit.given(effects.iter());
+    assert!(last.evidence.get().is_none());
+    assert!(effects.iter().all(|e| e.round.evidence.get().is_some()));
 }
 
 /// The joint test of one trait is its own, and of several has uniform
@@ -211,7 +278,7 @@ fn an_effect_adds_its_top_variants_genotype() {
     let given = fit.given(std::iter::once(&e));
     let same_round = fit.round(&[e.cs[0]]);
     assert_eq!(given.stats[0].z, same_round.stats[0].z);
-    assert!(given.evidence.p_value[..2].iter().all(|p| p.is_nan()));
+    assert!(given.p_value[..2].iter().all(|p| p.is_nan()));
 }
 
 /// Once accumulated, a variant has nothing left to test, nor has its copy, at
@@ -249,10 +316,10 @@ fn a_selected_variant_has_nothing_left_to_test() {
                     let traits = NattoTraits::new(&y, &w, &params.natto).unwrap();
                     let o = Owned::new(&traits, &g);
                     let fit = o.fit(&params);
-                    tested += u32::from(!first(&fit).evidence.p_value[0].is_nan());
+                    tested += u32::from(!first(&fit).p_value[0].is_nan());
                     let round = fit.round(&[0]);
                     for j in 0..2 {
-                        if !round.evidence.p_value[j].is_nan() {
+                        if !round.p_value[j].is_nan() {
                             left.push((n, freq, size, j, round.stats[0].z[j]));
                         }
                     }
@@ -278,9 +345,8 @@ fn a_wrong_first_choice_is_undone() {
     let traits = NattoTraits::new(&y, &w, &params.natto).unwrap();
     let o = Owned::new(&traits, &g);
     let mut fit = o.fit(&params);
-    let mut round = Round::clone(&first(&fit));
     // variant 2 tags variant 0: make it the first choice
-    round.evidence.log_bf[2] = 1e3;
+    let round = with_evidence(&fit, &first(&fit), |e| e.log_bf[2] = 1e3);
     let mut effects = vec![fit.select(&Rc::new(round)).unwrap()];
     assert_eq!(tops(effects.iter()), vec![2]);
     fit.sweep(&mut effects);
@@ -323,7 +389,7 @@ fn a_variant_standing_in_for_two_gives_way_to_them() {
         let o = Owned::new(&traits, &g);
         let fit = o.fit(&params);
         let alone = first(&fit);
-        let beside = |k: usize, j: usize| fit.round(&[k]).evidence.p_value[j] <= fit.level;
+        let beside = |k: usize, j: usize| fit.round(&[k]).p_value[j] <= fit.level;
         let between = (4..9).contains(&fit.select(&alone).unwrap().cs[0]);
         if between && beside(3, 9) && beside(9, 3) {
             let r = fit_mt_natto(&y, &g, &w, &params).unwrap();
@@ -365,7 +431,7 @@ fn two_variants_standing_in_for_one_give_way_to_it() {
         let traits = NattoTraits::new(&y, &w, &params.natto).unwrap();
         let o = Owned::new(&traits, &g);
         let mut fit = o.fit(&params);
-        let mut effects = vec![effect(&o.shared, 5), effect(&o.shared, 8)];
+        let mut effects = [5, 8].map(|k| effect(&first(&fit), k)).into();
         fit.sweep(&mut effects);
         found.push(tops(effects.iter()));
     }
@@ -383,11 +449,12 @@ fn a_selected_signal_is_not_selected_again() {
     let traits = NattoTraits::new(&y, &w, &params.natto).unwrap();
     let o = Owned::new(&traits, &g);
     let fit = o.fit(&params);
-    let mut round = Round::clone(&first(&fit));
     // variant 0 and the unlinked variant 7 tie far above the rest
-    round.evidence.log_bf = vec![0.0; 10];
-    (round.evidence.log_bf[0], round.evidence.log_bf[7]) = (40.0, 39.9);
-    round.evidence.p_value = vec![1e-12; 10];
+    let mut round = with_evidence(&fit, &first(&fit), |e| {
+        e.log_bf = vec![0.0; 10];
+        (e.log_bf[0], e.log_bf[7]) = (40.0, 39.9);
+    });
+    round.p_value = vec![1e-12; 10];
     let e = fit.select(&Rc::new(round.clone())).unwrap();
     assert_eq!(e.cs, vec![0, 7]);
 
@@ -395,10 +462,10 @@ fn a_selected_signal_is_not_selected_again() {
     let next = fit.select(&Rc::new(given)).unwrap();
     assert_eq!(next.cs, vec![7]);
     let after = fit.round(&[e.top(), next.top()]);
-    let p = after.evidence.p_value.clone();
+    let p = after.p_value.clone();
     assert!(!fit.passes(&fit.select(&Rc::new(after)).unwrap()), "{p:?}");
 
-    round.evidence.p_value = vec![0.5; 10];
+    round.p_value = vec![0.5; 10];
     assert!(!fit.passes(&fit.select(&Rc::new(round)).unwrap()));
 }
 
@@ -447,7 +514,7 @@ fn without_evidence_the_posterior_is_the_prior() {
     let (p, m) = (5, 3);
     let mut unknown = DMatrix::zeros(p, m);
     unknown.row_mut(2).fill(f64::NAN);
-    let ev = Evidence::new(&unknown, &unknown, 0.5);
+    let ev = Evidence::new(&[unknown.clone()], 0.5);
     for null_prior in [0.0, 0.5, 0.8] {
         let alpha = ev.posterior(null_prior).unwrap();
         for j in 0..p {
@@ -460,7 +527,7 @@ fn without_evidence_the_posterior_is_the_prior() {
         }
     }
     unknown.fill(f64::NAN);
-    let none = Evidence::new(&unknown, &unknown, 0.5);
+    let none = Evidence::new(&[unknown], 0.5);
     assert!(none.posterior(0.5).is_none());
 }
 
@@ -509,13 +576,14 @@ fn an_effect_that_cannot_be_tested_given_the_others_is_not_kept() {
     let traits = NattoTraits::new(&y, &DMatrix::zeros(n, 0), &params.natto).unwrap();
     let o = Owned::new(&traits, &g);
     let mut fit = o.fit(&params);
-    let with = |k| [effect(&o.shared, k)];
+    let start = first(&fit);
+    let with = |k| [effect(&start, k)];
     let untestable = fit.given(with(other).iter());
     assert!(fit.select(&untestable).is_none());
     let testable = fit.given(with(rare).iter());
     assert!(fit.passes(&fit.select(&testable).unwrap()));
 
-    let mut effects = vec![effect(&o.shared, rare), effect(&o.shared, other)];
+    let mut effects = vec![effect(&start, rare), effect(&start, other)];
     fit.keep_passing(&mut effects);
     assert_eq!(effects.len(), 1);
     let out = fit.run();

@@ -11,7 +11,7 @@ use fqtl_rs::io::plink::{read_genotypes, BedReader, GenotypeInputParams};
 use fqtl_rs::io::results::{resolve_chromosome_path, CHROMOSOME_PLACEHOLDER};
 use fqtl_rs::io::text::read_id_table;
 use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
-use fqtl_rs::natto::{compute_ancestry_pcs, Estimator, LogitParams, NattoParams};
+use fqtl_rs::natto::{compute_ancestry_pcs, Estimator, LogitParams, NattoParams, PipModel};
 use fqtl_rs::stats::multi_trait::TraitCorrelation;
 use fqtl_rs::summary_stats::ld_block::{
     assign_traits, select_ld_blocks, LdBlock, LdBlockInputParams, LdBlockParams, TraitAssignment,
@@ -1064,6 +1064,26 @@ impl From<NattoEstimator> for Estimator {
     }
 }
 
+/// What gives the variants' Bayes factors, and so the PIPs.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NattoPip {
+    /// Both cuts' contrasts jointly, as asymptotically normal estimates
+    AsymptoticNormality,
+    /// The variant's propensity with the trait against without it, over four
+    /// modes of action: 0|12, 01|2, 1|02 and additive
+    Nested,
+}
+
+impl From<NattoPip> for PipModel {
+    fn from(p: NattoPip) -> Self {
+        match p {
+            NattoPip::AsymptoticNormality => PipModel::AsymptoticNormality,
+            NattoPip::Nested => PipModel::Nested,
+        }
+    }
+}
+
 /// NATTO's settings, shared by `fit-natto` and `fit-mtnatto`.
 #[derive(Args, Debug, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1182,6 +1202,15 @@ pub struct NattoArgs {
         help = "Contrast of each cut"
     )]
     pub estimator: NattoEstimator,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = NattoPip::AsymptoticNormality,
+        help_heading = "NATTO",
+        help = "What the PIPs are computed from, and so which variants are selected; each effect is estimated and tested the same way",
+    )]
+    pub pip: NattoPip,
 }
 
 impl NattoArgs {
@@ -1200,6 +1229,7 @@ impl NattoArgs {
             seed,
             backfit_sweeps: self.backfit_sweeps,
             estimator: self.estimator.into(),
+            pip: self.pip.into(),
             ..NattoParams::default()
         }
     }

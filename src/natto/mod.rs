@@ -11,6 +11,7 @@ pub(crate) mod expected;
 pub(crate) mod history;
 pub(crate) mod logistic;
 pub(crate) mod multi_trait;
+pub(crate) mod nested;
 pub(crate) mod pcs;
 pub(crate) mod rounds;
 pub(crate) mod single_trait;
@@ -24,6 +25,6 @@ pub use multi_trait::{
 };
 pub use pcs::{compute_ancestry_pcs, compute_genotype_pcs, compute_pcs, PcScores};
 pub use rounds::{
-    bonferroni_cutoff, unusable_outcomes, Estimator, NattoParams, NattoTraits, RoundStats,
+    bonferroni_cutoff, unusable_outcomes, Estimator, NattoParams, NattoTraits, PipModel, RoundStats,
 };
 pub use single_trait::{fit_natto, fit_natto_traits, NattoResult, TraitEffect, TraitFit};

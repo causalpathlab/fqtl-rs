@@ -169,7 +169,7 @@ fn each_traits_part_of_a_fit() {
             let acts = b.iter().any(|&(j, s, _)| (j, s) == (e.variant, t));
             assert_eq!(e.variant, r.credible_sets[l][0]);
             assert_eq!(e.trait_prob > 0.95, acts, "trait {t}, {}", e.variant);
-            assert_eq!(e.splits, r.shapes[l].splits);
+            assert_eq!(e.modes[..3], r.shapes[l].modes[..3]);
             assert_eq!(e.copies.one, r.shapes[l].copies[t].one);
             let there: f64 = r.alpha[l].iter().sum();
             let cs = &part.credible_sets[l];
@@ -284,12 +284,12 @@ fn an_effects_shape_is_reported() {
                 assert!((b - want).abs() < 4.0 * se, "shape {k}, trait {t}: {c:?}");
             }
         }
-        let total: f64 = shape.splits.iter().sum();
-        assert!((total - 1.0).abs() < 1e-9);
+        let total: f64 = shape.modes[..3].iter().sum();
+        assert!((total - 1.0).abs() < 1e-9 && shape.modes[3].is_nan());
         if let Some(s) = split {
-            assert!(shape.splits[s] > 0.9, "shape {k}: {:?}", shape.splits);
+            assert!(shape.modes[s] > 0.9, "shape {k}: {:?}", shape.modes);
         } else {
-            assert!(shape.splits[2] < 0.1, "{:?}", shape.splits);
+            assert!(shape.modes[2] < 0.1, "{:?}", shape.modes);
         }
     }
 }

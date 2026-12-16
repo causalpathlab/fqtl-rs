@@ -120,15 +120,20 @@ existing code in line with them; new code follows them from the start.
     in `pip`, and a set with the same members as an earlier effect's is listed
     once, under the earlier label.
   - `{out}.effects.parquet` (NATTO): `trait block cs snp_id trait_prob mode
-    w_0_12 w_01_2 w_1_02 effect_1 effect_1_se effect_2v1 effect_2v1_se effect_2
-    effect_2_se`, one row per selected effect and fitted trait, at the effect's
-    top variant.
+    w_0_12 w_01_2 w_1_02 w_additive effect_1 effect_1_se effect_2v1
+    effect_2v1_se effect_2 effect_2_se`, one row per selected effect and fitted
+    trait, at the effect's top variant.
     - `trait_prob` = Σⱼ αₗⱼγₗⱼₜ / Σⱼ αₗⱼ, the probability that the effect acts
       on the trait, given that it is there; 1 in fit-natto. An effect below the
       coverage on a trait has no set there, only this row.
-    - `w_*` are the posterior weights of the splits 0 | 1, 2 copies,
-      0, 1 | 2 and 1 | 0, 2, over all the traits of the fit, and `mode` is the
-      heaviest (`0|12`, `01|2`, `1|02`).
+    - `w_*` are the posterior weights of the modes of action, over all the
+      traits of the fit: the splits 0 | 1, 2 copies, 0, 1 | 2 and 1 | 0, 2, and
+      an additive effect, which only `--pip nested` weighs (else NaN). `mode`
+      is the heaviest (`0|12`, `01|2`, `1|02`, `additive`), empty where several
+      are as heavy: with a genotype too rare to judge, they are the same.
+    - With `--pip nested` the PIP is over these modes, an effect acting in one
+      of them on all its traits. None or two copies too rare for a contrast of
+      their own (`--min-arm`, `--min-arm-ess`) count as one copy.
     - `effect_1`, `effect_2v1` and `effect_2` are the trait's difference between
       one copy of A1 and none, two and one, and two and none, with their IJ se;
       NaN where too few individuals have either. Where too few have two copies,

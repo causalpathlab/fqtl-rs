@@ -103,12 +103,25 @@ impl Design {
         }
     }
 
+    /// `[1, w]`, `w` as in [`DenseCoding`], then each of `genotypes` as a factor
+    /// ([`FactorCoding`]): coded on the samples `train`, for the samples `rows`.
+    pub fn coded(w: &DMatrix<f64>, genotypes: &[&[f64]], train: &[usize], rows: &[usize]) -> Self {
+        let dense = DenseCoding::learn(w, train).build(w, rows);
+        let codings = factor_codings(genotypes, train);
+        Self::new(Arc::new(dense), &codings, genotypes, rows)
+    }
+
     pub fn nrows(&self) -> usize {
         self.dense.nrows()
     }
 
     pub fn ncols(&self) -> usize {
         self.ncols
+    }
+
+    /// Columns of the dense block.
+    pub fn dense_ncols(&self) -> usize {
+        self.dense.ncols()
     }
 
     /// The design as one dense matrix.
@@ -149,7 +162,7 @@ impl Design {
     }
 
     /// `X' r`.
-    fn tr_mul(&self, r: &DVector<f64>) -> DVector<f64> {
+    pub fn tr_mul(&self, r: &DVector<f64>) -> DVector<f64> {
         let pd = self.dense.ncols();
         let mut g = DVector::zeros(self.ncols);
         g.rows_mut(0, pd).copy_from(&self.dense.tr_mul(r));
@@ -166,25 +179,26 @@ impl Design {
     /// `X' diag(w) X`, the dense block from `(sqrt(w) X)'(sqrt(w) X)` in the
     /// precision of `xw`, a buffer the dense block's shape; the factor blocks
     /// from the cells' sums.
-    fn weighted_gram<T>(&self, w: &DVector<f64>, xw: &mut DMatrix<T>) -> DMatrix<f64>
+    pub fn weighted_gram<T>(&self, w: &DVector<f64>, xw: &mut DMatrix<T>) -> DMatrix<f64>
     where
         T: RealField + Copy + AsPrimitive<f64>,
         f64: AsPrimitive<T>,
     {
         let pd = self.dense.ncols();
-        let mut h = DMatrix::zeros(self.ncols, self.ncols);
+        let mut h = DMatrix::<f64>::zeros(self.ncols, self.ncols);
         let sqrt_w = w.map(f64::sqrt);
         for (mut out, x) in xw.column_iter_mut().zip(self.dense.column_iter()) {
             for ((o, &xi), &s) in out.iter_mut().zip(x.iter()).zip(sqrt_w.iter()) {
                 *o = (xi * s).as_();
             }
         }
-        h.view_mut((0, 0), (pd, pd))
-            .copy_from(&xw.tr_mul(xw).map(AsPrimitive::as_));
-        if self.ncols == pd {
-            return h;
+        // above the diagonal: dense × dense column, dense column × level, then
+        // level × level
+        for c in 0..pd {
+            for a in 0..=c {
+                h[(a, c)] = xw.column(a).dot(&xw.column(c)).as_();
+            }
         }
-        // above the diagonal: dense column × level, then level × level
         for (j, x) in self.dense.column_iter().enumerate() {
             for (columns, sum) in self.by_cell(w.iter().zip(x.iter()).map(|(w, x)| w * x)) {
                 for &c in columns {
@@ -217,7 +231,7 @@ fn weight(weights: Option<&[f64]>, i: usize) -> f64 {
 /// the columns before it leave of a column's, must be above that. Collinear
 /// covariates and many samples bring it below, and the step of the rounded
 /// Hessian need not go uphill. `None` when singular.
-fn factor_hessian(
+pub fn factor_hessian(
     n: usize,
     single: DMatrix<f64>,
     double: impl FnOnce() -> DMatrix<f64>,
@@ -232,15 +246,58 @@ fn factor_hessian(
         .or_else(|| double().cholesky())
 }
 
-/// Penalized Bernoulli log-likelihood, and each row's probability.
+/// Added to every pivot of a penalized Hessian.
+pub const JITTER: f64 = 1e-10;
+
+/// The ridge on the coefficients of `k` logits on `q` columns each, one after
+/// the other: on all but the intercepts, their first.
+pub fn penalties(k: usize, q: usize, ridge: f64) -> impl Iterator<Item = f64> {
+    (0..k * q).map(move |a| if a % q == 0 { 0.0 } else { ridge })
+}
+
+/// A penalized logit at the coefficients `beta`.
+pub struct Fitted<P> {
+    pub beta: DVector<f64>,
+    /// The penalized log-likelihood.
+    pub value: f64,
+    /// Each sample's probabilities.
+    pub prob: P,
+}
+
+/// Newton's iterations from `f` to the penalized log-likelihood's maximum, as
+/// `params` say: `at` evaluates it, and `step` gives a point's Newton step, whose
+/// halving keeps it from falling. `None` when the iterations allowed do not
+/// reach the maximum, or there is no step.
+pub fn newton<P>(
+    mut f: Fitted<P>,
+    params: &LogitParams,
+    at: impl Fn(DVector<f64>) -> Fitted<P>,
+    mut step: impl FnMut(&Fitted<P>) -> Option<DVector<f64>>,
+) -> Option<Fitted<P>> {
+    for _ in 0..params.max_iter {
+        let step = step(&f)?;
+        let next = (0..30)
+            .map(|halvings| at(&f.beta + &step * 0.5f64.powi(halvings)))
+            .find(|next| next.value.is_finite() && next.value >= f.value - 1e-12);
+        let Some(next) = next else { return Some(f) };
+        let gain = (next.value - f.value).abs();
+        f = next;
+        if gain <= params.tol * (1.0 + f.value.abs()) {
+            return Some(f);
+        }
+    }
+    None
+}
+
+/// The penalized Bernoulli log-likelihood at `beta`.
 fn log_lik(
     x: &Design,
     y: &[f64],
     weights: Option<&[f64]>,
-    beta: &DVector<f64>,
+    beta: DVector<f64>,
     ridge: f64,
-) -> (f64, DVector<f64>) {
-    let mut prob = x.linear_predictor(beta);
+) -> Fitted<DVector<f64>> {
+    let mut prob = x.linear_predictor(&beta);
     let mut ll = 0.0;
     for (i, (t, &yi)) in prob.iter_mut().zip(y).enumerate() {
         // p = sigmoid(t) and -log(1 - p) = log(1 + exp(t)), stable for large
@@ -251,7 +308,11 @@ fn log_lik(
         *t = if *t >= 0.0 { 1.0 } else { small } / (1.0 + small);
     }
     let pen: f64 = beta.iter().skip(1).map(|b| b * b).sum();
-    (ll - 0.5 * ridge * pen, prob)
+    Fitted {
+        beta,
+        value: ll - 0.5 * ridge * pen,
+        prob,
+    }
 }
 
 /// Fit `y ~ Bernoulli(sigmoid(x beta))`, `y` in {0, 1}, each row's
@@ -293,63 +354,40 @@ pub fn fit_logit(
             beta[0] = (ybar / (1.0 - ybar)).ln();
         }
     }
-    let (mut ll, mut p) = log_lik(x, y, weights, &beta, ridge);
-
-    let mut pen = DVector::from_element(d, ridge);
-    pen[0] = 0.0;
+    let pen: Vec<f64> = penalties(1, d, ridge).collect();
     let mut xw = DMatrix::<f32>::zeros(n, x.dense.ncols());
-
-    for _ in 0..params.max_iter {
+    let at = |beta| log_lik(x, y, weights, beta, ridge);
+    let step = |f: &Fitted<DVector<f64>>| {
         let resid = DVector::from_iterator(
             n,
             y.iter()
-                .zip(p.iter())
+                .zip(f.prob.iter())
                 .enumerate()
                 .map(|(i, (yi, pi))| weight(weights, i) * (yi - pi)),
         );
         let wt = DVector::from_iterator(
             n,
-            p.iter()
-                .enumerate()
+            (f.prob.iter().enumerate())
                 .map(|(i, pi)| weight(weights, i) * (pi * (1.0 - pi)).max(1e-10)),
         );
         let mut grad = x.tr_mul(&resid);
         for a in 0..d {
-            grad[a] -= pen[a] * beta[a];
+            grad[a] -= pen[a] * f.beta[a];
         }
         let penalized = |mut hess: DMatrix<f64>| {
             for a in 0..d {
-                hess[(a, a)] += pen[a] + 1e-10;
+                hess[(a, a)] += pen[a] + JITTER;
             }
             hess
         };
         let hess = penalized(x.weighted_gram(&wt, &mut xw));
-        let step = factor_hessian(n, hess, || {
+        let factor = factor_hessian(n, hess, || {
             let mut xw = DMatrix::<f64>::zeros(n, x.dense.ncols());
             penalized(x.weighted_gram(&wt, &mut xw))
-        })?
-        .solve(&grad);
-
-        // step halving keeps the penalized likelihood non-decreasing
-        let mut t = 1.0;
-        let mut improved = false;
-        for _ in 0..30 {
-            let cand = &beta + &step * t;
-            let (ll_new, p_new) = log_lik(x, y, weights, &cand, ridge);
-            if ll_new.is_finite() && ll_new >= ll - 1e-12 {
-                improved = (ll_new - ll).abs() > params.tol * (1.0 + ll_new.abs());
-                beta = cand;
-                ll = ll_new;
-                p = p_new;
-                break;
-            }
-            t *= 0.5;
-        }
-        if !improved {
-            return Some(beta);
-        }
-    }
-    None
+        });
+        Some(factor?.solve(&grad))
+    };
+    Some(newton(at(beta), params, at, step)?.beta)
 }
 
 /// How a selected variant's genotype enters the propensity design: as a factor
@@ -382,6 +420,13 @@ impl FactorCoding {
     pub fn level(&self, x: f64) -> usize {
         self.cuts.partition_point(|&c| c < x)
     }
+}
+
+/// Each of `genotypes` coded on the samples `train`.
+fn factor_codings(genotypes: &[&[f64]], train: &[usize]) -> Vec<FactorCoding> {
+    (genotypes.iter())
+        .map(|g| FactorCoding::learn(train.iter().map(|&i| g[i])))
+        .collect()
 }
 
 /// Training and held-out rows of each cross-fitting fold, computed once.
@@ -487,9 +532,7 @@ impl FoldDesigns {
             .zip(&self.folds.train)
             .zip(&self.folds.test)
             .map(|(((xtr, xte), train), test)| {
-                let codings: Vec<FactorCoding> = (genotypes.iter())
-                    .map(|g| FactorCoding::learn(train.iter().map(|&i| g[i])))
-                    .collect();
+                let codings = factor_codings(genotypes, train);
                 (
                     Design::new(xtr.dense.clone(), &codings, genotypes, train),
                     Design::new(xte.dense.clone(), &codings, genotypes, test),

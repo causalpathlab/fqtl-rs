@@ -2,12 +2,7 @@ use super::*;
 
 /// One design on `rows`, its codings learned from the same rows.
 fn design(w: &DMatrix<f64>, factors: &[&[f64]], rows: &[usize]) -> Design {
-    let dense = Arc::new(DenseCoding::learn(w, rows).build(w, rows));
-    let codings: Vec<FactorCoding> = factors
-        .iter()
-        .map(|f| FactorCoding::learn(rows.iter().map(|&i| f[i])))
-        .collect();
-    Design::new(dense, &codings, factors, rows)
+    Design::coded(w, factors, rows, rows)
 }
 
 #[test]
@@ -226,15 +221,15 @@ fn collinear_covariates_do_not_stop_a_fit_short() {
         let design = Design::from(x.clone());
         let beta = fit_logit(&design, &y, None, &params, None).expect("converged");
         // what Newton's step in double precision would still gain
-        let (ll, p) = log_lik(&design, &y, None, &beta, params.ridge);
-        let xw = DMatrix::from_fn(n, 1 + 2 * q, |i, c| x[(i, c)] * p[i] * (1.0 - p[i]));
+        let Fitted { beta, value, prob } = log_lik(&design, &y, None, beta, params.ridge);
+        let xw = DMatrix::from_fn(n, 1 + 2 * q, |i, c| x[(i, c)] * prob[i] * (1.0 - prob[i]));
         let mut h = x.tr_mul(&xw);
-        let mut slope = x.tr_mul(&DVector::from_fn(n, |i, _| y[i] - p[i]));
+        let mut slope = x.tr_mul(&DVector::from_fn(n, |i, _| y[i] - prob[i]));
         for a in 1..=2 * q {
             h[(a, a)] += params.ridge;
             slope[a] -= params.ridge * beta[a];
         }
         let left = 0.5 * slope.dot(&h.cholesky().unwrap().solve(&slope));
-        assert!(left < 1e-9 * ll.abs(), "{r}: {left} short of {ll}");
+        assert!(left < 1e-9 * value.abs(), "{r}: {left} short of {value}");
     }
 }

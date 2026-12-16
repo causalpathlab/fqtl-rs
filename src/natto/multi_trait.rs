@@ -11,10 +11,11 @@
 //! A round then, for every variant `j`:
 //!
 //! 1. takes each trait's Bayes factor `BF_jt` of an effect against none, of
-//!    both cuts jointly;
+//!    both cuts jointly, or one for each mode of action ([`super::nested`]);
 //! 2. averages them over the sets of traits the variant may act on
-//!    ([`crate::stats::multi_trait`]): `BF_j`, and the probability `gamma_jt`
-//!    that it acts on trait `t`;
+//!    ([`crate::stats::multi_trait`]), and over the modes, one for all the
+//!    traits of an effect: `BF_j`, and the probability `gamma_jt` that it acts
+//!    on trait `t`;
 //! 3. tests that it acts on no trait: the traits' squared Wald z summed, on
 //!    as many degrees of freedom as traits, valid when the traits are
 //!    independent given the covariates. What else they share, such as an
@@ -52,11 +53,12 @@
 //! variant does.
 
 use super::contrast::{ij_cov, Contrast};
+use super::nested::NUM_MODES;
 use super::rounds::{
     round_fits, round_stats, validate_dosages, ExpectedOutcome, NattoTraits, Outcome, RoundInputs,
     RoundStats, Shared, Starts, VariantFit, NUM_CUTS,
 };
-use super::NattoParams;
+use super::{NattoParams, PipModel};
 use crate::genomics::alleles::exposed;
 use crate::stats::multi_trait::{over_trait_sets, select, trait_weights};
 use crate::stats::{credible_set, normalize_log_weights, pip};
@@ -64,6 +66,7 @@ use anyhow::{bail, ensure, Result};
 use log::{info, warn};
 use nalgebra::DMatrix;
 use statrs::distribution::{ChiSquared, ContinuousCDF};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -137,11 +140,12 @@ pub struct CopyEffects {
 /// The shape of an effect: which genotypes differ.
 #[derive(Debug, Clone)]
 pub struct EffectShape {
-    /// The weight of each split of the genotypes, from its Bayes factor over
-    /// the traits: 0 against 1 and 2, 0 and 1 against 2, and 1 against 0 and
-    /// 2. An additive effect has no split of its own: it falls on the first
-    /// two, by allele frequency, so read it off `copies`.
-    pub splits: [f64; 3],
+    /// The weight of each mode of action, from its Bayes factor over the
+    /// traits: 0 against 1 and 2, 0 and 1 against 2, 1 against 0 and 2, and
+    /// additive. The last is NaN without [`super::PipModel::Nested`]: an additive
+    /// effect then falls on the first two, by allele frequency, so read it off
+    /// `copies`.
+    pub modes: [f64; NUM_MODES],
     /// Per trait.
     pub copies: Vec<CopyEffects>,
 }
@@ -235,46 +239,73 @@ impl MtEffect {
 /// One round: every trait's statistics, and what they say together.
 #[derive(Clone)]
 struct Round {
+    /// The variants selected before it (ascending).
+    selected: Vec<usize>,
     stats: Vec<RoundStats>,
-    evidence: Evidence,
     /// The traits' expected outcomes.
     mus: Vec<ExpectedOutcome>,
+    /// `log BF_jt` of the contrasts (variants x traits); NaN without a usable
+    /// cut.
+    log_bf: DMatrix<f64>,
+    /// The p-value of no effect on any trait; NaN without a usable cut.
+    p_value: Vec<f64>,
+    /// See [`Fit::evidence`].
+    evidence: OnceCell<Evidence>,
 }
 
 /// The traits' evidence together, per variant.
 #[derive(Clone)]
 struct Evidence {
-    /// `log BF_j`, over the sets of traits; `-inf` without a usable cut.
+    /// `log BF_j`, over the modes of action and the sets of traits; `-inf`
+    /// where no trait's is known.
     log_bf: Vec<f64>,
+    /// The probability of each mode of action given the variant (variants x
+    /// modes); NaN where no trait's Bayes factor is known.
+    modes: DMatrix<f64>,
     /// `gamma_jt` (variants x traits).
     gamma: DMatrix<f64>,
-    /// The p-value of no effect on any trait; NaN without a usable cut.
-    p_value: Vec<f64>,
 }
 
 impl Evidence {
-    /// From `log_bf[(j, t)]`, the log Bayes factor of variant `j` on trait `t`,
-    /// and its joint z over the cuts, `z[(j, t)]`; both NaN without a usable
-    /// cut there, which is no evidence either way.
-    fn new(log_bf: &DMatrix<f64>, z: &DMatrix<f64>, trait_prior: f64) -> Self {
-        let (log_bf, gamma) = over_known_trait_sets(log_bf, trait_prior);
-        Self {
-            log_bf,
-            gamma,
-            p_value: (z.row_iter())
-                .map(|z| joint_p_value(z.iter().copied()))
-                .collect(),
+    /// From `log_bf[s][(j, t)]`, the log Bayes factor of variant `j` on trait
+    /// `t` in its mode of action `s`; NaN where unknown, which is no evidence
+    /// either way. An effect acts in one mode on all its traits, each mode as
+    /// likely.
+    fn new(log_bf: &[DMatrix<f64>], trait_prior: f64) -> Self {
+        let of_mode: Vec<_> = (log_bf.iter())
+            .map(|l| over_known_trait_sets(l, trait_prior))
+            .collect();
+        let (p, m) = log_bf[0].shape();
+        let each = 1.0 / log_bf.len() as f64;
+        let prior = vec![each.ln(); log_bf.len()];
+        let mut out = Self {
+            log_bf: Vec::with_capacity(p),
+            modes: DMatrix::zeros(p, log_bf.len()),
+            gamma: DMatrix::zeros(p, m),
+        };
+        for j in 0..p {
+            let logs: Vec<f64> = of_mode.iter().map(|(l, _)| l[j]).collect();
+            let (weights, log_bf) = select(&logs, 0.0, &prior);
+            out.log_bf.push(log_bf);
+            for (s, (w, (_, gamma))) in weights.into_iter().zip(&of_mode).enumerate() {
+                out.modes[(j, s)] = w;
+                // where nothing is known, the prior's, the same in every mode
+                let w = if w.is_nan() { each } else { w };
+                let mut row = out.gamma.row_mut(j);
+                row += gamma.row(j) * w;
+            }
         }
+        out
     }
 
     /// The posterior `alpha` of the single effect: it is absent with prior
-    /// probability `null_prior`, else on any of the variants that can be tested
+    /// probability `null_prior`, else on any of the variants with a Bayes factor
     /// alike. `None` when there is none.
     fn posterior(&self, null_prior: f64) -> Option<Vec<f64>> {
-        let testable = self.p_value.iter().filter(|v| !v.is_nan()).count();
+        let known = self.log_bf.iter().filter(|v| v.is_finite()).count();
         // the others' Bayes factor is 0
-        let each = ((1.0 - null_prior) / testable as f64).ln();
-        (testable > 0).then(|| select(&self.log_bf, null_prior, &vec![each; self.log_bf.len()]).0)
+        let each = ((1.0 - null_prior) / known as f64).ln();
+        (known > 0).then(|| select(&self.log_bf, null_prior, &vec![each; self.log_bf.len()]).0)
     }
 }
 
@@ -352,25 +383,31 @@ pub fn joint_test_inflation(m: usize, r: f64, cutoff: f64) -> f64 {
     (within + joint_p_value(std::iter::once(end))) / level
 }
 
-/// A round from each trait's fits of every variant, with the expected outcomes
-/// `mus`.
-fn together(fits: &[Vec<VariantFit>], mus: Vec<ExpectedOutcome>, trait_prior: f64) -> Round {
-    let stats: Vec<RoundStats> = fits.iter().map(|f| round_stats(f)).collect();
-    let usable = |v: &dyn Fn(usize, usize) -> f64| {
-        DMatrix::from_fn(fits[0].len(), fits.len(), |j, t| {
-            if stats[t].selectable[j] {
-                v(j, t)
-            } else {
-                f64::NAN
-            }
-        })
-    };
-    let log_bf = usable(&|j, t| fits[t][j].agg.log_bf);
-    let z = usable(&|j, t| stats[t].z[j]);
-    Round {
-        evidence: Evidence::new(&log_bf, &z, trait_prior),
-        stats,
-        mus,
+impl Round {
+    /// From each trait's fits of every variant given those `selected`, with the
+    /// expected outcomes `mus`.
+    fn new(selected: Vec<usize>, fits: &[Vec<VariantFit>], mus: Vec<ExpectedOutcome>) -> Self {
+        let stats: Vec<RoundStats> = fits.iter().map(|f| round_stats(f)).collect();
+        let usable = |v: &dyn Fn(usize, usize) -> f64| {
+            DMatrix::from_fn(fits[0].len(), fits.len(), |j, t| {
+                if stats[t].selectable[j] {
+                    v(j, t)
+                } else {
+                    f64::NAN
+                }
+            })
+        };
+        let z = usable(&|j, t| stats[t].z[j]);
+        Self {
+            selected,
+            log_bf: usable(&|j, t| fits[t][j].agg.log_bf),
+            p_value: (z.row_iter())
+                .map(|z| joint_p_value(z.iter().copied()))
+                .collect(),
+            stats,
+            mus,
+            evidence: OnceCell::new(),
+        }
     }
 }
 
@@ -461,7 +498,7 @@ impl<'a> Fit<'a> {
         mus: Vec<ExpectedOutcome>,
         trait_prior: f64,
     ) -> Self {
-        let first = Rc::new(together(fits, mus, trait_prior));
+        let first = Rc::new(Round::new(Vec::new(), fits, mus));
         Self {
             rounds: HashMap::from([(Vec::new(), first)]),
             level: joint_p_value(std::iter::once(shared.cutoff)),
@@ -480,6 +517,10 @@ impl<'a> Fit<'a> {
     fn add(&mut self, effects: &mut Vec<MtEffect>) {
         while effects.len() < self.shared.confounders.params.num_components {
             let round = self.given(effects.iter());
+            // the test needs no Bayes factors, and they may be long to fit
+            if !round.p_value.iter().any(|p| *p <= self.level) {
+                break;
+            }
             match self.select(&round) {
                 Some(e) if self.passes(&e) => effects.push(e),
                 _ => break,
@@ -535,7 +576,32 @@ impl<'a> Fit<'a> {
         let inp = RoundInputs::new(self.shared, selected);
         let mus = inp.expected_outcomes(&self.outs);
         let (fits, _) = round_fits(&inp, Some(self.starts), &self.outs, &mus);
-        together(&fits, mus, self.trait_prior)
+        Round::new(selected.to_vec(), &fits, mus)
+    }
+
+    fn pip(&self) -> PipModel {
+        self.shared.confounders.params.pip
+    }
+
+    /// What the traits say together in the `round`, computed on first use: the
+    /// nested Bayes factors take as long as the round, and one in which no
+    /// variant passes the test has no use for them.
+    fn evidence<'r>(&self, round: &'r Round) -> &'r Evidence {
+        round.evidence.get_or_init(|| match self.pip() {
+            PipModel::AsymptoticNormality => {
+                Evidence::new(std::slice::from_ref(&round.log_bf), self.trait_prior)
+            }
+            PipModel::Nested => {
+                let inp = RoundInputs::new(self.shared, &round.selected);
+                let of_trait: Vec<_> = (self.outs.iter().zip(&round.mus).zip(&round.stats))
+                    .map(|((o, mu), stats)| inp.nested_log_bfs(o, mu, stats))
+                    .collect();
+                let (p, m) = round.log_bf.shape();
+                let of_mode = |s| DMatrix::from_fn(p, m, |j, t: usize| of_trait[t][j][s]);
+                let log_bf: Vec<_> = (0..NUM_MODES).map(of_mode).collect();
+                Evidence::new(&log_bf, self.trait_prior)
+            }
+        })
     }
 
     /// Effect `l`'s shape given the others.
@@ -547,11 +613,14 @@ impl<'a> Fit<'a> {
             Some(round) => round.mus.clone(),
             None => inp.expected_outcomes(&self.outs),
         };
+        let nested = self.pip() == PipModel::Nested;
         let (ex, _) = inp.exposures(Some(&self.starts[j]), j);
-        let het = inp.heterozygous(j, &ex.left_out);
+        let het = (!nested)
+            .then(|| inp.heterozygous(j, &ex.left_out))
+            .flatten();
         let [first, second] = ex.cuts();
         let splits = [first, second, het.as_ref().map(|(a, e)| (&a[..], &e[..]))];
-        let mut log_bf = DMatrix::from_element(3, self.outs.len(), f64::NAN);
+        let mut log_bf = DMatrix::from_element(splits.len(), self.outs.len(), f64::NAN);
         let copies = (self.outs.iter().zip(&mus).enumerate())
             .map(|(t, (o, m))| {
                 let rows = o.rows_without(&ex.left_out);
@@ -566,24 +635,27 @@ impl<'a> Fit<'a> {
                 copy_effects(cuts, self.shared.col(j), &rows, o.min_arm)
             })
             .collect();
-        let (logs, _) = over_known_trait_sets(&log_bf, self.trait_prior);
-        EffectShape {
-            splits: normalize_log_weights(&logs)
-                .map_or([f64::NAN; 3], |w| std::array::from_fn(|s| w[s])),
-            copies,
-        }
+        let modes = if nested {
+            // the PIP's own
+            let modes = &self.evidence(&effects[l].round).modes;
+            std::array::from_fn(|s| modes[(j, s)])
+        } else {
+            let (logs, _) = over_known_trait_sets(&log_bf, self.trait_prior);
+            normalize_log_weights(&logs)
+                .map_or([f64::NAN; NUM_MODES], |w| [w[0], w[1], w[2], f64::NAN])
+        };
+        EffectShape { modes, copies }
     }
 
     /// The round's single effect, whether it passes the test or not; `None`
-    /// when no variant can be tested.
+    /// when no variant has a Bayes factor.
     fn select(&self, round: &Rc<Round>) -> Option<MtEffect> {
-        let ev = &round.evidence;
         let params = &self.shared.confounders.params;
-        let alpha = ev.posterior(params.null_prior)?;
+        let alpha = self.evidence(round).posterior(params.null_prior)?;
         let there: f64 = alpha.iter().sum();
         let given: Vec<f64> = alpha.iter().map(|a| a / there).collect();
         let cs = credible_set(&given, params.coverage);
-        let p_value = (cs.iter().map(|&j| ev.p_value[j])).fold(f64::INFINITY, f64::min);
+        let p_value = (cs.iter().map(|&j| round.p_value[j])).fold(f64::INFINITY, f64::min);
         Some(MtEffect {
             alpha,
             p_value,
@@ -622,7 +694,7 @@ impl<'a> Fit<'a> {
         for e in effects {
             out.selecting.push(e.round.stats.clone());
             out.alpha.push(e.alpha);
-            out.gamma.push(e.round.evidence.gamma.clone());
+            out.gamma.push(self.evidence(&e.round).gamma.clone());
             out.credible_sets.push(e.cs);
         }
         out

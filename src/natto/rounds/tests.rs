@@ -617,3 +617,221 @@ fn residuals_are_free_of_the_confounders() {
         .zip(&y)
         .all(|(a, b)| a == b || (a.is_nan() && b.is_nan())));
 }
+
+/// [`params`] with the nested Bayes factor.
+fn nested() -> NattoParams {
+    NattoParams {
+        pip: PipModel::Nested,
+        ..params()
+    }
+}
+
+/// The first round of each trait of `y`, and its nested log Bayes factors of
+/// every variant and mode.
+fn first_round(
+    (y, g, w): &(DMatrix<f64>, DMatrix<f64>, DMatrix<f64>),
+    params: &NattoParams,
+) -> Vec<(RoundStats, Vec<[f64; NUM_MODES]>)> {
+    let traits = NattoTraits::new(y, w, params).unwrap();
+    let shared = Shared::new(g, &traits.confounders);
+    let inp = RoundInputs::new(&shared, &[]);
+    let (fits, _) = round_fits(&inp, None, &traits.usable(), &traits.first_mus);
+    (fits.iter().zip(traits.usable()).zip(&traits.first_mus))
+        .map(|((fits, o), mu)| {
+            let stats = round_stats(fits);
+            let nested = inp.nested_log_bfs(o, mu, &stats);
+            (stats, nested)
+        })
+        .collect()
+}
+
+/// The nested PIP changes nothing but the Bayes factors: the effects and the
+/// test are the contrasts'.
+#[test]
+fn the_nested_pip_changes_the_bayes_factors_alone() {
+    let (y, g, w) = three_traits(600, 20);
+    let fits = |params: &NattoParams| fit_natto_traits(&y, &g, &w, params).unwrap();
+    for (a, b) in fits(&params()).iter().zip(fits(&nested())) {
+        let (a, b) = (a.as_ref().unwrap(), b.unwrap());
+        assert_eq!(a.first().z, b.first().z);
+        assert_eq!(
+            (&a.first().theta, &a.first().se),
+            (&b.first().theta, &b.first().se)
+        );
+        assert_ne!(a.pip, b.pip);
+    }
+}
+
+/// [`three_traits`] with calls of variants 3 and 8 missing in other samples.
+fn with_missing_calls(n: usize) -> (DMatrix<f64>, DMatrix<f64>, DMatrix<f64>) {
+    let (y, mut g, w) = three_traits(n, 20);
+    for i in (0..n - 4).step_by(17) {
+        g[(i, 3)] = f64::NAN;
+        g[(i + 4, 8)] = f64::NAN;
+    }
+    (y, g, w)
+}
+
+/// Missing outcomes and calls: each trait's nested fit is its own, and finds
+/// its variant and that it is additive.
+#[test]
+fn nested_fits_take_missing_data() {
+    let (y, g, w) = with_missing_calls(600);
+    let together = fit_natto_traits(&y, &g, &w, &nested()).unwrap();
+    for ((t, res), causal) in together.iter().enumerate().zip([3, 12, 3]) {
+        let y = y.columns(t, 1).into_owned();
+        let alone = fit_natto_traits(&y, &g, &w, &nested()).unwrap().remove(0);
+        let res = res.as_ref().unwrap();
+        assert_same(res, alone.as_ref().unwrap());
+        assert!(res.pip.iter().all(|p| p.is_finite()));
+        assert!(res.pip[causal] > 0.9, "trait {t}: {}", res.pip[causal]);
+        let effect = &res.effects[0];
+        assert_eq!(effect.variant, causal, "trait {t}");
+        assert!(effect.modes[3] > 0.9, "trait {t}: {:?}", effect.modes);
+    }
+}
+
+/// A variant's nested Bayes factors in a round are of the samples with its
+/// calls and those of the variants selected, and given these: of one of them,
+/// nothing is left.
+#[test]
+fn a_nested_round_is_on_its_own_samples_and_covariates() {
+    let (y, g, w) = with_missing_calls(600);
+    let traits = NattoTraits::new(&y, &w, &nested()).unwrap();
+    let shared = Shared::new(&g, &traits.confounders);
+    let outs = traits.usable();
+    let round = |selected: &[usize]| {
+        let inp = RoundInputs::new(&shared, selected);
+        let mus = inp.expected_outcomes(&outs);
+        let (fits, _) = round_fits(&inp, None, &outs, &mus);
+        let got = inp.nested_log_bfs(outs[0], &mus[0], &round_stats(&fits[0]));
+        (got, inp.given_trait(outs[0], &mus[0]))
+    };
+    let without = |j: usize| {
+        (0..600)
+            .filter(|&i| g[(i, j)].is_nan())
+            .collect::<Vec<usize>>()
+    };
+    let (got, given) = round(&[]);
+    let of = |j, left_out: &[usize]| {
+        (given.log_bfs(shared.col(j), left_out, [true; NUM_CUTS])).expect("fitted")
+    };
+    assert_eq!(got[3], of(3, &without(3)));
+    assert!((got[3][3] - of(3, &[])[3]).abs() > 0.1 && got[3][3] > 10.0);
+
+    let (_, given) = round(&[3]);
+    let of = |j, left_out: &[usize]| {
+        (given.log_bfs(shared.col(j), left_out, [true; NUM_CUTS])).expect("fitted")
+    };
+    let left = of(3, &[]);
+    assert!(left.iter().all(|l| l.abs() < 0.2), "{left:?}");
+    // the selected variant's missing calls are left out of every variant's
+    assert_eq!(of(5, &[]), of(5, &without(3)));
+}
+
+/// Two copies that too few samples have for a contrast are judged with one: the
+/// few cannot make an effect, however far their trait is.
+#[test]
+fn a_few_samples_do_not_make_a_nested_effect() {
+    let (mut y, mut g, w) = three_traits(600, 20);
+    let two: Vec<usize> = (0..600).filter(|&i| g[(i, 5)] == 2.0).collect();
+    for &i in &two[3..] {
+        g[(i, 5)] = 1.0;
+    }
+    for &i in &two[..3] {
+        y[(i, 0)] += 8.0;
+    }
+    let rare = first_round(&(y.clone(), g.clone(), w.clone()), &nested());
+    for &i in &two[..3] {
+        g[(i, 5)] = 1.0;
+    }
+    let without = first_round(&(y, g, w), &nested());
+    let z = &rare[0].0.z_cut;
+    assert!(z[0][5].is_finite() && z[1][5].is_nan());
+    assert_eq!(rare[0].1[5], without[0].1[5]);
+    assert_eq!(rare[0].1[5][1], 0.0);
+}
+
+/// A variant whose nested fit does not finish has no Bayes factor, and is
+/// counted; the test and the estimates, the contrasts', stay, and no fit fails
+/// over it.
+#[test]
+fn an_unfinished_nested_fit_has_no_bayes_factor() {
+    let (y, g, w) = three_traits(600, 20);
+    let mut lost = 0;
+    for max_iter in 1..12 {
+        let params = NattoParams {
+            propensity_max_iter: max_iter,
+            ..nested()
+        };
+        let traits = NattoTraits::new(&y, &w, &params).unwrap();
+        let shared = Shared::new(&g, &traits.confounders);
+        let inp = RoundInputs::new(&shared, &[]);
+        let (fits, _) = round_fits(&inp, None, &traits.usable(), &traits.first_mus);
+        let stats = round_stats(&fits[0]);
+        let got = inp.nested_log_bfs(traits.usable()[0], &traits.first_mus[0], &stats);
+        let unknown = |modes: &[f64; NUM_MODES]| modes.iter().all(|l| l.is_nan());
+        assert!(got
+            .iter()
+            .all(|modes| unknown(modes) || modes.iter().all(|l| l.is_finite())));
+        let here = (got.iter().zip(&stats.selectable))
+            .filter(|(modes, tested)| **tested && unknown(modes))
+            .count();
+        assert_eq!(shared.unfinished_nested.load(Ordering::Relaxed), here);
+        lost += here;
+        let fits = fit_natto_traits(&y, &g, &w, &params).unwrap();
+        for fit in fits.into_iter().map(Result::unwrap) {
+            assert!(fit.pip.iter().all(|p| p.is_finite()));
+        }
+    }
+    assert!(lost > 0);
+}
+
+/// The estimator is of the contrasts: however much of the trait the covariates
+/// explain, the nested Bayes factor finds the effect without AIPW too.
+#[test]
+fn the_nested_pip_does_not_need_an_expected_outcome() {
+    let (mut y, g, w) = three_traits(600, 20);
+    for i in 0..600 {
+        y[(i, 0)] += 5.0 * w[(i, 0)];
+    }
+    let hajek = NattoParams {
+        estimator: Estimator::Hajek,
+        ..nested()
+    };
+    let data = (y, g, w);
+    let (aipw, hajek) = (first_round(&data, &nested()), first_round(&data, &hajek));
+    let (a, h) = (aipw[0].1[3][3], hajek[0].1[3][3]);
+    assert!(a > 10.0 && (h / a - 1.0).abs() < 0.1, "{a} {h}");
+}
+
+/// But with it, what the propensity misses of a confounder leaves no evidence
+/// on a variant without an effect: here one that moves both, not linearly.
+#[test]
+fn the_expected_outcome_seals_what_the_propensity_misses() {
+    use rand_distr::{Distribution, StandardNormal};
+    let mut rng = StdRng::seed_from_u64(31);
+    let n = 2000;
+    let w: DMatrix<f64> = DMatrix::from_fn(n, 1, |_, _| StandardNormal.sample(&mut rng));
+    let shape = |i: usize| w[(i, 0)].powi(2) - 1.0;
+    let g = DMatrix::from_fn(n, 4, |i, _| {
+        let f = crate::stats::sigmoid(0.6 * shape(i) - 0.5);
+        (0..2)
+            .map(|_| f64::from(u8::from(rand::RngExt::random::<f64>(&mut rng) < f)))
+            .sum()
+    });
+    let y = DMatrix::from_fn(n, 1, |i, _| {
+        let e: f64 = StandardNormal.sample(&mut rng);
+        shape(i) + e
+    });
+    let hajek = NattoParams {
+        estimator: Estimator::Hajek,
+        ..nested()
+    };
+    let data = (y, g, w);
+    let (sealed, open) = (first_round(&data, &nested()), first_round(&data, &hajek));
+    for j in 0..4 {
+        let (sealed, open) = (sealed[0].1[j][3], open[0].1[j][3]);
+        assert!(sealed < 2.0 && open > 20.0, "{sealed} {open}");
+    }
+}

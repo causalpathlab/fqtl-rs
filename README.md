@@ -91,7 +91,12 @@ leave-one-out PCs.
   `{out}.effects.parquet` describes each selected effect: the weight of each way to split the
   genotypes (0 against 1 and 2 copies, 0 and 1 against 2, 1 against 0 and 2) and the heaviest
   (`mode`: `0|12`, `01|2` or `1|02`), and how the trait differs between none, one
-  and two copies
+  and two copies.
+  `--pip nested` computes the PIPs another way: a variant's Bayes factor is how much the trait
+  improves its propensity, averaged over four modes of action, the three splits and an additive
+  one; in `fit-mtnatto` an effect has one mode on all its traits. The effects table then weighs the
+  four modes. Each effect is estimated and tested as with the default
+  (`--pip asymptotic-normality`), but which variants are selected, and in what order, can differ
 - **`fit-mtnatto`**: multi-trait NATTO: all the traits of `--pheno` are fitted together, with
   `fit-natto`'s settings; one trait gives `fit-natto`'s results. Each effect is on one variant and
   acts on a subset of the traits, or is absent (prior probability 1/2 for each trait, and for

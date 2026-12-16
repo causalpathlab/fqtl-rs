@@ -2,6 +2,7 @@
 //! of [`super::multi_trait`], which describes the algorithm.
 
 use super::multi_trait::{run, CopyEffects, MtNattoResult};
+use super::nested::NUM_MODES;
 use super::rounds::{
     round_fits, validate_dosages, NattoParams, NattoTraits, RoundInputs, RoundStats, Shared,
 };
@@ -54,9 +55,9 @@ pub struct TraitEffect {
     /// The probability that it acts on the trait, given that it is there; 1
     /// for a trait fitted by itself.
     pub trait_prob: f64,
-    /// The weight of each split of the genotypes ([`EffectShape::splits`]),
-    /// over all the traits of the fit.
-    pub splits: [f64; 3],
+    /// The weight of each mode of action ([`EffectShape::modes`]), over all the
+    /// traits of the fit.
+    pub modes: [f64; NUM_MODES],
     pub copies: CopyEffects,
 }
 
@@ -109,7 +110,7 @@ impl MtNattoResult {
             .map(|((cs, shape), trait_prob)| TraitEffect {
                 variant: cs[0],
                 trait_prob,
-                splits: shape.splits,
+                modes: shape.modes,
                 copies: shape.copies[t],
             })
             .collect();

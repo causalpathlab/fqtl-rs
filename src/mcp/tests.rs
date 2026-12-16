@@ -140,6 +140,14 @@ fn commands_come_from_the_command_line_definition() {
     assert_eq!(flag("algorithm")["choices"], json!(["ibss", "mcmc"]));
     assert!(flag("shard").get("positional").is_none());
 
+    for command in ["fit-natto", "fit-mtnatto"] {
+        let natto = call("commands", json!({"command": command}));
+        let flags = natto["structuredContent"]["flags"].as_array().unwrap();
+        let pip = flags.iter().find(|f| f["flag"] == "pip").unwrap();
+        assert_eq!(pip["choices"], json!(["asymptotic-normality", "nested"]));
+        assert_eq!(pip["default"], "asymptotic-normality");
+    }
+
     let merge = call("commands", json!({"command": "merge"}));
     let shards = merge["structuredContent"]["flags"]
         .as_array()

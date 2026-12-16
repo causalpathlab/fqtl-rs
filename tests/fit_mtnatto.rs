@@ -28,18 +28,27 @@ impl Data {
     }
 
     fn run(&self, command: &str, cols: &str, out: &str) -> Output {
+        self.run_with(command, cols, out, &[])
+    }
+
+    fn run_with(&self, command: &str, cols: &str, out: &str, flags: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_fqtl"))
             .args([command, "--bed-prefix", &self.p("sim")])
             .args(["--ld-blocks", &self.p("blocks.bed")])
             .args(["--pheno", &self.p("traits.tsv"), "--pheno-cols", cols])
             .args(["--covar", &self.p("sim.covar.tsv.gz")])
             .args(["-o", &self.p(out)])
+            .args(flags)
             .output()
             .expect("run fqtl")
     }
 
     fn ok(&self, command: &str, cols: &str, out: &str) {
-        let run = self.run(command, cols, out);
+        self.ok_with(command, cols, out, &[])
+    }
+
+    fn ok_with(&self, command: &str, cols: &str, out: &str, flags: &[&str]) {
+        let run = self.run_with(command, cols, out, flags);
         assert!(
             run.status.success(),
             "{command}: {}",
@@ -130,10 +139,17 @@ fn numbers<'a>(table: &'a Table, name: &str) -> &'a [f32] {
 #[test]
 fn one_trait_gives_fit_nattos_tables() {
     let data = data();
-    for trait_name in ["t0", "t2", "t3"] {
-        let (one, joint) = (format!("{trait_name}.one"), format!("{trait_name}.joint"));
-        data.ok("fit-natto", trait_name, &one);
-        data.ok("fit-mtnatto", trait_name, &joint);
+    for (trait_name, pip) in [
+        ("t0", "asymptotic-normality"),
+        ("t2", "asymptotic-normality"),
+        ("t3", "asymptotic-normality"),
+        ("t0", "nested"),
+        ("t2", "nested"),
+    ] {
+        let of = |command: &str| format!("{trait_name}.{pip}.{command}");
+        let (one, joint) = (of("one"), of("joint"));
+        data.ok_with("fit-natto", trait_name, &one, &["--pip", pip]);
+        data.ok_with("fit-mtnatto", trait_name, &joint, &["--pip", pip]);
         for file in ["credible_sets", "history", "effects"] {
             let read = |out: &str| format!("{:?}", data.table(&format!("{out}.{file}.parquet")));
             assert!(read(&one) == read(&joint), "{trait_name}: {file}");
@@ -200,7 +216,7 @@ fn each_effect_is_reported_on_every_trait() {
     let names: Vec<&str> = effects.iter().map(|(n, _)| n.as_ref()).collect();
     assert_eq!(
         names.join(" "),
-        "trait block cs snp_id trait_prob mode w_0_12 w_01_2 w_1_02 \
+        "trait block cs snp_id trait_prob mode w_0_12 w_01_2 w_1_02 w_additive \
          effect_1 effect_1_se effect_2v1 effect_2v1_se effect_2 effect_2_se"
     );
     let (traits, snps) = (strings(&effects, "trait"), strings(&effects, "snp_id"));
@@ -225,7 +241,7 @@ fn each_effect_is_reported_on_every_trait() {
                 .map(|w| of(w, r))
                 .iter()
                 .sum();
-            assert!((total - 1.0).abs() < 1e-5);
+            assert!((total - 1.0).abs() < 1e-5 && of("w_additive", r).is_nan());
             assert_eq!(&*mode[r] == "1|02", j == ONE_COPY_ONLY, "{}", mode[r]);
             for (copies, want) in [
                 ("effect_1", want[0]),
@@ -273,6 +289,44 @@ fn each_effect_is_reported_on_every_trait() {
         .collect();
     assert_eq!(effects_per_block, [1, 1]);
     assert!(summary["trait_correlation"].as_f64().unwrap() < 0.2);
+}
+
+/// `--pip nested` also weighs an additive mode, and names the one that acts;
+/// the variants it selects pass the same test as without it.
+#[test]
+fn the_nested_pip_names_the_mode_of_action() {
+    let data = data();
+    data.ok_with("fit-mtnatto", "t0,t1,t2,t3", "nested", &["--pip", "nested"]);
+    assert_eq!(data.parameters("nested")["args"]["pip"], "nested");
+    let effects = data.table("nested.effects.parquet");
+    let (mode, snps) = (strings(&effects, "mode"), strings(&effects, "snp_id"));
+    assert_eq!(snps.len(), 8, "{snps:?}");
+    for (j, want, weight) in [
+        (ONE_COPY_ONLY, "1|02", "w_1_02"),
+        (PER_COPY, "additive", "w_additive"),
+    ] {
+        let rows: Vec<usize> = (0..8).filter(|&r| snps[r] == data.ids[j]).collect();
+        assert_eq!(rows.len(), 4, "variant {j}");
+        for r in rows {
+            let of = |name: &str| numbers(&effects, name)[r];
+            let total: f32 = ["w_0_12", "w_01_2", "w_1_02", "w_additive"]
+                .map(of)
+                .iter()
+                .sum();
+            assert!((total - 1.0).abs() < 1e-5);
+            assert_eq!(&*mode[r], want);
+            assert!(of(weight) > 0.9, "{want}: {}", of(weight));
+        }
+    }
+    // the contrasts' numbers do not depend on it
+    data.ok("fit-mtnatto", "t0,t1,t2,t3", "asymptotic-normality");
+    let z = |out: &str| {
+        format!(
+            "{:?}",
+            column(&data.table(&format!("{out}.results.parquet")), "z_marginal")
+        )
+    };
+    assert_eq!(z("nested"), z("asymptotic-normality"));
 }
 
 #[test]

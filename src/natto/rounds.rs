@@ -24,9 +24,10 @@ use super::abf::{aggregate, Aggregate};
 use super::contrast::{estimate_overlap, Contrast, Overlap};
 use super::expected::{Features, KernelRidge};
 use super::logistic::{
-    crossfit_propensities, CrossFit, FoldDesigns, Folds, LogitParams, Unfinished,
+    crossfit_propensities, CrossFit, Design, FoldDesigns, Folds, LogitParams, Unfinished,
 };
 use super::multi_trait::joint_p_value;
+use super::nested::{GenotypeGivenTrait, NUM_MODES};
 use crate::genomics::alleles::exposed;
 use crate::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
 use crate::linalg::rand::mix_seed;
@@ -59,6 +60,20 @@ pub enum Estimator {
     Aipw,
     /// A constant expected outcome: the Hájek contrast.
     Hajek,
+}
+
+/// What gives the variants' Bayes factors, and so the PIPs and the variant each
+/// round selects. Its effects, their z and the test that stops the rounds are
+/// the cuts' contrasts either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PipModel {
+    /// Both cuts' contrasts jointly, as asymptotically normal estimates
+    /// ([`super::abf`]).
+    #[default]
+    AsymptoticNormality,
+    /// The genotype given the trait, over the modes of action
+    /// ([`super::nested`]).
+    Nested,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +111,7 @@ pub struct NattoParams {
     /// one changes no effect (0 = the forward rounds only).
     pub backfit_sweeps: usize,
     pub estimator: Estimator,
+    pub pip: PipModel,
 }
 
 impl Default for NattoParams {
@@ -116,6 +132,7 @@ impl Default for NattoParams {
             seed: 42,
             backfit_sweeps: 5,
             estimator: Estimator::default(),
+            pip: PipModel::default(),
         }
     }
 }
@@ -302,6 +319,8 @@ pub(super) struct Shared<'a> {
     pub(super) cutoff: f64,
     /// Propensity fits that did not finish.
     unfinished: AtomicUsize,
+    /// Variants, on a trait, whose nested fits did not.
+    unfinished_nested: AtomicUsize,
 }
 
 impl<'a> Shared<'a> {
@@ -333,6 +352,7 @@ impl<'a> Shared<'a> {
             cut_ok,
             cutoff: params.cutoff.unwrap_or_else(|| bonferroni_cutoff(p)),
             unfinished: AtomicUsize::new(0),
+            unfinished_nested: AtomicUsize::new(0),
         }
     }
 
@@ -405,14 +425,22 @@ impl<'a> Shared<'a> {
         })
     }
 
-    /// Say how many propensity fits did not finish, if any.
+    /// Say how many fits did not finish, if any.
     pub(super) fn report_unfinished(&self) {
-        let count = self.unfinished.load(Ordering::Relaxed);
-        if count > 0 {
-            warn!(
-                "{count} propensity fits did not converge in {} iterations: their cuts are left out",
-                self.confounders.logit.max_iter
-            );
+        let max_iter = self.confounders.logit.max_iter;
+        let what = [
+            (&self.unfinished, "propensity fits", "cuts are left out"),
+            (
+                &self.unfinished_nested,
+                "variants' nested fits",
+                "evidence on the trait is left out",
+            ),
+        ];
+        for (count, fits, lost) in what {
+            let count = count.load(Ordering::Relaxed);
+            if count > 0 {
+                warn!("{count} {fits} did not converge in {max_iter} iterations: their {lost}");
+            }
         }
     }
 }
@@ -596,6 +624,58 @@ impl<'a> RoundInputs<'a> {
             left_out,
         };
         (exposures, coefs)
+    }
+
+    /// The genotypes given the trait `o` and these covariates, its expected
+    /// outcome `mu` among them.
+    pub(super) fn given_trait(&self, o: &Outcome, mu: &ExpectedOutcome) -> GenotypeGivenTrait {
+        let conf = self.sh.confounders;
+        let left_out = self.sh.left_out(self.selected, None);
+        let mut w = conf.w_std.clone();
+        if let Some(mu) = mu {
+            let q = w.ncols();
+            w = w.insert_column(q, 0.0);
+            w.column_mut(q).copy_from_slice(mu);
+        }
+        let all: Vec<usize> = (0..w.nrows()).collect();
+        let x = Design::coded(
+            &w,
+            &self.sh.cols(self.selected),
+            &o.rows_without(&left_out),
+            &all,
+        );
+        let mut y = o.y_all.clone();
+        for i in left_out {
+            y[i] = f64::NAN;
+        }
+        GenotypeGivenTrait::new(x, &y, o.w0.sqrt(), o.min_arm, conf.logit)
+    }
+
+    /// Every variant's nested log Bayes factors on the trait `o`, one for each
+    /// mode of action, with the cuts its contrasts `stats` could use; NaN
+    /// without any, and where a fit does not finish.
+    pub(super) fn nested_log_bfs(
+        &self,
+        o: &Outcome,
+        mu: &ExpectedOutcome,
+        stats: &RoundStats,
+    ) -> Vec<[f64; NUM_MODES]> {
+        const UNKNOWN: [f64; NUM_MODES] = [f64::NAN; NUM_MODES];
+        let given = self.given_trait(o, mu);
+        (stats.selectable.par_iter().enumerate())
+            .map(|(j, &selectable)| {
+                if !selectable {
+                    return UNKNOWN;
+                }
+                let usable = stats.z_cut.each_ref().map(|z| !z[j].is_nan());
+                // the selected variants' missing calls are already left out
+                let modes = given.log_bfs(self.sh.col(j), &self.sh.missing[j], usable);
+                modes.unwrap_or_else(|| {
+                    self.sh.unfinished_nested.fetch_add(1, Ordering::Relaxed);
+                    UNKNOWN
+                })
+            })
+            .collect()
     }
 
     /// Variant `j`'s heterozygous exposure (one copy against none or two) and
