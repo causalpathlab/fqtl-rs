@@ -150,7 +150,7 @@ impl Setup {
 fn settle(client: &mut Client, run: &Value) -> Value {
     let start = Instant::now();
     loop {
-        let status = client.tool("cluster_status", json!({"run": run}));
+        let status = client.tool("batch_status", json!({"run": run}));
         let counts = &status["counts"];
         if ["pending", "running", "unknown"]
             .iter()
@@ -175,7 +175,7 @@ fn shards_fail_then_resubmit_and_merge(setup: &Setup, executor: &str) {
     std::fs::set_permissions(p(executor), std::fs::Permissions::from_mode(0o555)).unwrap();
 
     let submitted = client.tool(
-        "cluster_submit",
+        "batch_submit",
         json!({"command": "fit-susie", "flags": setup.fit_flags(&out), "shards": 2,
                "executor": executor, "name": format!("{executor}-fit"), "time_mins": 5}),
     );
@@ -199,7 +199,7 @@ fn shards_fail_then_resubmit_and_merge(setup: &Setup, executor: &str) {
     std::fs::set_permissions(p(executor), std::fs::Permissions::from_mode(0o755)).unwrap();
     client.close(server);
     let (server, mut client) = setup.server_in(Path::new(&p("stub")));
-    client.tool("cluster_resubmit", json!({"run": run, "mem_gb": 2}));
+    client.tool("batch_resubmit", json!({"run": run, "mem_gb": 2}));
     let status = settle(&mut client, &run);
     assert_eq!(status["finished"], true, "{status}");
     assert_eq!(status["resources"]["mem_gb"], 2.0);
@@ -209,12 +209,12 @@ fn shards_fail_then_resubmit_and_merge(setup: &Setup, executor: &str) {
     assert!(run_dir.join("tasks/.attempts/0.1/exit.json").exists());
 
     // nothing left to run; and no run overwrites another's outputs
-    let e = client.tool_error("cluster_resubmit", json!({"run": run}));
+    let e = client.tool_error("batch_resubmit", json!({"run": run}));
     assert!(e.contains("every task"), "{e}");
     client.close(server);
     let (server, mut client) = setup.server();
     let e = client.tool_error(
-        "cluster_submit",
+        "batch_submit",
         json!({"command": "fit-susie", "flags": setup.fit_flags(&out), "shards": 2,
                "executor": executor, "name": "again"}),
     );
@@ -227,7 +227,7 @@ fn a_task_over_time_is_stopped(setup: &Setup, executor: &str) {
     let p = |f: &str| setup.p(f);
     let (server, mut client) = setup.server();
     let submitted = client.tool(
-        "cluster_submit",
+        "batch_submit",
         json!({"command": "sim", "executor": executor, "name": format!("{executor}-slow"),
                "flags": common::slow_flags(),
                "tasks": [{"output": p(&format!("{executor}-slow/a"))}],
@@ -287,20 +287,20 @@ fn cancel_stops_the_run_and_nothing_else() {
                "max_running": 1})
     };
 
-    let run = client.tool("cluster_submit", slow("cancel-local", "local"))["run"].clone();
+    let run = client.tool("batch_submit", slow("cancel-local", "local"))["run"].clone();
     let start = Instant::now();
-    while client.tool("cluster_status", json!({"run": run}))["counts"]["running"] != 1 {
+    while client.tool("batch_status", json!({"run": run}))["counts"]["running"] != 1 {
         assert!(start.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(100));
     }
-    client.tool("cluster_cancel", json!({"run": run}));
+    client.tool("batch_cancel", json!({"run": run}));
     let status = settle(&mut client, &run);
     // the running task was stopped, the waiting one never started
     assert_eq!(status["counts"]["cancelled"], 2, "{status}");
     assert_eq!(status["cancelled"], true);
 
-    let a = client.tool("cluster_submit", slow("cancel-a", "slurm"))["run"].clone();
-    let b = client.tool("cluster_submit", slow("cancel-b", "slurm"))["run"].clone();
+    let a = client.tool("batch_submit", slow("cancel-a", "slurm"))["run"].clone();
+    let b = client.tool("batch_submit", slow("cancel-b", "slurm"))["run"].clone();
     let ids = |run: &Value| -> Vec<String> {
         let path = Path::new(run.as_str().unwrap()).join("slurm.json");
         let subs: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -310,13 +310,13 @@ fn cancel_stops_the_run_and_nothing_else() {
             .map(|s| s["job_id"].as_str().unwrap().to_owned())
             .collect()
     };
-    client.tool("cluster_cancel", json!({"run": b}));
+    client.tool("batch_cancel", json!({"run": b}));
     let cancelled = std::fs::read_to_string(p("stub/state/scancel.log")).unwrap();
     assert_eq!(cancelled.lines().collect::<Vec<_>>(), ids(&b));
     assert!(ids(&a).iter().all(|id| !cancelled.contains(id.as_str())));
-    client.tool("cluster_cancel", json!({"run": a}));
+    client.tool("batch_cancel", json!({"run": a}));
 
-    let listed = client.tool("cluster_status", json!({}));
+    let listed = client.tool("batch_status", json!({}));
     assert_eq!(listed["runs"].as_array().unwrap().len(), 3, "{listed}");
     client.close(server);
 }

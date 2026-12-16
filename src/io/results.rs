@@ -14,6 +14,8 @@ pub const RESULTS_FILE: &str = "results.parquet";
 pub const CREDIBLE_SETS_FILE: &str = "credible_sets.parquet";
 /// NATTO's per-round history: `{out}.history.parquet`.
 pub const HISTORY_FILE: &str = "history.parquet";
+/// NATTO's selected effects: `{out}.effects.parquet`.
+pub const EFFECTS_FILE: &str = "effects.parquet";
 
 /// The path of a run's `file` (one of the `*_FILE` names): `{out}.{file}`.
 pub fn output_path(out: &str, file: &str) -> String {
@@ -357,7 +359,7 @@ pub fn read_parameters(out: &str) -> Result<serde_json::Value> {
 /// Arguments that say where a run writes, which part of it runs, or how fast,
 /// but not what it computes: left out of the run key, so the shards of one
 /// run share it.
-const NOT_IN_RUN_KEY: [&str; 3] = ["output", "shard", "jobs"];
+const NOT_IN_RUN_KEY: [&str; 3] = ["output", "shard", "threads"];
 
 /// Stands for the fitted chromosome (the `chromosome` argument) in an input
 /// path, e.g. a leave-one-chromosome-out covariate table.
@@ -507,10 +509,10 @@ mod tests {
         std::fs::write(&input, "a").unwrap();
         let input = input.to_str().unwrap();
         let key = |args: serde_json::Value| compute_run_key("fit-x", &args);
-        let base = key(json!({"pheno": input, "seed": 1, "output": "a", "jobs": 1}));
+        let base = key(json!({"pheno": input, "seed": 1, "output": "a", "threads": 1}));
         assert_eq!(
             base,
-            key(json!({"pheno": input, "seed": 1, "output": "b", "jobs": 8, "shard": "2/4"}))
+            key(json!({"pheno": input, "seed": 1, "output": "b", "threads": 8, "shard": "2/4"}))
         );
         assert_ne!(base, key(json!({"pheno": input, "seed": 2})));
         assert_ne!(

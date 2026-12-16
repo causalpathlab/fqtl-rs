@@ -39,6 +39,7 @@ fn sample_shared_effects(
         num_traits: t,
         num_causal_blocks: 1,
         num_shared_causal: num_shared,
+        share_prob: 1.0,
         num_independent_causal: 0,
         num_genetic_factors: 0,
         effect_sizes: EffectSizes::Normal,

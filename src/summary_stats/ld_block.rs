@@ -7,7 +7,7 @@ use nalgebra::DMatrix;
 use rand::seq::index::sample;
 use rand::SeedableRng;
 
-use crate::genomics::annotations::{parse_ensembl_id, Gene, GeneId};
+use crate::genomics::annotations::{match_genes, Gene};
 use crate::genomics::coordinates::{canonical_chr, chr_eq};
 use rustc_hash::FxHashMap as HashMap;
 
@@ -410,8 +410,7 @@ pub struct TraitAssignment {
 
 /// Assign each trait to the LD block holding its gene's TSS.
 ///
-/// A trait name matches a gene by Ensembl id (version suffix ignored on both
-/// sides) or by gene name. The TSS goes to the block of the nearest variant on
+/// A trait is matched to its gene by name ([`match_genes`]). The TSS goes to the block of the nearest variant on
 /// its chromosome (`chromosomes` and `positions` of every variant, which the
 /// blocks' `snp_start..snp_end` index), so a TSS in a gap between blocks still
 /// lands in one. A trait is skipped when no gene matches, the gene's
@@ -431,20 +430,6 @@ pub fn assign_traits(
             skipped: Vec::new(),
         };
     };
-    fn unversioned(id: &str) -> &str {
-        parse_ensembl_id(id).unwrap_or(id)
-    }
-    let mut by_name: HashMap<&str, usize> = HashMap::default();
-    for (g, gene) in genes.iter().enumerate() {
-        if let GeneId::Ensembl(id) = &gene.gene_id {
-            by_name.entry(unversioned(id)).or_insert(g);
-        }
-    }
-    for (g, gene) in genes.iter().enumerate() {
-        if let Some(name) = &gene.gene_name {
-            by_name.entry(name).or_insert(g);
-        }
-    }
     // variants of each chromosome, sorted by position: (position, variant)
     let mut by_chr: HashMap<&str, Vec<(u64, usize)>> = HashMap::default();
     for (j, (chr, &pos)) in chromosomes.iter().zip(positions).enumerate() {
@@ -458,11 +443,11 @@ pub fn assign_traits(
         per_block: vec![Vec::new(); blocks.len()],
         skipped: Vec::new(),
     };
-    for (t, name) in trait_names.iter().enumerate() {
-        let gene = by_name
-            .get(name.as_ref())
-            .or_else(|| by_name.get(unversioned(name)))
-            .map(|&g| &genes[g]);
+    for (t, (name, gene)) in trait_names
+        .iter()
+        .zip(match_genes(trait_names, genes))
+        .enumerate()
+    {
         let Some(gene) = gene else {
             out.skipped.push((t, format!("no gene record for {name}")));
             continue;
@@ -570,6 +555,7 @@ pub(crate) fn test_block(c: usize, start: usize, m: usize) -> LdBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::genomics::annotations::GeneId;
     use crate::genomics::coordinates::Strand;
     use crate::io::genotype::test_genotypes;
     use crate::linalg::masked::{Masked, MaskedMatOps};

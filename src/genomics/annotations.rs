@@ -403,6 +403,34 @@ pub fn read_gtf(
     Ok(GeneAnnotations { genes, cis_window })
 }
 
+/// The gene each of `names` names, if any: by Ensembl id (version suffix
+/// ignored on both sides) or by gene name.
+pub fn match_genes<'a>(names: &[Box<str>], genes: &'a [Gene]) -> Vec<Option<&'a Gene>> {
+    fn unversioned(id: &str) -> &str {
+        parse_ensembl_id(id).unwrap_or(id)
+    }
+    let mut by_name: rustc_hash::FxHashMap<&str, &Gene> = Default::default();
+    for gene in genes {
+        if let GeneId::Ensembl(id) = &gene.gene_id {
+            by_name.entry(unversioned(id)).or_insert(gene);
+        }
+    }
+    for gene in genes {
+        if let Some(name) = &gene.gene_name {
+            by_name.entry(name).or_insert(gene);
+        }
+    }
+    names
+        .iter()
+        .map(|name| {
+            by_name
+                .get(name.as_ref())
+                .or_else(|| by_name.get(unversioned(name)))
+                .copied()
+        })
+        .collect()
+}
+
 /// Gene annotations from a BED file (a path ending in `.bed` or `.bed.gz`;
 /// the region bounds are not applied) or else a GTF/GFF file.
 pub fn read_gene_annotations(

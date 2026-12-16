@@ -21,12 +21,12 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 const INSTRUCTIONS: &str = "\
-fqtl fine-maps QTLs: NATTO (fit-natto) and SuSiE (fit-susie on individual-level data, \
-fit-susie-rss on summary statistics), with a simulator (sim, with presets) to make test data.
+fqtl fine-maps QTLs: NATTO (fit-natto, and fit-mtnatto on several traits together) and SuSiE \
+(fit-susie on individual-level data, fit-mtsusie on several traits together, fit-susie-rss on summary statistics), with a simulator (sim, with presets) to make test data.
 
 - `commands` lists the subcommands; `commands {command}` gives one command's flags \
 (name, help, default, choices).
-- `run {command, flags}` checks the flags with fqtl's own parser, then starts the command \
+- `job_start {command, flags}` checks the flags with fqtl's own parser, then starts the command \
 as a background job and returns its id. Flags are long names without dashes; a switch \
 is `true`. Outputs are never overwritten: choose a new `output` prefix for each run.
 - `job_wait` waits (at most 120 s per call) and `job_status` reports a job's state and the \
@@ -34,17 +34,17 @@ end of its log (`{output}.log`); `job_cancel` stops it.
 - `results {output}` summarizes a finished run: its parameters, credible sets with their top \
 variants and PIPs, and the variants with the highest PIPs.
 
-- `cluster_submit` fans work out as tasks of a run folder, on Slurm (`executor: slurm`) or \
+- `batch_submit` fans work out as tasks of a run folder, on Slurm (`executor: slurm`) or \
 on this machine (`local`): `shards: N` splits a fit into N tasks and merges them into its \
 `output`; `tasks: [{flags}, ...]` runs a grid (e.g. simulations over seeds). Give threads, \
-mem_gb and time_mins per task. `cluster_status` reports the tasks by state and why failed \
-ones failed; `cluster_resubmit` reruns the unfinished ones (with more time or memory if \
-they ran out); `cluster_cancel` stops the run. `results {output}` reads the merged output.
+mem_gb and time_mins per task. `batch_status` reports the tasks by state and why failed \
+ones failed; `batch_resubmit` reruns the unfinished ones (with more time or memory if \
+they ran out); `batch_cancel` stops the run. `results {output}` reads the merged output.
 
 A typical sequence: sim (or your own data) -> impute (missing calls from LD, \
-optional) -> pcs (ancestry or expression PCs, given to the fits as --covar) and ld-svd (LD \
-bases, given to fit-susie-rss as --ld-svd) -> fit-natto / fit-susie / fit-susie-rss -> \
-job_wait -> results. Jobs of `run` end when this server ends; cluster runs do not.";
+optional) -> pca (ancestry or expression PCs, given to the fits as --covar) and ld-svd (LD \
+bases, given to fit-susie-rss as --ld-svd) -> fit-natto / fit-mtnatto / fit-susie / fit-mtsusie / fit-susie-rss -> \
+job_wait -> results. Jobs end when this server ends; batch runs do not.";
 
 /// An MCP server writing its messages to `out`.
 pub struct Server {

@@ -2,6 +2,8 @@ mod cli;
 mod cluster;
 mod mcp;
 
+use cli::fit_mtnatto::FitMtnattoArgs;
+use cli::fit_mtsusie::FitMtsusieArgs;
 use cli::fit_natto::FitNattoArgs;
 use cli::fit_regression::FitRegressionArgs;
 use cli::fit_susie::FitSusieArgs;
@@ -9,7 +11,7 @@ use cli::fit_susie_rss::FitSusieRssArgs;
 use cli::impute::ImputeArgs;
 use cli::ld_svd::LdSvdArgs;
 use cli::merge::MergeArgs;
-use cli::pcs::PcsArgs;
+use cli::pca::PcaArgs;
 use cli::sim::SimArgs;
 
 use anyhow::Result;
@@ -59,16 +61,20 @@ struct Cli {
 enum Commands {
     /// Simulate genotypes, traits and their ground truth (presets for NATTO, SuSiE and mediation benchmarks)
     Sim(Box<SimArgs>),
-    /// Principal components as a covariate table: ancestry PCs of a BED (--loco: per chromosome) or expression PCs
-    Pcs(PcsArgs),
+    /// Principal components as a covariate table: ancestry PCs of a BED or expression PCs of a phenotype table (--loco: per chromosome)
+    Pca(PcaArgs),
     /// Each LD block's eigen basis of a reference panel, cached for fit-susie-rss --ld-svd
     LdSvd(LdSvdArgs),
     /// Missing genotype calls filled from LD, block by block, written as a PLINK BED
     Impute(ImputeArgs),
     /// NATTO (Nuisance effect Accumulator to Test Treatment Outcome): causal selection of 0/1/2 variants
     FitNatto(FitNattoArgs),
+    /// Multi-trait NATTO: the traits of one table fitted together, each effect on the traits it acts on
+    FitMtnatto(FitMtnattoArgs),
     /// SuSiE fine-mapping on individual-level genotypes and a phenotype (IBSS)
     FitSusie(FitSusieArgs),
+    /// Multi-trait SuSiE: the traits of one table fitted together, each effect on the traits it acts on (IBSS)
+    FitMtsusie(FitMtsusieArgs),
     /// SuSiE fine-mapping from GWAS summary statistics and an LD reference (IBSS or MCMC)
     FitSusieRss(FitSusieRssArgs),
     /// Generic SGVB regression (Gaussian/NB/Poisson likelihoods × mean-field/SuSiE variational)
@@ -77,7 +83,7 @@ enum Commands {
     Merge(MergeArgs),
     /// Serve these commands to an AI assistant as MCP tools (JSON-RPC on stdin/stdout)
     Mcp(McpArgs),
-    /// Run one task of a cluster run, or all of them on this machine (used by the runs themselves)
+    /// Run one task of a batch run, or all of them on this machine (used by the runs themselves)
     #[command(hide = true)]
     Task(cluster::task::TaskArgs),
 }
@@ -94,11 +100,13 @@ impl Commands {
     fn output(&self) -> Option<String> {
         Some(match self {
             Commands::Sim(a) => a.run.output.to_string(),
-            Commands::Pcs(a) => a.run.output.to_string(),
+            Commands::Pca(a) => a.run.output.to_string(),
             Commands::LdSvd(a) => a.shard.output(&a.run.output),
             Commands::Impute(a) => a.run.output.to_string(),
             Commands::FitNatto(a) => a.shard.output(&a.run.output),
+            Commands::FitMtnatto(a) => a.shard.output(&a.run.output),
             Commands::FitSusie(a) => a.shard.output(&a.run.output),
+            Commands::FitMtsusie(a) => a.shard.output(&a.run.output),
             Commands::FitSusieRss(a) => a.shard.output(&a.run.output),
             Commands::FitRegression(a) => a.run.output.to_string(),
             Commands::Merge(a) => a.output.to_string(),
@@ -110,11 +118,13 @@ impl Commands {
     fn run(&self) -> Result<serde_json::Value> {
         match self {
             Commands::Sim(a) => cli::sim::run(a),
-            Commands::Pcs(a) => cli::pcs::run(a),
+            Commands::Pca(a) => cli::pca::run(a),
             Commands::LdSvd(a) => cli::ld_svd::run(a),
             Commands::Impute(a) => cli::impute::run(a),
             Commands::FitNatto(a) => cli::fit_natto::run(a),
+            Commands::FitMtnatto(a) => cli::fit_mtnatto::run(a),
             Commands::FitSusie(a) => cli::fit_susie::run(a),
+            Commands::FitMtsusie(a) => cli::fit_mtsusie::run(a),
             Commands::FitSusieRss(a) => cli::fit_susie_rss::run(a),
             Commands::FitRegression(a) => cli::fit_regression::run(a),
             Commands::Merge(a) => cli::merge::run(a),

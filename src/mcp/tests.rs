@@ -102,15 +102,15 @@ fn tools_are_listed_with_input_schemas() {
         names,
         [
             "commands",
-            "run",
+            "job_start",
             "job_status",
             "job_wait",
             "job_cancel",
             "results",
-            "cluster_submit",
-            "cluster_status",
-            "cluster_resubmit",
-            "cluster_cancel"
+            "batch_submit",
+            "batch_status",
+            "batch_resubmit",
+            "batch_cancel"
         ]
     );
     for t in tools {
@@ -183,7 +183,7 @@ fn a_run_is_checked_before_anything_starts() {
 
     // clap's own message
     let got = call(
-        "run",
+        "job_start",
         json!({"command": "sim", "flags": {"output": out, "num-individuals": 0}}),
     );
     assert_eq!(got["isError"], true);
@@ -191,13 +191,19 @@ fn a_run_is_checked_before_anything_starts() {
     assert!(text.contains("--num-individuals"), "{text}");
 
     for command in ["mcp", "no-such"] {
-        let got = call("run", json!({"command": command, "flags": {"output": out}}));
+        let got = call(
+            "job_start",
+            json!({"command": command, "flags": {"output": out}}),
+        );
         assert_eq!(got["isError"], true, "{command}");
     }
 
     // outputs are never overwritten
     std::fs::write(format!("{out}.bed"), "").unwrap();
-    let got = call("run", json!({"command": "sim", "flags": {"output": out}}));
+    let got = call(
+        "job_start",
+        json!({"command": "sim", "flags": {"output": out}}),
+    );
     assert_eq!(got["isError"], true);
     assert!(got["content"][0]["text"]
         .as_str()

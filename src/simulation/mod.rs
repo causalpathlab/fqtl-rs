@@ -17,7 +17,11 @@
 //! - `A`: a nonlinear function of the admixture proportions (admixed
 //!   genotypes only);
 //! - `C γ_t`: low-rank confounders, mixed per trait;
-//! - `ε_t`: noise ([`noise`]).
+//! - `ε_t`: noise ([`noise`]); with `env_correlation = ρ` and more than one
+//!   trait, `√ρ u + √(1 − ρ) e_t` with `u` an unmeasured environment, one
+//!   draw per individual shared by every trait, so every two traits' noise
+//!   has correlation ρ. It does not depend on the genotypes (unlike ancestry)
+//!   and no covariate carries it.
 //!
 //! That sum is each trait's liability; [`observation`] turns it into the
 //! observed trait (continuous, binary or counts). Effects in the ground truth
@@ -119,6 +123,9 @@ pub struct SimParams {
     pub num_hidden_factors: usize,
     pub num_null_covariates: usize,
     pub noise: NoiseModel,
+    /// Correlation of the noise between every two traits through an
+    /// unmeasured environment they share, in [0, 1].
+    pub env_correlation: f64,
     /// How each trait is observed from its liability.
     pub trait_type: TraitType,
     /// Variance QTLs, for [`NoiseModel::VarianceQtl`]: one null variant in
@@ -142,6 +149,7 @@ impl Default for SimParams {
             num_hidden_factors: 5,
             num_null_covariates: 0,
             noise: NoiseModel::Gaussian,
+            env_correlation: 0.0,
             trait_type: TraitType::Continuous,
             num_vqtl: 3,
             vqtl_effect: 0.4,
@@ -230,6 +238,7 @@ pub mod stream {
     pub const COLLIDERS: u64 = 10;
     pub const DISCOVERY: u64 = 11;
     pub const OBSERVATION: u64 = 12;
+    pub const SHARED_ENV: u64 = 13;
 }
 
 /// The random stream of `part` (one of [`mod@stream`]'s) under `seed`.
@@ -360,6 +369,11 @@ pub fn simulate(source: GenotypeSource, params: &SimParams) -> Result<Simulation
         shares.iter().all(|s| (0.0..=1.0).contains(s)) && shares.iter().sum::<f64>() <= 1.0 + 1e-9,
         "the variance shares (h2, h2-polygenic, h2-mediated, pve-ancestry, pve-confounders) must be in [0, 1] and sum to at most 1"
     );
+    let rho = params.env_correlation;
+    ensure!(
+        (0.0..=1.0).contains(&rho),
+        "env-correlation must be in [0, 1], got {rho}"
+    );
     ensure!(
         params.mediation.is_none() || t == 1,
         "mediation simulates one trait; got {t}"
@@ -444,6 +458,10 @@ pub fn simulate(source: GenotypeSource, params: &SimParams) -> Result<Simulation
     let anc = ancestry.as_ref().map(|a| ancestry_effect(&a.proportions));
     let vscale = vqtl_scale(&geno.genotypes, &vqtl, params.vqtl_effect);
     let mut noise_rng = stream(seed, stream::NOISE);
+    let shared = (rho > 0.0 && t > 1).then(|| {
+        let mut rng = stream(seed, stream::SHARED_ENV);
+        sample_noise(params.noise, &vscale, &mut rng)
+    });
     let med = mediation
         .as_ref()
         .map(|m| mediated_values(&m.effects, &m.expression, n));
@@ -488,7 +506,13 @@ pub fn simulate(source: GenotypeSource, params: &SimParams) -> Result<Simulation
                     "the confounder term",
                 );
             }
-            let e = sample_noise(params.noise, &vscale, &mut noise_rng);
+            let mut e = sample_noise(params.noise, &vscale, &mut noise_rng);
+            if let Some(u) = &shared {
+                let (own, common) = ((1.0 - rho).sqrt(), rho.sqrt());
+                for (e, u) in e.iter_mut().zip(u) {
+                    *e = own * *e + common * u;
+                }
+            }
             add_term(y, &e, (1.0 - used).max(0.0), "the noise");
             g_scale
         })
@@ -709,6 +733,7 @@ mod tests {
             EffectMode::Additive,
             EffectMode::Dominant,
             EffectMode::Recessive,
+            EffectMode::Heterozygous,
         ] {
             let b = 0.7;
             let got = cut_targets(mode, b, &ind, &dosage, &liability, &obs);

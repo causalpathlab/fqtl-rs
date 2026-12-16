@@ -33,7 +33,7 @@ pub struct LdSvdArgs {
         help_heading = "RSS Eigenspace",
         help = "Max rank for per-block rSVD (default: reference panel sample size n)"
     )]
-    pub max_rank: Option<usize>,
+    pub ld_svd_rank: Option<usize>,
 
     #[command(flatten)]
     #[serde(flatten)]
@@ -54,7 +54,7 @@ pub fn run(args: &LdSvdArgs) -> Result<serde_json::Value> {
     let geno = read_genotypes(&GenotypeInputParams::from(&args.reference))?;
     let blocks = select_ld_blocks(&geno, &args.ld.to_params(args.rng.seed))?;
     let n = geno.num_individuals();
-    let max_rank = args.max_rank.unwrap_or(n);
+    let max_rank = args.ld_svd_rank.unwrap_or(n);
     // the randomized SVD of a p-variant block at rank k: about p·n·k
     let costs: Vec<f64> = blocks
         .iter()

@@ -5,6 +5,7 @@ pub mod brent;
 pub mod credible_set;
 pub mod log_weights;
 pub mod mixture;
+pub mod multi_trait;
 pub mod normal;
 pub mod pip;
 pub mod sigmoid;

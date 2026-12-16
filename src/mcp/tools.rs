@@ -1,5 +1,5 @@
-//! The tools: `commands`, `run`, `job_status`, `job_wait`, `job_cancel`,
-//! `results`, and the `cluster_*` tools for runs fanned out as tasks. Command
+//! The tools: `commands`, `job_start`, `job_status`, `job_wait`, `job_cancel`,
+//! `results`, and the `batch_*` tools for runs fanned out as tasks. Command
 //! and flag names come from clap's definition of fqtl.
 
 use super::jobs::Job;
@@ -38,13 +38,13 @@ pub fn list() -> Vec<Value> {
         "max_running": {"type": "integer", "minimum": 1, "description": "Tasks running at once \
             (local default: the cores over `threads`)"},
     });
-    let run = json!({"type": "string", "description": "The run's folder, as cluster_submit \
+    let run = json!({"type": "string", "description": "The run's folder, as batch_submit \
         returned it, or its name under `runs_dir`"});
     let runs_dir = json!({"type": "string", "description": "Where run folders are (default \
         fqtl-runs)"});
     let mut submit = json!({
         "command": {"type": "string", "description": "A command from `commands`"},
-        "flags": {"type": "object", "description": "The command's flags, as for `run`"},
+        "flags": {"type": "object", "description": "The command's flags, as for `job_start`"},
         "shards": {"type": "integer", "minimum": 2, "description": "Split a fit into this many \
             tasks (--shard i/N), then one more that merges them into `output` once they all end"},
         "tasks": {"type": "array", "items": {"type": "object"}, "description": "A grid: one task \
@@ -60,8 +60,7 @@ pub fn list() -> Vec<Value> {
         submit[k] = v.clone();
         resubmit[k] = v.clone();
     }
-    let job =
-        json!({"type": "integer", "minimum": 1, "description": "Job id, as `run` returned it"});
+    let job = json!({"type": "integer", "minimum": 1, "description": "Job id, as `job_start` returned it"});
     let read_only = json!({"readOnlyHint": true});
     vec![
         json!({
@@ -74,7 +73,7 @@ pub fn list() -> Vec<Value> {
             "annotations": read_only,
         }),
         json!({
-            "name": "run",
+            "name": "job_start",
             "description": "Check a command's flags with fqtl's own parser, then start it as a \
                             background job; returns the job's status. Never overwrites: refuses \
                             if any `{output}.*` file exists. The job logs to `{output}.log`; \
@@ -121,7 +120,7 @@ pub fn list() -> Vec<Value> {
             "annotations": read_only,
         }),
         json!({
-            "name": "cluster_submit",
+            "name": "batch_submit",
             "description": "Fan a command out as tasks in a run folder, on Slurm (job arrays) or \
                             locally: `shards` splits a fit and merges it; `tasks` runs a grid. \
                             Every task is checked with fqtl's parser first, and no output is \
@@ -129,7 +128,7 @@ pub fn list() -> Vec<Value> {
             "inputSchema": {"type": "object", "required": ["command", "executor"], "properties": submit},
         }),
         json!({
-            "name": "cluster_status",
+            "name": "batch_status",
             "description": format!(
                 "A run's tasks by state (done, failed, running, pending, ending, lost, \
                  cancelled), the failed ones' exit and log tail, and the merge's state; every \
@@ -145,14 +144,14 @@ pub fn list() -> Vec<Value> {
             "annotations": read_only,
         }),
         json!({
-            "name": "cluster_resubmit",
+            "name": "batch_resubmit",
             "description": "Run again every task of a run that did not finish (earlier attempts \
                             are kept), optionally with more time, memory or threads. Refused while \
                             tasks are queued or running, or if their inputs changed.",
             "inputSchema": {"type": "object", "required": ["run"], "properties": resubmit},
         }),
         json!({
-            "name": "cluster_cancel",
+            "name": "batch_cancel",
             "description": "Cancel a run: its own Slurm job arrays (by id), or its local runner.",
             "inputSchema": {"type": "object", "required": ["run"], "properties": {
                 "run": run, "runs_dir": runs_dir,
@@ -170,7 +169,7 @@ pub fn call(server: &Server, name: &str, args: &Value, ctx: &Request) -> Result<
     let wait = |job: Arc<Job>, timeout| job.wait(timeout, ctx.cancelled, ctx.progress);
     match name {
         "commands" => commands(args["command"].as_str()),
-        "run" => {
+        "job_start" => {
             let job = start(server, args)?;
             Ok(if args["background"] == false {
                 wait(job, MAX_WAIT)
@@ -190,26 +189,26 @@ pub fn call(server: &Server, name: &str, args: &Value, ctx: &Request) -> Result<
             job.cancel();
             Ok(job.status())
         }
-        "cluster_submit" => {
+        "batch_submit" => {
             let keys = [&SubmitRequest::KEYS[..], &ResourceParams::KEYS[..]].concat();
-            cluster::check_keys(args, &keys, "cluster_submit")?;
+            cluster::check_keys(args, &keys, "batch_submit")?;
             cluster::submit(serde_json::from_value(args.clone())?)
         }
-        "cluster_status" => {
-            cluster::check_keys(args, &RunRef::KEYS, "cluster_status")?;
+        "batch_status" => {
+            cluster::check_keys(args, &RunRef::KEYS, "batch_status")?;
             let at: RunRef = serde_json::from_value(args.clone())?;
             match at.run {
                 Some(_) => cluster::status(&at.find()?),
                 None => cluster::list(Path::new(at.runs_dir())),
             }
         }
-        "cluster_resubmit" => {
+        "batch_resubmit" => {
             let keys = [&RunRef::KEYS[..], &ResourceParams::KEYS[..]].concat();
-            cluster::check_keys(args, &keys, "cluster_resubmit")?;
+            cluster::check_keys(args, &keys, "batch_resubmit")?;
             cluster::resubmit(serde_json::from_value::<ResubmitRequest>(args.clone())?)
         }
-        "cluster_cancel" => {
-            cluster::check_keys(args, &RunRef::KEYS, "cluster_cancel")?;
+        "batch_cancel" => {
+            cluster::check_keys(args, &RunRef::KEYS, "batch_cancel")?;
             cluster::cancel(&serde_json::from_value::<RunRef>(args.clone())?.find()?)
         }
         "results" => results::summarize(

@@ -29,22 +29,24 @@ existing code in line with them; new code follows them from the start.
 
 ## Command line
 
-- Subcommands are `fit-<method>[-<input>]` (`fit-natto`, `fit-susie`,
-  `fit-susie-rss`, `fit-regression`) and a single `sim`.
+- Subcommands are `fit-<method>[-<input>]` (`fit-natto`, `fit-mtnatto`, `fit-susie`,
+  `fit-mtsusie`, `fit-susie-rss`, `fit-regression`) and a single `sim`.
 - One spelling per idea across every command, with no aliases:
 
   | Idea | Flag |
   |---|---|
   | number of effects L | `-L, --num-components` |
-  | rSVD rank of an LD block | `--ld-rank` |
+  | rank of an LD block's SVD | `--ld-svd-rank` |
+  | rank used to find the LD blocks | `--block-rank` |
   | iterations / tolerance | `--num-iterations`, `--tol` |
   | learning rate | `--learning-rate` |
   | Monte Carlo draws | `--num-mc-samples` (MCMC: `--num-mcmc-samples`) |
   | device | `--device cpu\|cuda\|metal`, `--device-id` (SGVB: fit-regression) |
-  | threads | `--jobs` (every fit command; sizes the thread pool) |
+  | threads | `--threads` (every fit command; sizes the thread pool) |
   | random seed | `--seed`, only where the randomness can be seeded |
   | model / likelihood | `--model` (regression mean model), `--likelihood` (regression) |
-  | input files | no `-file` suffix: `--sumstat`, `--ld-blocks`, `--gff` |
+  | a step another command runs on its own | that command's flag with its name before it: `--impute-ridge` in a fit, `--ridge` in `impute` |
+  | input files | no `-file` suffix: `--sumstat`, `--ld-blocks`, `--genes` |
   | output prefix | `-o, --output` (required) |
 
 - Every choice is a `value_enum`; every flag has help text; every argument group
@@ -62,7 +64,7 @@ existing code in line with them; new code follows them from the start.
   `main` also creates the file, empty, before the run starts: that claims the
   prefix, so no run overwrites another's outputs (a failed run gives it back).
 - `run_key` hashes the command, version, arguments (but `output`, `shard` and
-  `jobs`) and the size and mtime of each input file; the shards of one run
+  `threads`) and the size and mtime of each input file; the shards of one run
   share it, and `merge` checks it.
 - A fit command with `--shard I/N` writes under `{out}.shard-I-of-N`, and its
   files must merge by block: every table a fine-mapping command writes is
@@ -95,10 +97,18 @@ existing code in line with them; new code follows them from the start.
       `posterior_se` is susieR's `susie_get_posterior_sd` for both methods:
       √(Σₗ [αₗⱼ(bₗⱼ² + sₗⱼ²) − (αₗⱼbₗⱼ)²]) (the effects independent a
       posteriori).
-    - fit-susie reports them per allele (susieR's `coef`); fit-susie-rss per
-      sd of the genotype.
-    - NATTO adds `theta theta_se`: the final round's unshrunk adjusted
-      contrast and its IJ se.
+    - fit-susie and fit-mtsusie report them per allele (susieR's `coef`);
+      fit-susie-rss per sd of the genotype.
+    - In fit-mtsusie and fit-mtnatto a trait's αₗⱼ is the probability that effect l is on
+      variant j and acts on that trait, and effect l has a set there only if
+      these sum to the coverage. `cs` is the same effect on every trait. It
+      adds `pip_any`: the probability that the variant acts on some trait.
+    - NATTO adds `theta theta_se`: the unshrunk contrast adjusted for the
+      selected effects other than the variant's own, and its IJ se.
+    - NATTO's history table has the first round (adjusted for the covariates
+      alone), the round that selected each effect (for the others too) and the
+      last (for all). A selected variant has nothing left to estimate in the
+      last: its own genotype is among the covariates.
   - `{out}.credible_sets.parquet`: `[trait] block cs snp_id alpha cum_alpha`,
     one row per member in decreasing α; (trait, block, cs) names a set.
     SuSiE sets are at 95% coverage and dropped when their members' smallest
@@ -107,6 +117,18 @@ existing code in line with them; new code follows them from the start.
     inactive IBSS effect (prior variance at most 1e-9) has no set and no part
     in `pip`, and a set with the same members as an earlier effect's is listed
     once, under the earlier label.
+  - `{out}.effects.parquet` (NATTO): `trait block cs snp_id trait_prob mode
+    w_0_12 w_01_2 w_1_02 effect_1 effect_1_se effect_2 effect_2_se`, one row
+    per selected effect and fitted trait, at the effect's top variant.
+    - `trait_prob` = Σⱼ αₗⱼγₗⱼₜ / Σⱼ αₗⱼ, the probability that the effect acts
+      on the trait, given that it is there; 1 in fit-natto. An effect below the
+      coverage on a trait has no set there, only this row.
+    - `w_*` are the posterior weights of the splits 0 | 1, 2 copies,
+      0, 1 | 2 and 1 | 0, 2, over all the traits of the fit, and `mode` is the
+      heaviest (`0|12`, `01|2`, `1|02`).
+    - `effect_1` and `effect_2` are the trait's change with one and with two
+      copies of A1 against none, with their IJ se; NaN where too few
+      individuals carry them.
 - Other tables are `{out}.<what>.parquet`. The variant column is always
   `snp_id`.
 - Simulations write `{out}.ground_truth.tsv.gz`, `{out}.pheno.tsv.gz` and

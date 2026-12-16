@@ -1,7 +1,9 @@
 //! Sum of single effects (SuSiE) fine-mapping.
 //!
 //! - `ibss`: coordinate-ascent SuSiE (IBSS), as susieR's `susie()`.
-//! - `individual`: fit-susie's block fit: susieR's covariate recipe, then `ibss`.
+//! - `individual`: fit-susie's and fit-mtsusie's block fits: susieR's covariate
+//!   recipe, then `ibss` or `multi_trait`.
+//! - `multi_trait`: multi-trait SuSiE, effects shared by subsets of the traits.
 //! - `rss`: IBSS fit on summary statistics, in the LD eigen-space, and the
 //!   block runner every RSS fitter (IBSS, MCMC) shares.
 //! - `mcmc`: MCMC fit on summary statistics (`mcmc::gibbs`: SuSiE's Gibbs
@@ -9,6 +11,7 @@
 pub mod ibss;
 pub mod individual;
 pub mod mcmc;
+pub mod multi_trait;
 pub mod rss;
 
 pub use mcmc::{McmcFitParams, McmcSampler};
@@ -37,8 +40,8 @@ pub const SUSIE_PRIOR_TOL: f64 = 1e-9;
 /// left out, and so is a set whose members' smallest absolute correlation in
 /// `x` (the genotypes of the fitted variants) is below [`SUSIE_MIN_PURITY`].
 /// Purity is over at most 100 members, the largest α first (susieR samples
-/// 100 at random). An effect with non-finite weights (a failed fit) gets no
-/// set.
+/// 100 at random). An effect with non-finite weights (a failed fit), or
+/// whose weights sum to less than the coverage (likely absent), gets no set.
 pub(crate) fn susie_credible_sets(
     alpha: &[Vec<f32>],
     active: Option<&[bool]>,
@@ -60,6 +63,9 @@ pub(crate) fn susie_credible_sets(
             if cum >= f64::from(SUSIE_COVERAGE) {
                 break;
             }
+        }
+        if cum < f64::from(SUSIE_COVERAGE) {
+            continue;
         }
         // susieR compares the members in variable order
         let mut key = cs.clone();

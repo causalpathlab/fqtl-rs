@@ -7,7 +7,7 @@ use common::Client;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
-/// A `run` that is still going seconds later.
+/// A `job_start` that is still going seconds later.
 fn slow(out: &str) -> Value {
     let mut flags = common::slow_flags();
     flags["output"] = out.into();
@@ -42,7 +42,7 @@ fn simulate_fit_and_read_results_over_mcp() {
 
     // a run the caller waits for
     let sim = client.tool(
-        "run",
+        "job_start",
         json!({"command": "sim", "background": false,
         "flags": {"output": p("sim"), "num-individuals": 600, "seed": 3}}),
     );
@@ -55,7 +55,7 @@ fn simulate_fit_and_read_results_over_mcp() {
 
     // a background run, then a wait
     let fit = client.tool(
-        "run",
+        "job_start",
         json!({"command": "fit-natto", "flags": {
         "bed-prefix": p("sim"), "pheno": p("sim.pheno.tsv.gz"), "covar": p("sim.covar.tsv.gz"),
         // the protocol, not NATTO, is under test: forward rounds only
@@ -81,7 +81,7 @@ fn simulate_fit_and_read_results_over_mcp() {
 
     // the same output again is refused
     let again = client.tool_error(
-        "run",
+        "job_start",
         json!({"command": "sim", "flags": {"output": p("sim")}}),
     );
     assert!(again.contains("never overwritten"), "{again}");
@@ -114,14 +114,14 @@ fn a_cancelled_job_is_stopped_and_the_server_ends_running_jobs() {
     let p = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
     let (server, mut client) = Client::spawn(common::fqtl());
     client.request("initialize", json!({"protocolVersion": "2025-06-18"}));
-    let job = client.tool("run", slow(&p("a")));
+    let job = client.tool("job_start", slow(&p("a")));
     let cancelled = client.tool("job_cancel", json!({"job": job["job"]}));
     assert!(["cancelling", "cancelled"].contains(&cancelled["state"].as_str().unwrap()));
     let done = client.tool("job_wait", json!({"job": job["job"], "timeout_secs": 10}));
     assert_eq!(done["state"], "cancelled", "{done}");
 
     // a job still running when the server ends is stopped with it
-    let job = client.tool("run", slow(&p("b")));
+    let job = client.tool("job_start", slow(&p("b")));
     let pid = &job["pid"];
     assert!(alive(pid));
     client.close(server);
@@ -137,7 +137,7 @@ fn a_killed_server_takes_its_jobs_with_it() {
     let out = dir.path().join("a").to_str().unwrap().to_owned();
     let (mut server, mut client) = Client::spawn(common::fqtl());
     client.request("initialize", json!({"protocolVersion": "2025-06-18"}));
-    let job = client.tool("run", slow(&out));
+    let job = client.tool("job_start", slow(&out));
     let pid = &job["pid"];
     server.kill().unwrap(); // SIGKILL: no shutdown code runs
     server.wait().unwrap();

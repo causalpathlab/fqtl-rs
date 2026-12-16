@@ -66,15 +66,15 @@ pub struct FitSusieRssArgs {
         help_heading = "RSS Eigenspace",
         help = "Max rank for per-block rSVD (default: reference panel sample size n)"
     )]
-    pub max_rank: Option<usize>,
+    pub ld_svd_rank: Option<usize>,
 
     #[arg(
         long,
         value_parser = positive::<f64>(),
         help_heading = "RSS Eigenspace",
-        help = "SVD regularization lambda (default: 0.1 / max_rank)"
+        help = "SVD regularization lambda (default: 0.1 / the --ld-svd-rank)"
     )]
-    pub lambda: Option<f64>,
+    pub ld_lambda: Option<f64>,
 
     #[arg(
         long,
@@ -82,7 +82,7 @@ pub struct FitSusieRssArgs {
         help = "LD eigen bases from `fqtl ld-svd`, used instead of an SVD per block",
         long_help = "LD eigen bases written by `fqtl ld-svd` ({output}.ld_svd.safetensors).\n\
                      They are used instead of computing each block's randomized SVD.\n\
-                     They must be of the same reference individuals, LD blocks and --max-rank.\n\
+                     They must be of the same reference individuals, LD blocks and --ld-svd-rank.\n\
                      A trait missing some of a block's z-scores gets its own SVD of its variants."
     )]
     pub ld_svd: Option<Box<str>>,
@@ -179,7 +179,7 @@ impl FitSusieRssArgs {
             sumstat: self.sumstat.clone(),
             reference: (&self.reference).into(),
             ld_blocks: self.ld.to_params(self.rng.seed),
-            max_rank: self.max_rank,
+            max_rank: self.ld_svd_rank,
             pve_adjust: !self.no_pve_adjust,
             ld_svd: self.ld_svd.clone(),
         }
@@ -189,16 +189,16 @@ impl FitSusieRssArgs {
 /// Fit and write the outputs; returns the run summary for the parameters file.
 pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
     args.run.init()?;
-    let num_jobs = args.run.num_jobs();
+    let num_jobs = args.run.num_threads();
     let run = RssRunParams {
         num_components: args.model.num_components,
-        lambda: args.lambda,
+        lambda: args.ld_lambda,
         ldsc_intercept: args.ldsc_intercept,
         prior_var: args.model.prior_var,
         seed: args.rng.seed,
         num_jobs,
     };
-    info!("Algorithm: {:?}, jobs: {}", args.algorithm, run.num_jobs);
+    info!("Algorithm: {:?}, threads: {}", args.algorithm, run.num_jobs);
 
     let mut input = read_sumstat_input(&args.input_params())?;
     let skipped = assign_traits_to_blocks(args, &mut input)?;

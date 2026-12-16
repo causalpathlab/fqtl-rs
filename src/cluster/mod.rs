@@ -139,7 +139,7 @@ pub fn check_keys(value: &Value, known: &[&str], what: &str) -> Result<()> {
     Ok(())
 }
 
-/// A `cluster_submit` call.
+/// A `batch_submit` call.
 #[derive(Deserialize)]
 pub struct SubmitRequest {
     pub command: String,
@@ -599,7 +599,7 @@ impl RunRef {
     }
 }
 
-/// A `cluster_resubmit` call: the run, and what to change in its resources.
+/// A `batch_resubmit` call: the run, and what to change in its resources.
 #[derive(Deserialize)]
 pub struct ResubmitRequest {
     #[serde(flatten)]

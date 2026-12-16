@@ -4,24 +4,22 @@
 //! genotypes, then `susie()` runs at its defaults
 //! ([`fqtl_rs::susie::individual`]).
 
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use clap::Args;
-use log::{info, warn};
+use log::info;
 use nalgebra::DMatrix;
 use serde::Serialize;
 
 use fqtl_rs::finemap::blocks::fit_blocks_with;
 use fqtl_rs::finemap::output::{report_top_hits, write_fine_mapping};
 use fqtl_rs::finemap::result::{BlockFitResult, BlockTraitFit};
-use fqtl_rs::io::genotype::filter_individuals;
-use fqtl_rs::io::plink::{read_genotypes, GenotypeInputParams};
 use fqtl_rs::summary_stats::ld_block::{select_ld_blocks, LdBlock};
 use fqtl_rs::susie::ibss::IbssParams;
-use fqtl_rs::susie::individual::{block_marginal_z, fit_block_susie, unusable_traits};
+use fqtl_rs::susie::individual::{block_marginal_z, fit_block_susie};
 
 use super::common::{
-    at_least, block_costs, non_negative, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs,
-    MissingCallArgs, PhenotypeArgs, RunArgs, SeedArgs, ShardArgs, SusieModelArgs,
+    block_costs, skipped_json, GeneArgs, GenotypeArgs, IbssArgs, LdBlockArgs, MissingCallArgs,
+    PhenotypeArgs, RunArgs, SeedArgs, ShardArgs, SusieData, SusieModelArgs,
 };
 
 #[derive(Args, Debug, Clone, Serialize)]
@@ -52,23 +50,9 @@ pub struct FitSusieArgs {
     #[serde(flatten)]
     pub model: SusieModelArgs,
 
-    #[arg(
-        value_parser = at_least(1),
-        long,
-        default_value_t = 100,
-        help_heading = "Algorithm",
-        help = "Max IBSS sweeps"
-    )]
-    pub num_iterations: usize,
-
-    #[arg(
-        long,
-        value_parser = non_negative::<f64>(),
-        default_value_t = 1e-3,
-        help_heading = "Algorithm",
-        help = "ELBO convergence tolerance"
-    )]
-    pub tol: f64,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub ibss: IbssArgs,
 
     #[command(flatten)]
     #[serde(flatten)]
@@ -88,30 +72,12 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
     args.run.init()?;
 
     // ── data ────────────────────────────────────────────────────────────
-    // missing calls stay missing (unless --impute-missing): each block fills
-    // them with the variant's mean
-    let mut geno = read_genotypes(&GenotypeInputParams {
-        fill_missing_by_mean: false,
-        ..GenotypeInputParams::from(&args.genotypes)
-    })?;
-    let pheno = args
-        .phenotype
-        .read(&geno, args.genotypes.chromosome.as_deref())?;
-    filter_individuals(&mut geno, &pheno.keep);
-    let n = geno.num_individuals();
-    ensure!(n > 2, "fit-susie: only {n} individuals with complete data");
-    info!(
-        "fit-susie: {} individuals, {} variants, {} traits, {} covariates",
-        n,
-        geno.num_snps(),
-        pheno.names.len(),
-        pheno.w.ncols()
-    );
-    let names = &pheno.names;
-    let mut skipped = unusable_traits(&pheno.y, &pheno.w);
-    for (t, why) in &skipped {
-        warn!("trait {}: {why}; not fitted", names[*t]);
-    }
+    let SusieData {
+        mut geno,
+        pheno,
+        mut skipped,
+    } = SusieData::read("fit-susie", &args.genotypes, &args.phenotype)?;
+    let (n, names) = (geno.num_individuals(), &pheno.names);
     let blocks = select_ld_blocks(&geno, &args.ld.to_params(args.rng.seed))?;
     info!("Using {} LD blocks", blocks.len());
     let mut assigned =
@@ -139,16 +105,16 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
     // ── fit ─────────────────────────────────────────────────────────────
     let mut params = IbssParams {
         num_components: args.model.num_components,
-        max_iter: args.num_iterations,
-        tol: args.tol,
+        max_iter: args.ibss.num_iterations,
+        tol: args.ibss.tol,
         ..IbssParams::default()
     };
     if let Some(v) = args.model.prior_var {
         params.prior_variance = v.into();
     }
-    let num_jobs = args.run.num_jobs();
+    let num_jobs = args.run.num_threads();
     info!(
-        "IBSS: L={}, prior_var={}, jobs: {}",
+        "IBSS: L={}, prior_var={}, threads: {}",
         params.num_components, params.prior_variance, num_jobs
     );
     // the block's dosages (missing calls NaN) and its traits
