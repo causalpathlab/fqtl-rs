@@ -188,3 +188,24 @@ fn full_sharing_is_unchanged() {
     assert_eq!(got, want);
     assert_eq!(next, 3276511763784250893);
 }
+
+/// However small `q`, a subset is drawn at once: then one trait, any of them
+/// alike.
+#[test]
+fn a_subset_of_rarely_affected_traits_is_drawn_directly() {
+    let mut rng = StdRng::seed_from_u64(5);
+    let (t, reps) = (4, 8000);
+    let mut count = vec![0; t];
+    for _ in 0..reps {
+        let traits = share_subset(t, 1e-12, &mut rng);
+        assert_eq!(traits.len(), 1);
+        count[traits[0]] += 1;
+    }
+    let (want, sd) = (2000.0, (8000.0f64 * 0.25 * 0.75).sqrt());
+    assert!(
+        count
+            .iter()
+            .all(|&c| (f64::from(c) - want).abs() < 4.0 * sd),
+        "{count:?}"
+    );
+}

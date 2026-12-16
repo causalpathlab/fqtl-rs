@@ -159,7 +159,7 @@ fn each_effect_is_reported_on_every_trait() {
     assert_eq!(
         names.join(" "),
         "trait block cs snp_id trait_prob mode w_0_12 w_01_2 w_1_02 \
-         effect_1 effect_1_se effect_2 effect_2_se"
+         effect_1 effect_1_se effect_2v1 effect_2v1_se effect_2 effect_2_se"
     );
     let (traits, snps) = (strings(&effects, "trait"), strings(&effects, "snp_id"));
     let (I32(block), I32(cs)) = (column(&effects, "block"), column(&effects, "cs")) else {
@@ -185,7 +185,11 @@ fn each_effect_is_reported_on_every_trait() {
                 .sum();
             assert!((total - 1.0).abs() < 1e-5);
             assert_eq!(&*mode[r] == "1|02", j == ONE_COPY_ONLY, "{}", mode[r]);
-            for (copies, want) in [("effect_1", want[0]), ("effect_2", want[1])] {
+            for (copies, want) in [
+                ("effect_1", want[0]),
+                ("effect_2v1", want[1] - want[0]),
+                ("effect_2", want[1]),
+            ] {
                 let (b, se) = (of(copies, r), of(&format!("{copies}_se"), r));
                 let want = if on { want } else { 0.0 };
                 assert!(

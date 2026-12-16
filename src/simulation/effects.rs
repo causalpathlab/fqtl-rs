@@ -195,14 +195,17 @@ pub fn sample_sites(
     Ok(sites)
 }
 
-/// Each of `t` traits with probability `q`, redrawn until at least one.
+/// Each of `t` traits with probability `q` in (0, 1), given that at least one
+/// is: the first from its distribution, `P(k) = (1 - q)^k q / (1 - (1 - q)^t)`,
+/// and each after it with probability `q`.
 fn share_subset(t: usize, q: f64, rng: &mut StdRng) -> Vec<usize> {
-    loop {
-        let traits: Vec<usize> = (0..t).filter(|_| rng.random_bool(q)).collect();
-        if !traits.is_empty() {
-            return traits;
-        }
-    }
+    let log_none = (-q).ln_1p();
+    let any = -(t as f64 * log_none).exp_m1();
+    let first = (-rng.random::<f64>() * any).ln_1p() / log_none;
+    let first = (first as usize).min(t - 1);
+    let mut traits = vec![first];
+    traits.extend((first + 1..t).filter(|_| rng.random_bool(q)));
+    traits
 }
 
 /// Raw effect sizes, sites × traits (0 where a site does not act on a trait).

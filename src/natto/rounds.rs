@@ -43,6 +43,7 @@ use super::abf::{aggregate, Aggregate};
 use super::expected::{Features, KernelRidge};
 use super::ipw::{estimate_aipw, estimate_overlap, z_score, Contrast, Overlap};
 use super::logistic::{crossfit_propensities, CrossFit, FoldDesigns, Folds, LogitParams};
+use super::multi_trait::joint_p_value;
 use crate::genomics::alleles::exposed;
 use crate::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
 use crate::linalg::rand::mix_seed;
@@ -787,6 +788,12 @@ fn validate(y: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<
     ensure!(
         params.cutoff.is_none_or(|c| c > 0.0),
         "cutoff must be positive"
+    );
+    // else every variant whose p-value is rounded to 0 would pass
+    ensure!(
+        (params.cutoff).is_none_or(|c| joint_p_value(std::iter::once(c)) > 0.0),
+        "cutoff {} is too high: its p-value is below the smallest number",
+        params.cutoff.unwrap_or_default()
     );
     ensure!(
         params.prior_sd_ratio > 0.0,

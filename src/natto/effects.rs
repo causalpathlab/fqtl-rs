@@ -24,9 +24,10 @@ fn mode(splits: &[f64; 3]) -> &'static str {
 /// number in its block (`cs`, as in the results) and top variant, the
 /// probability that it acts on the trait, the weight of each split of the
 /// genotypes (`w_0_12`, `w_01_2`, `w_1_02`; over all the traits of the fit)
-/// and the heaviest (`mode`), and the trait's change with one and with two
-/// copies of the variant's A1, against none (NaN where too few
-/// samples carry them).
+/// and the heaviest (`mode`), and how the trait differs between the copies of
+/// the variant's A1: one against none (`effect_1`), two against one
+/// (`effect_2v1`) and two against none (`effect_2`), NaN where too few samples
+/// have either ([`CopyEffects`](crate::natto::CopyEffects)).
 pub fn write_effects(
     path: &str,
     fits: &[TraitFit],
@@ -61,6 +62,8 @@ pub fn write_effects(
         ("w_1_02", of(|e| e.splits[2])),
         ("effect_1", of(|e| e.copies.one.0)),
         ("effect_1_se", of(|e| e.copies.one.1)),
+        ("effect_2v1", of(|e| e.copies.second.0)),
+        ("effect_2v1_se", of(|e| e.copies.second.1)),
         ("effect_2", of(|e| e.copies.two.0)),
         ("effect_2_se", of(|e| e.copies.two.1)),
     ];

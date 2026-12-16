@@ -294,26 +294,6 @@ fn an_effects_shape_is_reported() {
     }
 }
 
-/// Too few samples with two copies: their effect is unknown, not a guess.
-#[test]
-fn the_effect_of_two_copies_of_a_rare_allele_is_unknown() {
-    let mut rng = StdRng::seed_from_u64(8);
-    let n = 600;
-    let g = DMatrix::from_fn(n, 10, |_, _| {
-        let allele = |r: &mut StdRng| f64::from(u8::from(r.random::<f64>() < 0.06));
-        allele(&mut rng) + allele(&mut rng)
-    });
-    let y = DMatrix::from_fn(n, 1, |i, _| {
-        let e: f64 = StandardNormal.sample(&mut rng);
-        e + 1.2 * g[(i, 4)]
-    });
-    let r = fit(&y, &g, &DMatrix::zeros(n, 0));
-    assert_eq!(r.credible_sets[0][0], 4);
-    let c = r.shapes[0].copies[0];
-    assert!(c.two.0.is_nan() && c.two.1.is_nan(), "{c:?}");
-    assert!((c.one.0 - 1.2).abs() < 4.0 * c.one.1, "{c:?}");
-}
-
 /// No sample with one copy, as of inbred lines: the effect of two copies is
 /// the second cut's, and that of one copy unknown.
 #[test]
@@ -385,5 +365,60 @@ fn every_block_is_fitted_as_if_alone() {
         for (a, b) in got.last.iter().zip(&want.last) {
             assert_eq!(a.z_wald, b.z_wald);
         }
+    }
+}
+
+/// The effects of copies do not depend on which allele is counted: with the
+/// other one, the step from none to one copy is the step from two to one.
+#[test]
+fn the_effects_of_copies_follow_either_allele() {
+    let mut rng = StdRng::seed_from_u64(8);
+    let n = 600;
+    // too few samples with two copies of the first allele, whose effect is then
+    // unknown, not a guess; enough of the second
+    for (freq, size) in [(0.06, 1.2), (0.4, 0.6)] {
+        let g = DMatrix::from_fn(n, 10, |_, _| {
+            let allele = |r: &mut StdRng| f64::from(u8::from(r.random::<f64>() < freq));
+            allele(&mut rng) + allele(&mut rng)
+        });
+        let y = DMatrix::from_fn(n, 1, |i, _| {
+            let e: f64 = StandardNormal.sample(&mut rng);
+            e + size * g[(i, 4)]
+        });
+        let w = DMatrix::zeros(n, 0);
+        let copies = |g: &DMatrix<f64>| {
+            let r = fit(&y, g, &w);
+            assert_eq!(r.credible_sets[0][0], 4);
+            r.shapes[0].copies[0]
+        };
+        let (a, b) = (copies(&g), copies(&g.map(|v| 2.0 - v)));
+        let opposite = |a: (f64, f64), b: (f64, f64)| {
+            (a.0.is_nan() && b.0.is_nan() && a.1.is_nan() && b.1.is_nan())
+                || ((a.0 + b.0).abs() < 1e-3 * a.1 && (a.1 / b.1 - 1.0).abs() < 1e-3)
+        };
+        assert!(opposite(a.one, b.second), "{a:?} {b:?}");
+        assert!(opposite(a.second, b.one), "{a:?} {b:?}");
+        assert!(opposite(a.two, b.two), "{a:?} {b:?}");
+        // and each is the effect simulated
+        assert!((a.one.0 - size).abs() < 4.0 * a.one.1, "{a:?}");
+        assert!((b.second.0 + size).abs() < 4.0 * b.second.1, "{b:?}");
+        assert_eq!(a.two.0.is_nan(), freq < 0.1, "{a:?}");
+    }
+}
+
+/// A cutoff so high that its p-value is rounded to 0 could not be held to.
+#[test]
+fn a_cutoff_without_a_p_value_is_refused() {
+    let (y, g, w) = data((200, 4, 1), &[], 3);
+    let fit = |cutoff| {
+        let params = NattoParams {
+            cutoff: Some(cutoff),
+            ..NattoParams::default()
+        };
+        NattoTraits::new(&y, &w, &params)?.fit_together(&g, 0.5)
+    };
+    assert!(fit(30.0).is_ok());
+    for cutoff in [50.0, f64::INFINITY] {
+        assert!(fit(cutoff).unwrap_err().to_string().contains("too high"));
     }
 }

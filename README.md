@@ -89,7 +89,8 @@ leave-one-out PCs.
   (95% CI 4.6–6.6%), and at n = 200 with 1000 variants in 5.7% of 1000 (4.3–7.1%).
   `{out}.effects.parquet` describes each selected effect: the weight of each way to split the
   genotypes (0 against 1 and 2 copies, 0 and 1 against 2, 1 against 0 and 2) and the heaviest
-  (`mode`: `0|12`, `01|2` or `1|02`), and the change with one and with two copies
+  (`mode`: `0|12`, `01|2` or `1|02`), and how the trait differs between none, one
+  and two copies
 - **`fit-mtnatto`**: multi-trait NATTO: all the traits of `--pheno` are fitted together, with
   `fit-natto`'s settings; one trait gives `fit-natto`'s results. Each effect is on one variant and
   acts on a subset of the traits, or is absent (prior probability 1/2 for each trait, and for

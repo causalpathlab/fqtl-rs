@@ -437,6 +437,9 @@ fn correlated_traits_inflate_the_joint_test() {
         );
     }
     assert_eq!(joint_test_inflation(1, 0.9, cutoff), 1.0);
+    // at strict cutoffs too, where 1 - level rounds to 1
+    let strict = [5.0, 8.0, 9.0, 20.0].map(|cutoff| joint_test_inflation(5, 0.5, cutoff));
+    assert!(strict.is_sorted() && strict[3].is_finite(), "{strict:?}");
     assert!((joint_test_inflation(20, 1e-9, cutoff) - 1.0).abs() < 1e-3);
     // copies of one trait: its z beyond sqrt(q / m)
     let copies = joint_test_inflation(4, 1.0, cutoff);
@@ -488,4 +491,41 @@ fn a_round_is_fitted_once() {
     assert_eq!(fit.rounds.len(), rounds);
     let round = fit.given(effects.iter());
     assert!(Rc::ptr_eq(&round, &fit.given(effects.iter().rev())));
+}
+
+/// An effect no variant can stand for given the others, here as the other's
+/// missing calls leave too few samples, does not stay on what it was before
+/// them: settled effects all pass given the others.
+#[test]
+fn an_effect_that_cannot_be_tested_given_the_others_is_not_kept() {
+    let n = 600;
+    let mut rng = StdRng::seed_from_u64(17);
+    let (rare, other) = (0, 1);
+    let mut g = DMatrix::from_fn(n, 2, |_, j| {
+        let f = if j == rare { 0.04 } else { 0.5 };
+        f64::from(u8::from(rng.random::<f64>() < f) + u8::from(rng.random::<f64>() < f))
+    });
+    let y = DMatrix::from_fn(n, 1, |i, _| {
+        let e: f64 = StandardNormal.sample(&mut rng);
+        e + 2.0 * g[(i, rare)] + 1.2 * g[(i, other)]
+    });
+    for i in 100..n {
+        g[(i, other)] = f64::NAN;
+    }
+    let mut params = MtNattoParams::default();
+    params.natto.backfit_sweeps = 5;
+    let traits = NattoTraits::new(&y, &DMatrix::zeros(n, 0), &params.natto).unwrap();
+    let o = Owned::new(&traits, &g);
+    let mut fit = o.fit(&params);
+    let with = |k| [effect(&o.shared, k)];
+    let untestable = fit.given(with(other).iter());
+    assert!(fit.select(&untestable).is_none());
+    let testable = fit.given(with(rare).iter());
+    assert!(fit.passes(&fit.select(&testable).unwrap()));
+
+    let mut effects = vec![effect(&o.shared, rare), effect(&o.shared, other)];
+    fit.keep_passing(&mut effects);
+    assert_eq!(effects.len(), 1);
+    let out = fit.run();
+    assert!(!out.settled || out.alpha.len() == 1, "{}", out.alpha.len());
 }

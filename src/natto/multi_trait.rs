@@ -120,15 +120,18 @@ pub struct MtNattoResult {
     pub settled: bool,
 }
 
-/// What one and two copies of an effect's variant do to a trait, given the
-/// other effects.
+/// How a trait differs between the copies of an effect's variant, given the
+/// other effects: effects and their se, NaN where too few samples have either
+/// number of copies. Counting the other allele swaps `one` and `second`, and
+/// every sign.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyEffects {
-    /// The effect of one copy against none, and its se; of one or two where
-    /// too few samples have two, and NaN where too few have one.
+    /// One copy against none; one or two where too few samples have two.
     pub one: (f64, f64),
-    /// The effect of two copies against none, and its se; NaN where too few
-    /// samples have two.
+    /// Two copies against one; against one or none where too few samples have
+    /// none.
+    pub second: (f64, f64),
+    /// Two copies against none.
     pub two: (f64, f64),
 }
 
@@ -285,7 +288,7 @@ impl Evidence {
 
 /// The p-value of the sum of the squares of independent standard normal `z`
 /// (the NaN ones left out); NaN without any.
-fn joint_p_value(z: impl Iterator<Item = f64>) -> f64 {
+pub(super) fn joint_p_value(z: impl Iterator<Item = f64>) -> f64 {
     let (n, q) = z
         .filter(|z| !z.is_nan())
         .fold((0, 0.0), |(n, q), z| (n + 1, q + z * z));
@@ -295,9 +298,28 @@ fn joint_p_value(z: impl Iterator<Item = f64>) -> f64 {
     }
 }
 
+/// What `chi2` exceeds with probability `level > 0`, however small (its
+/// `inverse_cdf` takes `1 - level`, which rounds to 1), by bisection.
+fn upper_quantile(chi2: &ChiSquared, level: f64) -> f64 {
+    let (mut low, mut high) = (0.0, 1.0);
+    while chi2.sf(high) > level {
+        high *= 2.0;
+    }
+    // more halvings than the digits of a double
+    for _ in 0..100 {
+        let middle = 0.5 * (low + high);
+        if chi2.sf(middle) > level {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    high
+}
+
 /// How often the joint test of `m` traits passes by chance when the traits are
 /// correlated given the covariates, over how often it should: at `cutoff`, on
-/// one trait's `|z|`. `r` is the root mean square of the correlations. The
+/// one trait's `|z|` and with a p-value above 0. `r` is the root mean square of the correlations. The
 /// worst case for it, one factor every trait shares equally, is taken: the sum
 /// of the squared z is then `(1 + (m - 1) r) chi2_1 + (1 - r) chi2_(m - 1)`.
 pub fn joint_test_inflation(m: usize, r: f64, cutoff: f64) -> f64 {
@@ -307,7 +329,7 @@ pub fn joint_test_inflation(m: usize, r: f64, cutoff: f64) -> f64 {
     }
     let level = joint_p_value(std::iter::once(cutoff));
     let chi2 = |df: usize| ChiSquared::new(df as f64).expect("positive");
-    let q = chi2(m).inverse_cdf(1.0 - level);
+    let q = upper_quantile(&chi2(m), level);
     let (shared, own) = (1.0 + (m - 1) as f64 * r.min(1.0), 1.0 - r.min(1.0));
     // over the shared factor's z: it passes alone beyond `end`, and before it
     // with the help of the rest (the midpoint rule)
@@ -345,13 +367,15 @@ fn together(fits: &[Vec<VariantFit>], mus: Vec<ExpectedOutcome>, trait_prior: f6
     }
 }
 
-/// The effects of one and two copies from the two cuts' contrasts. Each cut
-/// compares mixtures of genotypes: at the first, the exposed arm has two
-/// copies in a share `s` of its weight, so `theta_1 = (1 - s) one + s two`;
-/// at the second, the unexposed arm has one copy in a share `q`, so `theta_2
-/// = two - q one`. Without samples of one copy that is `theta_2 = two`, and with
-/// fewer than `min_arm` their own effect is unknown. `e`: the cuts'
-/// propensities; `g`: the dosages; `rows`: the contrasts' samples.
+/// The effects of the copies from the two cuts' contrasts. Each cut compares
+/// mixtures of genotypes: at the first, the exposed arm has two copies in a
+/// share `s` of its weight, so `theta_1 = (1 - s) one + s two`; at the second,
+/// the unexposed arm has one copy in a share `q`, so `theta_2 = two - q one`.
+/// With one cut only, the arm that mixes has mostly one copy, and the contrast
+/// stands for that. With fewer than `min_arm` samples of one copy their own
+/// effects are unknown, and without any both cuts are two copies against none.
+/// `e`: the cuts' propensities; `g`: the dosages; `rows`: the contrasts'
+/// samples.
 fn copy_effects(
     contrasts: &[Option<Contrast>],
     e: [Option<&[f64]>; 2],
@@ -360,55 +384,52 @@ fn copy_effects(
     min_arm: usize,
 ) -> CopyEffects {
     const UNKNOWN: (f64, f64) = (f64::NAN, f64::NAN);
-    let se = |psi: Vec<f64>| ij_var(&psi).sqrt();
-    let own = |c: &Contrast| (c.theta, c.ij_var().sqrt());
-    let (Some(first), Some(e1)) = (&contrasts[0], e[0]) else {
-        return CopyEffects {
-            one: UNKNOWN,
-            two: UNKNOWN,
-        };
-    };
-    let (Some(second), Some(e2)) = (&contrasts[1], e[1]) else {
-        return CopyEffects {
-            one: own(first),
-            two: UNKNOWN,
-        };
-    };
-    // (s, 1 - s) and (q, 1 - q), before dividing by their sums
-    let mut share = [[0.0; 2]; 2];
-    let mut one_copy = 0;
-    for &i in rows {
-        let (one, two) = (exposed(g[i], 0), exposed(g[i], 1));
-        one_copy += usize::from(one && !two);
-        if one {
-            share[0][usize::from(!two)] += 1.0 - e1[i];
-        }
-        if !two {
-            share[1][usize::from(!one)] += e2[i];
-        }
-    }
-    if one_copy == 0 {
-        return CopyEffects {
-            one: UNKNOWN,
-            two: own(second),
-        };
-    }
-    let [s, q] = share.map(|[a, b]| a / (a + b));
-    let d = 1.0 - s + s * q;
-    let one = |t1: f64, t2: f64| (t1 - s * t2) / d;
-    let two = |t1: f64, t2: f64| t2 + q * one(t1, t2);
-    let of = |f: &dyn Fn(f64, f64) -> f64| {
-        let psi = first.psi.iter().zip(&second.psi).map(|(&a, &b)| f(a, b));
-        (f(first.theta, second.theta), se(psi.collect()))
-    };
-    CopyEffects {
-        one: if one_copy < min_arm {
-            UNKNOWN
+    let of = |c: &Contrast| (c.theta, c.ij_var().sqrt());
+    let one_copy = (rows.iter())
+        .filter(|&&i| exposed(g[i], 0) && !exposed(g[i], 1))
+        .count();
+    let known = |effect| {
+        if one_copy >= min_arm {
+            effect
         } else {
-            of(&one)
-        },
-        two: of(&two),
-    }
+            UNKNOWN
+        }
+    };
+    let cut = |c: usize| contrasts[c].as_ref().zip(e[c]);
+    let (one, second, two) = match (cut(0), cut(1)) {
+        (None, None) => (UNKNOWN, UNKNOWN, UNKNOWN),
+        (Some((c, _)), None) => (known(of(c)), UNKNOWN, UNKNOWN),
+        (None, Some((c, _))) => (UNKNOWN, known(of(c)), UNKNOWN),
+        (Some(_), Some((c, _))) if one_copy == 0 => (UNKNOWN, UNKNOWN, of(c)),
+        (Some((c1, e1)), Some((c2, e2))) => {
+            // (s, 1 - s) and (q, 1 - q), before dividing by their sums
+            let mut share = [[0.0; 2]; 2];
+            for &i in rows {
+                let (one, two) = (exposed(g[i], 0), exposed(g[i], 1));
+                if one {
+                    share[0][usize::from(!two)] += 1.0 - e1[i];
+                }
+                if !two {
+                    share[1][usize::from(!one)] += e2[i];
+                }
+            }
+            let [s, q] = share.map(|[a, b]| a / (a + b));
+            let d = 1.0 - s + s * q;
+            // `a theta_1 + b theta_2`
+            let combine = |a: f64, b: f64| {
+                let psi: Vec<f64> = (c1.psi.iter().zip(&c2.psi))
+                    .map(|(x, y)| a * x + b * y)
+                    .collect();
+                (a * c1.theta + b * c2.theta, ij_var(&psi).sqrt())
+            };
+            (
+                known(combine(1.0 / d, -s / d)),
+                known(combine((q - 1.0) / d, 1.0 / d)),
+                combine(q / d, (1.0 - s) / d),
+            )
+        }
+    };
+    CopyEffects { one, second, two }
 }
 
 struct Fit<'a> {
@@ -461,10 +482,14 @@ impl<'a> Fit<'a> {
         }
     }
 
-    /// Keep the effects that pass given the others, and look for new ones.
-    fn sweep(&mut self, effects: &mut Vec<MtEffect>) {
+    /// Keep the effects that pass given the others, and look for new ones;
+    /// whether neither changed the variants selected.
+    fn sweep(&mut self, effects: &mut Vec<MtEffect>) -> bool {
+        let before = tops(effects.iter());
         self.keep_passing(effects);
+        let kept = tops(effects.iter()) == before;
         self.add(effects);
+        kept && effects.len() == before.len()
     }
 
     /// Select each effect again given the others, and drop the weakest, until
@@ -473,8 +498,10 @@ impl<'a> Fit<'a> {
         loop {
             for l in 0..effects.len() {
                 let round = self.given(all_but(effects, l));
-                if let Some(e) = self.select(&round) {
-                    effects[l] = e;
+                match self.select(&round) {
+                    Some(e) => effects[l] = e,
+                    // nothing can stand for it given the others
+                    None => effects[l].p_value = f64::INFINITY,
                 }
             }
             let weakest = (0..effects.len())
@@ -578,9 +605,7 @@ impl<'a> Fit<'a> {
         let mut settled = effects.is_empty();
         while !settled && sweeps < self.shared.confounders.params.backfit_sweeps {
             sweeps += 1;
-            let before = tops(effects.iter());
-            self.sweep(&mut effects);
-            settled = tops(effects.iter()) == before;
+            settled = self.sweep(&mut effects);
         }
         let mut out = MtNattoResult {
             last: self.given(effects.iter()).stats.clone(),
