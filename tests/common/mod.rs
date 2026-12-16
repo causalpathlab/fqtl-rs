@@ -1,19 +1,12 @@
 //! An MCP client for the integration tests: `fqtl mcp` on a pipe.
 
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 /// The fqtl binary under test.
 pub fn fqtl() -> Command {
     Command::new(env!("CARGO_BIN_EXE_fqtl"))
-}
-
-/// `sim` flags for a command still going seconds later (a long
-/// Wright–Fisher simulation).
-pub fn slow_flags() -> Value {
-    json!({"genotypes": "wright-fisher", "num-individuals": 2000, "num-snps": 200000,
-           "ne": 2000, "num-generations": 2000})
 }
 
 pub struct Client {
@@ -79,9 +72,13 @@ impl Client {
             .to_owned()
     }
 
-    /// End the server by closing its stdin; it must exit cleanly.
-    pub fn close(self, mut server: Child) {
+    /// End the server by closing its stdin; it must exit cleanly, with nothing
+    /// more to say.
+    pub fn close(mut self, mut server: Child) {
         drop(self.stdin);
+        let mut rest = String::new();
+        self.stdout.read_to_string(&mut rest).unwrap();
+        assert!(rest.trim().is_empty(), "after the last reply: {rest}");
         assert!(server.wait().unwrap().success());
     }
 }
