@@ -304,3 +304,44 @@ fn loco_expression_pcs_leave_each_chromosomes_genes_out() {
     let err = String::from_utf8_lossy(&bare.stderr).into_owned();
     assert!(!bare.status.success() && err.contains("--genes"), "{err}");
 }
+
+/// PCs come from the variants that are not fitted: fitted ones are known by
+/// where they are, whatever their names.
+#[test]
+fn pc_bed_leaves_out_the_fitted_variants_by_position() {
+    // genotypes of `n` individuals at (chromosome, position, name)
+    let geno = |variants: &[(&str, u64, &str)]| GenotypeMatrix {
+        genotypes: DMatrix::from_fn(30, variants.len(), |i, j| {
+            // the same genotypes at the same place, whatever the name
+            let (chr, pos, _) = variants[j];
+            let k = chr.parse::<usize>().unwrap() * 31 + pos as usize;
+            ((i * k + i * i) % 7 % 3) as f32
+        }),
+        individual_ids: (0..30).map(|i| format!("id{i}").into()).collect(),
+        snp_ids: variants.iter().map(|v| v.2.into()).collect(),
+        chromosomes: variants.iter().map(|v| v.0.into()).collect(),
+        positions: variants.iter().map(|v| v.1).collect(),
+        allele1: vec!["A".into(); variants.len()],
+        allele2: vec!["G".into(); variants.len()],
+    };
+    let fitted = geno(&[("1", 10, "rs1"), ("1", 20, "rs2"), ("1", 30, ".")]);
+    let others = [
+        ("1", 95, "."),
+        ("2", 10, "rs1"),
+        ("2", 20, "rs2"),
+        ("2", 35, "."),
+        ("3", 45, "."),
+        ("3", 55, "x"),
+    ];
+    let want = fqtl_rs::natto::compute_ancestry_pcs(&geno(&others), &fitted, 2).unwrap();
+    // the fitted ones too, under other names
+    let mut all = vec![("1", 10, "1:10:A:G"), ("1", 20, "1:20:A:G"), ("1", 30, "x")];
+    all.extend(others);
+    let got = fqtl_rs::natto::compute_ancestry_pcs(&geno(&all), &fitted, 2).unwrap();
+    assert_eq!(got, want);
+    // and under their own names, at places of another assembly
+    all[0] = ("1", 1010, "rs1");
+    all[1] = ("1", 1020, "rs2");
+    let got = fqtl_rs::natto::compute_ancestry_pcs(&geno(&all), &fitted, 2).unwrap();
+    assert_eq!(got, want);
+}

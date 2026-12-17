@@ -6,6 +6,7 @@
 //! partly reveal each variant's own genotype in its propensity model (Lemma 1,
 //! positivity) and absorb the causal signal.
 
+use crate::genomics::coordinates::canonical_chr;
 use crate::io::genotype::GenotypeMatrix;
 use crate::linalg::traits::{MatOps, RandomizedAlgs};
 use anyhow::{ensure, Context, Result};
@@ -58,7 +59,8 @@ pub fn compute_genotype_pcs(g: &DMatrix<f64>, k: usize) -> Result<DMatrix<f64>> 
 /// Top `k` PCs of the genome-wide genotypes `gw`, for the individuals of
 /// `geno` in its order. Variants of `geno` (those being fine-mapped) are
 /// dropped from `gw`, since a PC built from them would reveal each one's own
-/// genotype.
+/// genotype: those at the place of one, whatever its name in `gw`, and those
+/// of its name on its chromosome, whatever the assembly `gw` is in.
 pub fn compute_ancestry_pcs(
     gw: &GenotypeMatrix,
     geno: &GenotypeMatrix,
@@ -70,9 +72,22 @@ pub fn compute_ancestry_pcs(
         .enumerate()
         .map(|(i, id)| (id.as_ref(), i))
         .collect();
-    let tested: FxHashSet<&str> = geno.snp_ids.iter().map(|s| s.as_ref()).collect();
+    let mut places: FxHashSet<(&str, u64)> = FxHashSet::default();
+    let mut names: FxHashSet<(&str, &str)> = FxHashSet::default();
+    for j in 0..geno.num_snps() {
+        let chr = canonical_chr(&geno.chromosomes[j]);
+        places.insert((chr, geno.positions[j]));
+        // `.` is PLINK's word for no name
+        if geno.snp_ids[j].as_ref() != "." {
+            names.insert((chr, geno.snp_ids[j].as_ref()));
+        }
+    }
     let cols: Vec<usize> = (0..gw.num_snps())
-        .filter(|&j| !tested.contains(gw.snp_ids[j].as_ref()))
+        .filter(|&j| {
+            let chr = canonical_chr(&gw.chromosomes[j]);
+            !places.contains(&(chr, gw.positions[j]))
+                && !names.contains(&(chr, gw.snp_ids[j].as_ref()))
+        })
         .collect();
     if cols.len() < gw.num_snps() {
         info!(
