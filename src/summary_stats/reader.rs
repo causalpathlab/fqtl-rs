@@ -57,12 +57,14 @@ const LEGACY_COLS: SumstatColumns = SumstatColumns {
     z: 8,
 };
 
-/// Parse a header line (starting with '#') and return column indices.
-fn parse_header(header: &str) -> Option<SumstatColumns> {
-    let header = header.trim_start_matches('#');
+/// The columns a header line (starting with '#') names; an error if it lacks
+/// one that is needed, rather than a guess. `None` for a comment: a line of
+/// fewer than 3 columns, or starting with '##'.
+fn parse_header(line: &str) -> Result<Option<SumstatColumns>> {
+    let header = line.trim_start_matches('#');
     let cols: Vec<&str> = header.split('\t').collect();
-    if cols.len() < 3 {
-        return None;
+    if cols.len() < 3 || line.starts_with("##") {
+        return Ok(None);
     }
 
     let find = |names: &[&str]| -> Option<usize> {
@@ -72,11 +74,20 @@ fn parse_header(header: &str) -> Option<SumstatColumns> {
         })
     };
 
-    let chr = find(&["chr", "chrom", "chromosome"])?;
-    let end = find(&["end", "pos", "position", "bp"])?;
-    let z = find(&["z", "zscore", "z_score", "z_stat"])?;
+    let need = |what: &str, names: &[&str]| -> Result<usize> {
+        find(names).with_context(|| {
+            format!(
+                "no {what} column (named {}) among: {}",
+                names.join(", "),
+                cols.join(", ")
+            )
+        })
+    };
+    let chr = need("chromosome", &["chr", "chrom", "chromosome"])?;
+    let end = need("position", &["end", "pos", "position", "bp"])?;
+    let z = need("z-score", &["z", "zscore", "z_score", "z_stat"])?;
 
-    Some(SumstatColumns {
+    Ok(Some(SumstatColumns {
         chr,
         _start: find(&["start"]),
         end,
@@ -87,7 +98,20 @@ fn parse_header(header: &str) -> Option<SumstatColumns> {
         trait_named: find(&["trait_idx", "phenotype_idx"]).is_none() && find(&["trait"]).is_some(),
         n: find(&["n", "sample_size", "nobs"]),
         z,
-    })
+    }))
+}
+
+/// The layout of a file without a header, by its number of columns: only
+/// fqtl's own two are known.
+fn headerless_columns(num_fields: usize) -> Result<SumstatColumns> {
+    match num_fields {
+        12 => Ok(DEFAULT_COLS),
+        10 => Ok(LEGACY_COLS),
+        n => anyhow::bail!(
+            "no header, and {n} columns, so which holds the z-scores is unknown: start the file \
+             with a header line such as '#chr\tpos\tsnp_id\ta1\ta2\tn\tz'"
+        ),
+    }
 }
 
 /// Z-scores read from a summary statistics file.
@@ -136,11 +160,12 @@ pub fn read_sumstat_zscores_with_n(
         }
     }
 
-    // Build snp_id lookup
+    // Build snp_id lookup (`.` is PLINK's word for no name)
     let snp_to_idx: HashMap<&str, usize> = ref_snp_ids
         .iter()
         .enumerate()
         .map(|(i, id)| (id.as_ref(), i))
+        .filter(|(id, _)| *id != ".")
         .collect();
 
     // trait keys in order of first appearance
@@ -151,6 +176,7 @@ pub fn read_sumstat_zscores_with_n(
     let mut cols: Option<SumstatColumns> = None;
     let mut n_ambiguous: usize = 0;
     let mut n_mismatch: usize = 0;
+    let mut n_unmatched: usize = 0;
     let mut n_flipped: usize = 0;
     let mut n_matched_pos: usize = 0;
     let mut n_matched_id: usize = 0;
@@ -165,22 +191,21 @@ pub fn read_sumstat_zscores_with_n(
 
         // Parse header
         if line.starts_with('#') {
-            cols = parse_header(line);
+            if let Some(named) = parse_header(line).with_context(at)? {
+                cols = Some(named);
+            }
             continue;
         }
 
-        // Auto-detect columns from first data line if no header was parsed
-        let c = cols.get_or_insert_with(|| {
-            let fields: Vec<&str> = line.split('\t').collect();
-            // Heuristic: if field count matches new format (12 cols), use default; else legacy
-            if fields.len() >= 12 {
-                DEFAULT_COLS
-            } else {
-                LEGACY_COLS
-            }
-        });
-
         let fields: Vec<&str> = line.split('\t').collect();
+        let c = match &cols {
+            Some(c) => c,
+            None => {
+                let known = headerless_columns(fields.len()).with_context(at)?;
+                warn!("{path}: no header; columns taken as in fqtl's own summary statistics");
+                cols.insert(known)
+            }
+        };
         let min_fields = [c.chr, c.end, c.z]
             .into_iter()
             .chain(c.snp_id)
@@ -248,6 +273,7 @@ pub fn read_sumstat_zscores_with_n(
         };
 
         let Some(snp_idx) = ref_idx else {
+            n_unmatched += 1;
             continue;
         };
 
@@ -278,6 +304,12 @@ pub fn read_sumstat_zscores_with_n(
         sample_sizes.push(n);
     }
 
+    anyhow::ensure!(
+        !records.is_empty(),
+        "{path}: no record is of a variant of the reference panel ({n_unmatched} at other \
+         positions and ids, {n_mismatch} with other alleles, {n_ambiguous} strand-ambiguous)"
+    );
+
     // keys of an index column (or the "0" of no trait column) that are all
     // integers are column indices; otherwise keys are names
     let as_index = !cols.as_ref().is_some_and(|c| c.trait_named);
@@ -287,12 +319,11 @@ pub fn read_sumstat_zscores_with_n(
         None
     };
     let (trait_names, column): (Vec<Box<str>>, Vec<usize>) = match indices {
-        Some(idx) if !idx.is_empty() => {
+        Some(idx) => {
             let num = idx.iter().max().map_or(1, |m| m + 1);
             ((0..num).map(|t| t.to_string().into()).collect(), idx)
         }
-        None if !trait_keys.is_empty() => (trait_keys.clone(), (0..trait_keys.len()).collect()),
-        _ => (vec!["0".into()], vec![]),
+        None => (trait_keys.clone(), (0..trait_keys.len()).collect()),
     };
     let num_traits = trait_names.len();
 

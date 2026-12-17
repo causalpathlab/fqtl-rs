@@ -2,7 +2,7 @@
 //! read from its output files.
 
 use anyhow::{bail, Result};
-use fqtl_rs::io::parquet::ColumnData::{OptI32, Str, F32, I32};
+use fqtl_rs::io::parquet::ColumnData::{OptI32, Str, F32, I32, I64};
 use fqtl_rs::io::parquet::{ensure_format, for_each_row_group};
 use fqtl_rs::io::results::{
     output_files, output_path, read_parameters, CREDIBLE_SETS_FILE, RESULTS_FILE,
@@ -37,8 +37,8 @@ pub fn summarize(out: &str) -> Result<Value> {
     } else {
         (vec![], 0)
     };
-    let (pip, top) = read_results(&results_file, &sets)?;
-    let mut pip = pip.into_iter();
+    let (members, top) = read_results(&results_file, &sets)?;
+    let mut members = members.into_iter();
 
     let listed: Vec<Value> = sets
         .iter()
@@ -47,8 +47,9 @@ pub fn summarize(out: &str) -> Result<Value> {
                 .members
                 .iter()
                 .map(|(snp, alpha)| {
-                    json!({"snp_id": snp, "alpha": json_f32(*alpha),
-                           "pip": pip.next().flatten().map(json_f32)})
+                    let v = members.next().unwrap_or_default();
+                    json!({"snp_id": snp, "chr": v["chr"], "pos": v["pos"],
+                           "alpha": json_f32(*alpha), "pip": v["pip"]})
                 })
                 .collect();
             json!({
@@ -127,25 +128,31 @@ fn read_sets(path: &str) -> Result<(Vec<Set>, usize)> {
     Ok((sets, count))
 }
 
-/// The PIP of every member listed in `sets` (in their order), and the
-/// variants with the highest PIPs, streaming the results file once.
-fn read_results(path: &str, sets: &[Set]) -> Result<(Vec<Option<f32>>, Vec<Value>)> {
-    // a variant may be in more than one set: one slot per (trait, snp)
-    let mut position: HashMap<(&str, &str), usize> = HashMap::new();
+/// The place and PIP of every member listed in `sets` (in their order), and
+/// the variants with the highest PIPs, streaming the results file once. A
+/// member is null if its block has its name more than once: which one is
+/// meant cannot be told.
+fn read_results(path: &str, sets: &[Set]) -> Result<(Vec<Value>, Vec<Value>)> {
+    // a variant may be in more than one set: one slot per (trait, block, snp)
+    let mut position: HashMap<(&str, i32, &str), usize> = HashMap::new();
     let slots: Vec<usize> = sets
         .iter()
-        .flat_map(|s| s.members.iter().map(|(snp, _)| (&*s.trait_name, &**snp)))
+        .flat_map(|s| (s.members.iter()).map(|(snp, _)| (&*s.trait_name, s.block, &**snp)))
         .map(|key| {
             let next = position.len();
             *position.entry(key).or_insert(next)
         })
         .collect();
-    let mut pip = vec![None; position.len()];
+    // the rows of each slot: how many, and the last one
+    let mut rows = vec![(0usize, Value::Null); position.len()];
     let mut top: Vec<(f32, Value)> = Vec::new();
     // lowest PIP still in `top` once it is full: anything at or below it is skipped
     let mut floor = f32::NEG_INFINITY;
     let names = [
+        "chr",
+        "pos",
         "trait",
+        "block",
         "snp_id",
         "pip",
         "cs",
@@ -153,15 +160,16 @@ fn read_results(path: &str, sets: &[Set]) -> Result<(Vec<Option<f32>>, Vec<Value
         "posterior_se",
     ];
     for_each_row_group(path, &names, |group| {
-        let [(_, Str(traits)), (_, Str(snps)), (_, F32(pips)), (_, OptI32(cs)), (_, F32(mean)), (_, F32(se))] =
+        let [(_, Str(chr)), (_, I64(pos)), (_, Str(traits)), (_, I32(blocks)), (_, Str(snps)), (_, F32(pips)), (_, OptI32(cs)), (_, F32(mean)), (_, F32(se))] =
             &group[..]
         else {
             bail!("{path}: columns {names:?} are not of the results' types");
         };
         for i in 0..snps.len() {
             let value = pips[i];
-            if let Some(&k) = position.get(&(&*traits[i], &*snps[i])) {
-                pip[k] = Some(value);
+            if let Some(&k) = position.get(&(&*traits[i], blocks[i], &*snps[i])) {
+                let row = json!({"chr": chr[i], "pos": pos[i], "pip": json_f32(value)});
+                rows[k] = (rows[k].0 + 1, row);
             }
             // a degenerate fit's NaN is no "top" variant
             if !value.is_finite() || value <= floor {
@@ -169,8 +177,9 @@ fn read_results(path: &str, sets: &[Set]) -> Result<(Vec<Option<f32>>, Vec<Value
             }
             top.push((
                 value,
-                json!({"trait": traits[i], "snp_id": snps[i], "pip": json_f32(value),
-                       "cs": cs[i], "posterior_mean": json_f32(mean[i]),
+                json!({"trait": traits[i], "block": blocks[i], "chr": chr[i], "pos": pos[i],
+                       "snp_id": snps[i], "pip": json_f32(value), "cs": cs[i],
+                       "posterior_mean": json_f32(mean[i]),
                        "posterior_se": json_f32(se[i])}),
             ));
             if top.len() >= 4 * TOP_VARIANTS {
@@ -180,8 +189,13 @@ fn read_results(path: &str, sets: &[Set]) -> Result<(Vec<Option<f32>>, Vec<Value
         Ok(())
     })?;
     keep_top(&mut top);
-    let pip = slots.into_iter().map(|k| pip[k]).collect();
-    Ok((pip, top.into_iter().map(|(_, v)| v).collect()))
+    let members = (slots.into_iter())
+        .map(|k| match &rows[k] {
+            (1, row) => row.clone(),
+            _ => Value::Null,
+        })
+        .collect();
+    Ok((members, top.into_iter().map(|(_, v)| v).collect()))
 }
 
 /// Keep the [`TOP_VARIANTS`] highest; their lowest value.

@@ -1,5 +1,5 @@
-//! The tools: `commands`, `run`, `job_status`, `job_wait`, `job_cancel`,
-//! `results`, and the `cluster_*` tools for runs fanned out as tasks. Command
+//! The tools: `commands`, `job_start`, `job_status`, `job_wait`, `job_cancel`,
+//! `results`, and the `batch_*` tools for runs fanned out as tasks. Command
 //! and flag names come from clap's definition of fqtl.
 
 use super::jobs::Job;
@@ -38,13 +38,13 @@ pub fn list() -> Vec<Value> {
         "max_running": {"type": "integer", "minimum": 1, "description": "Tasks running at once \
             (local default: the cores over `threads`)"},
     });
-    let run = json!({"type": "string", "description": "The run's folder, as cluster_submit \
+    let run = json!({"type": "string", "description": "The run's folder, as batch_submit \
         returned it, or its name under `runs_dir`"});
     let runs_dir = json!({"type": "string", "description": "Where run folders are (default \
         fqtl-runs)"});
     let mut submit = json!({
         "command": {"type": "string", "description": "A command from `commands`"},
-        "flags": {"type": "object", "description": "The command's flags, as for `run`"},
+        "flags": {"type": "object", "description": "The command's flags, as for `job_start`"},
         "shards": {"type": "integer", "minimum": 2, "description": "Split a fit into this many \
             tasks (--shard i/N), then one more that merges them into `output` once they all end"},
         "tasks": {"type": "array", "items": {"type": "object"}, "description": "A grid: one task \
@@ -60,8 +60,7 @@ pub fn list() -> Vec<Value> {
         submit[k] = v.clone();
         resubmit[k] = v.clone();
     }
-    let job =
-        json!({"type": "integer", "minimum": 1, "description": "Job id, as `run` returned it"});
+    let job = json!({"type": "integer", "minimum": 1, "description": "Job id, as `job_start` returned it"});
     let read_only = json!({"readOnlyHint": true});
     vec![
         json!({
@@ -74,7 +73,7 @@ pub fn list() -> Vec<Value> {
             "annotations": read_only,
         }),
         json!({
-            "name": "run",
+            "name": "job_start",
             "description": "Check a command's flags with fqtl's own parser, then start it as a \
                             background job; returns the job's status. Never overwrites: refuses \
                             if any `{output}.*` file exists. The job logs to `{output}.log`; \
@@ -83,7 +82,7 @@ pub fn list() -> Vec<Value> {
                 "command": {"type": "string", "description": "A command from `commands`"},
                 "flags": {"type": "object", "description": "Long flag names without dashes, e.g. \
                     {\"bed-prefix\": \"data/geno\", \"output\": \"out/fit1\", \"num-components\": 5}; \
-                    a switch is true; a list repeats the flag"},
+                    a switch is true; a list repeats the flag; null leaves it out"},
                 "background": {"type": "boolean", "default": true, "description": "false: wait for \
                     the job (at most 120 s) before replying"},
             }},
@@ -121,7 +120,7 @@ pub fn list() -> Vec<Value> {
             "annotations": read_only,
         }),
         json!({
-            "name": "cluster_submit",
+            "name": "batch_submit",
             "description": "Fan a command out as tasks in a run folder, on Slurm (job arrays) or \
                             locally: `shards` splits a fit and merges it; `tasks` runs a grid. \
                             Every task is checked with fqtl's parser first, and no output is \
@@ -129,14 +128,15 @@ pub fn list() -> Vec<Value> {
             "inputSchema": {"type": "object", "required": ["command", "executor"], "properties": submit},
         }),
         json!({
-            "name": "cluster_status",
+            "name": "batch_status",
             "description": format!(
                 "A run's tasks by state (done, failed, running, pending, ending, lost, \
-                 cancelled), the failed ones' exit and log tail, and the merge's state; every \
-                 run under fqtl-runs/ if none is named. A Slurm task that left the queue \
-                 without a visible exit record is ending for {} s after its last write (a \
-                 shared file system can show it late), then lost.",
-                crate::cluster::ENDING_GRACE.as_secs()
+                 cancelled), the failed and lost ones' exit and log tails (slurm_log_tail: \
+                 Slurm's own, which tells of a memory limit), and the merge's state; every \
+                 run under fqtl-runs/ if none is named. A Slurm task found gone from the queue \
+                 without a visible exit record is ending for {} s (a shared file system can \
+                 show it late), then lost.",
+                crate::cluster::ENDING_GRACE_SECS
             ),
             "inputSchema": {"type": "object", "properties": {
                 "run": run,
@@ -145,14 +145,14 @@ pub fn list() -> Vec<Value> {
             "annotations": read_only,
         }),
         json!({
-            "name": "cluster_resubmit",
+            "name": "batch_resubmit",
             "description": "Run again every task of a run that did not finish (earlier attempts \
                             are kept), optionally with more time, memory or threads. Refused while \
                             tasks are queued or running, or if their inputs changed.",
             "inputSchema": {"type": "object", "required": ["run"], "properties": resubmit},
         }),
         json!({
-            "name": "cluster_cancel",
+            "name": "batch_cancel",
             "description": "Cancel a run: its own Slurm job arrays (by id), or its local runner.",
             "inputSchema": {"type": "object", "required": ["run"], "properties": {
                 "run": run, "runs_dir": runs_dir,
@@ -170,7 +170,7 @@ pub fn call(server: &Server, name: &str, args: &Value, ctx: &Request) -> Result<
     let wait = |job: Arc<Job>, timeout| job.wait(timeout, ctx.cancelled, ctx.progress);
     match name {
         "commands" => commands(args["command"].as_str()),
-        "run" => {
+        "job_start" => {
             let job = start(server, args)?;
             Ok(if args["background"] == false {
                 wait(job, MAX_WAIT)
@@ -190,26 +190,26 @@ pub fn call(server: &Server, name: &str, args: &Value, ctx: &Request) -> Result<
             job.cancel();
             Ok(job.status())
         }
-        "cluster_submit" => {
+        "batch_submit" => {
             let keys = [&SubmitRequest::KEYS[..], &ResourceParams::KEYS[..]].concat();
-            cluster::check_keys(args, &keys, "cluster_submit")?;
+            cluster::check_keys(args, &keys, "batch_submit")?;
             cluster::submit(serde_json::from_value(args.clone())?)
         }
-        "cluster_status" => {
-            cluster::check_keys(args, &RunRef::KEYS, "cluster_status")?;
+        "batch_status" => {
+            cluster::check_keys(args, &RunRef::KEYS, "batch_status")?;
             let at: RunRef = serde_json::from_value(args.clone())?;
             match at.run {
                 Some(_) => cluster::status(&at.find()?),
                 None => cluster::list(Path::new(at.runs_dir())),
             }
         }
-        "cluster_resubmit" => {
+        "batch_resubmit" => {
             let keys = [&RunRef::KEYS[..], &ResourceParams::KEYS[..]].concat();
-            cluster::check_keys(args, &keys, "cluster_resubmit")?;
+            cluster::check_keys(args, &keys, "batch_resubmit")?;
             cluster::resubmit(serde_json::from_value::<ResubmitRequest>(args.clone())?)
         }
-        "cluster_cancel" => {
-            cluster::check_keys(args, &RunRef::KEYS, "cluster_cancel")?;
+        "batch_cancel" => {
+            cluster::check_keys(args, &RunRef::KEYS, "batch_cancel")?;
             cluster::cancel(&serde_json::from_value::<RunRef>(args.clone())?.find()?)
         }
         "results" => results::summarize(
@@ -246,20 +246,15 @@ fn commands(name: Option<&str>) -> Result<Value> {
         .filter_map(|a| {
             // a positional argument goes by its name, and its values after
             // `--`; a flag by its long name (one without is left out)
-            let positional = a.is_positional();
-            let flag = if positional {
-                a.get_id().as_str()
-            } else {
-                a.get_long()?
-            };
-            let switch = matches!(a.get_action(), ArgAction::SetTrue | ArgAction::SetFalse);
+            let flag = flag_name(a)?;
+            let switch = is_switch(a);
             let mut f = json!({
                 "flag": flag,
                 "help": a.get_help().map(|h| h.to_string()),
                 "switch": switch,
                 "required": a.is_required_set(),
             });
-            if positional {
+            if a.is_positional() {
                 f["positional"] = true.into();
             }
             if let Some(heading) = a.get_help_heading() {
@@ -333,12 +328,11 @@ pub fn check_command(
     flags: &Map<String, Value>,
 ) -> Result<(Vec<String>, crate::Commands)> {
     let cli = crate::Cli::command();
-    let positionals: Vec<String> = runnable(&cli, command)?
-        .get_positionals()
-        .map(|a| a.get_id().to_string())
-        .collect();
-    let positionals: Vec<&str> = positionals.iter().map(String::as_str).collect();
-    let argv = flags_to_argv(flags, &positionals)?;
+    // a command takes fqtl's own flags too (--verbose)
+    let known = runnable(&cli, command)?
+        .get_arguments()
+        .chain(cli.get_arguments());
+    let argv = flags_to_argv(&known.collect::<Vec<_>>(), flags)?;
     let parsed = parse_argv(&[[command.to_owned()].as_slice(), &argv].concat())?;
     Ok((argv, parsed))
 }
@@ -354,10 +348,27 @@ pub fn parse_argv(argv: &[String]) -> Result<crate::Commands> {
         .commands)
 }
 
-/// Flags as long options: `{"a": 1}` → `--a=1`, `true` → `--a`, `false` and
-/// null → nothing, a list → the flag once per item. The values of the
-/// `positionals` (by name) come last, after `--`, in that order.
-pub fn flags_to_argv(flags: &Map<String, Value>, positionals: &[&str]) -> Result<Vec<String>> {
+/// What a call names an argument: a positional one by its id, a flag by its
+/// long name (none without).
+fn flag_name(arg: &clap::Arg) -> Option<&str> {
+    if arg.is_positional() {
+        Some(arg.get_id().as_str())
+    } else {
+        arg.get_long()
+    }
+}
+
+/// Whether a flag takes no value: given, it is on.
+fn is_switch(arg: &clap::Arg) -> bool {
+    matches!(arg.get_action(), ArgAction::SetTrue | ArgAction::SetFalse)
+}
+
+/// `flags` as long options, of the `known` ones: `{"a": 1}` → `--a=1`, a list
+/// → the flag once per item, null → nothing. A switch is given if true; any
+/// other flag takes true or false as its value, like `--a=false`. The values
+/// of positional arguments come last, after `--`. An unknown name is given
+/// whatever its value, so the parser refuses it.
+fn flags_to_argv(known: &[&clap::Arg], flags: &Map<String, Value>) -> Result<Vec<String>> {
     let mut argv = Vec::new();
     let mut trailing = Vec::new();
     for (name, value) in flags {
@@ -371,16 +382,18 @@ pub fn flags_to_argv(flags: &Map<String, Value>, positionals: &[&str]) -> Result
             })
         };
         let values = match value {
-            Value::Bool(_) | Value::Null => vec![],
+            Value::Null => vec![],
             Value::Array(items) => items.iter().map(scalar).collect::<Result<_>>()?,
             v => vec![scalar(v)?],
         };
-        if positionals.contains(&name) {
-            trailing.extend(values);
-        } else if *value == Value::Bool(true) {
-            argv.push(format!("--{name}"));
-        } else {
-            argv.extend(values.into_iter().map(|v| format!("--{name}={v}")));
+        let arg = known.iter().find(|a| flag_name(a) == Some(name));
+        match (arg, value) {
+            (Some(a), _) if a.is_positional() => trailing.extend(values),
+            (None, _) => argv.push(format!("--{name}")),
+            (Some(a), Value::Bool(on)) if is_switch(a) => {
+                argv.extend(on.then(|| format!("--{name}")));
+            }
+            _ => argv.extend(values.into_iter().map(|v| format!("--{name}={v}"))),
         }
     }
     if !trailing.is_empty() {

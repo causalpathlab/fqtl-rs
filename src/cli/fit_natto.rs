@@ -1,47 +1,24 @@
 use anyhow::{Context, Result};
-use clap::{Args, ValueEnum};
+use clap::Args;
 use fqtl_rs::finemap::output::write_fine_mapping;
 use fqtl_rs::finemap::result::{BlockFitResult, BlockTraitFit};
-use fqtl_rs::io::genotype::{filter_individuals, GenotypeReader};
-use fqtl_rs::io::plink::{read_genotypes, BedReader, GenotypeInputParams};
-use fqtl_rs::io::results::{output_path, HISTORY_FILE};
-use fqtl_rs::linalg::dmatrix::subset_columns;
-use fqtl_rs::natto::{self, NattoParams, NattoResult, TraitFit};
+use fqtl_rs::io::genotype::GenotypeMatrix;
+use fqtl_rs::io::results::{output_path, EFFECTS_FILE, HISTORY_FILE};
 use fqtl_rs::natto::{
-    block_dosages, bonferroni_cutoff, compute_ancestry_pcs, write_history, Estimator, LogitParams,
+    block_dosages, bonferroni_cutoff, fit_natto_traits, unusable_outcomes, write_effects,
+    write_history, NattoResult, NattoTraits, TraitFit,
 };
 use fqtl_rs::progress::Progress;
 use fqtl_rs::stats::CredibleSet;
 use fqtl_rs::summary_stats::ld_block::{select_ld_blocks, LdBlock};
-use log::{debug, info, warn};
+use log::{debug, info};
 use nalgebra::DMatrix;
 use serde::Serialize;
 
 use super::common::{
-    at_least, block_costs, positive, skipped_json, within, GeneArgs, GenotypeArgs, LdBlockArgs,
-    MissingCallArgs, PhenotypeArgs, RunArgs, SeedArgs, ShardArgs,
+    block_costs, skipped_json, warn_skipped, GeneArgs, GenotypeArgs, LdBlockArgs, MissingCallArgs,
+    NattoArgs, NattoData, PhenotypeArgs, RunArgs, SeedArgs, ShardArgs,
 };
-use std::ops::Bound::Excluded;
-
-/// How each cut's contrast adjusts for the outcome.
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum NattoEstimator {
-    /// AIPW with a cross-fitted kernel-ridge expected outcome shared by both
-    /// arms
-    Aipw,
-    /// Hájek contrast (a constant expected outcome)
-    Hajek,
-}
-
-impl From<NattoEstimator> for Estimator {
-    fn from(e: NattoEstimator) -> Self {
-        match e {
-            NattoEstimator::Aipw => Estimator::Aipw,
-            NattoEstimator::Hajek => Estimator::Hajek,
-        }
-    }
-}
 
 #[derive(Args, Debug, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -66,146 +43,9 @@ pub struct FitNattoArgs {
     #[serde(flatten)]
     pub genes: GeneArgs,
 
-    #[arg(
-        long,
-        help_heading = "Ancestry",
-        help = "PLINK BED prefix of genome-wide variants; its top PCs join the covariates"
-    )]
-    pub pc_bed: Option<Box<str>>,
-
-    #[arg(
-        value_parser = at_least(1),
-        long,
-        default_value_t = 5,
-        help_heading = "Ancestry",
-        help = "Number of PCs from --pc-bed"
-    )]
-    pub num_pcs: usize,
-
-    #[arg(
-        value_parser = at_least(1),
-        short = 'L',
-        long,
-        default_value_t = 10,
-        help_heading = "NATTO",
-        help = "Maximum number of selections L"
-    )]
-    pub num_components: usize,
-
-    #[arg(
-        value_parser = at_least(2),
-        long,
-        default_value_t = 5,
-        help_heading = "NATTO",
-        help = "Cross-fitting folds"
-    )]
-    pub num_folds: usize,
-
-    #[arg(
-        long,
-        value_parser = within((Excluded(0.0), Excluded(1.0))),
-        default_value_t = 0.95,
-        help_heading = "NATTO",
-        help = "Credible-set coverage"
-    )]
-    pub coverage: f64,
-
-    #[arg(
-        long,
-        value_parser = within(0.0..0.5),
-        default_value_t = 0.01,
-        help_heading = "NATTO",
-        help = "Drop a cut's samples with a propensity outside [trim, 1-trim]"
-    )]
-    pub trim: f64,
-
-    #[arg(
-        long,
-        value_parser = within(0.0..=1.0),
-        default_value_t = 0.05,
-        help_heading = "NATTO",
-        help = "Set a cut aside in a later round when it trims more than this fraction of its samples beyond its round-1 (W only) fraction"
-    )]
-    pub max_trimmed: f64,
-
-    #[arg(
-        long,
-        value_parser = positive::<f64>(),
-        help_heading = "NATTO",
-        help = "Stopping cutoff on |z| (default: Bonferroni, qnorm(1 - 0.05/(2p)))",
-        long_help = "Stopping cutoff on |z|.\n\
-                     Default: Bonferroni, qnorm(1 - 0.05/(2p)).\n\
-                     Here p is the number of variants each trait is tested at: all variants, or with --genes the variants of the trait's block."
-    )]
-    pub cutoff: Option<f64>,
-
-    #[arg(
-        long,
-        value_parser = positive::<f64>(),
-        default_value_t = 0.2,
-        help_heading = "NATTO",
-        help = "ABF prior sd of an effect, as a fraction of sd(y)"
-    )]
-    pub prior_sd_ratio: f64,
-
-    #[arg(
-        long,
-        default_value_t = 10,
-        help_heading = "NATTO",
-        help = "Drop a cut if an arm has fewer samples in a training fold"
-    )]
-    pub min_arm: usize,
-
-    #[arg(
-        long,
-        default_value_t = 20.0,
-        help_heading = "NATTO",
-        help = "Drop a cut if its smaller arm's effective sample size under overlap weights is below this"
-    )]
-    pub min_arm_ess: f64,
-
-    #[arg(
-        long,
-        default_value_t = 8,
-        help_heading = "NATTO",
-        help = "Max factor levels of each eta (else quantile bins)"
-    )]
-    pub max_eta_levels: usize,
-
-    #[arg(
-        value_parser = at_least(1),
-        long,
-        default_value_t = LogitParams::default().max_iter,
-        help_heading = "NATTO",
-        help = "Newton iterations a propensity fit takes at most"
-    )]
-    pub propensity_num_iterations: usize,
-
-    #[arg(
-        long,
-        value_parser = positive::<f64>(),
-        default_value_t = LogitParams::default().tol,
-        help_heading = "NATTO",
-        help = "Propensity fits stop once a Newton step changes the penalized log-likelihood by at most this times 1 + |log-likelihood|"
-    )]
-    pub propensity_tol: f64,
-
-    #[arg(
-        long,
-        default_value_t = NattoParams::default().backfit_sweeps,
-        help_heading = "NATTO",
-        help = "Backfitting sweeps after the forward rounds (0 = off); stops early when credible sets settle"
-    )]
-    pub backfit_sweeps: usize,
-
-    #[arg(
-        long,
-        value_enum,
-        default_value_t = NattoEstimator::Aipw,
-        help_heading = "NATTO",
-        help = "Contrast of each cut"
-    )]
-    pub estimator: NattoEstimator,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub natto: NattoArgs,
 
     #[command(flatten)]
     #[serde(flatten)]
@@ -225,76 +65,23 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     args.run.init()?;
 
     // ── data ────────────────────────────────────────────────────────────
-    // missing calls stay missing (unless --impute-missing): each is left out
-    // of its own variant's fits
-    let mut geno = read_genotypes(&GenotypeInputParams {
-        fill_missing_by_mean: false,
-        ..GenotypeInputParams::from(&args.genotypes)
-    })?;
-    let pheno = args
-        .phenotype
-        .read(&geno, args.genotypes.chromosome.as_deref())?;
-    let total = geno.num_individuals();
-    filter_individuals(&mut geno, &pheno.keep);
-    let n = geno.num_individuals();
-    let p = geno.num_snps();
-    let names = &pheno.names;
-    info!(
-        "natto: {} of {} individuals, {} variants, {} traits",
-        n,
-        total,
-        p,
-        names.len()
-    );
-
-    let w = pheno.w;
-    let w = match &args.pc_bed {
-        Some(prefix) => {
-            let gw = BedReader::new(prefix)?.read(None, None)?;
-            let pcs = compute_ancestry_pcs(&gw, &geno, args.num_pcs)
-                .with_context(|| format!("--pc-bed {prefix}"))?;
-            let mut wp = DMatrix::zeros(n, w.ncols() + pcs.ncols());
-            wp.columns_mut(0, w.ncols()).copy_from(&w);
-            wp.columns_mut(w.ncols(), pcs.ncols()).copy_from(&pcs);
-            wp
-        }
-        None => w,
-    };
+    let NattoData { mut geno, pheno } =
+        NattoData::read("fit-natto", &args.genotypes, &args.phenotype, &args.natto)?;
+    let (p, names, w) = (geno.num_snps(), &pheno.names, &pheno.w);
     let blocks = select_ld_blocks(&geno, &args.ld.to_params(args.rng.seed))?;
     info!("Using {} LD blocks", blocks.len());
-    let assigned =
-        args.genes
-            .assign(&blocks, &geno, names, args.genotypes.chromosome.as_deref())?;
-    let mut is_skipped = vec![false; names.len()];
-    for (t, _) in &assigned.skipped {
-        is_skipped[*t] = true;
-    }
-    // (trait, block, reason) of the traits a block could not fit
-    let mut failed: Vec<(usize, usize, String)> = Vec::new();
+    // Bonferroni over every variant a trait is tested at: its own block with
+    // --genes, else every block
+    let everywhere = args.genes.genes.is_none();
+    let params = args
+        .natto
+        .to_params(args.rng.seed, everywhere.then(|| bonferroni_cutoff(p)));
+    let unusable = unusable_outcomes(&pheno.y, &params);
+    warn_skipped(names, &unusable);
+    let chromosome = args.genotypes.chromosome.as_deref();
+    let assigned = (args.genes).assign(&blocks, &geno, names, chromosome, unusable)?;
 
     // ── fit ─────────────────────────────────────────────────────────────
-    let params = NattoParams {
-        num_components: args.num_components,
-        num_folds: args.num_folds,
-        coverage: args.coverage,
-        trim: args.trim,
-        max_trimmed: args.max_trimmed,
-        // Bonferroni over every variant a trait is tested at: its own block
-        // with --genes, else every block
-        cutoff: args
-            .cutoff
-            .or_else(|| args.genes.genes.is_none().then(|| bonferroni_cutoff(p))),
-        prior_sd_ratio: args.prior_sd_ratio,
-        min_arm: args.min_arm,
-        min_arm_ess: args.min_arm_ess,
-        max_eta_levels: args.max_eta_levels,
-        propensity_max_iter: args.propensity_num_iterations,
-        propensity_tol: args.propensity_tol,
-        seed: args.rng.seed,
-        backfit_sweeps: args.backfit_sweeps,
-        estimator: args.estimator.into(),
-        ..NattoParams::default()
-    };
     let mut selected = args
         .shard
         .blocks(&block_costs(&blocks, &assigned.per_block));
@@ -303,6 +90,13 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     let mut fits: Vec<TraitFit> = Vec::new();
     let mut n_rounded = 0usize;
     selected.retain(|&b| !assigned.per_block[b].is_empty());
+    // without --genes every block has the same traits
+    let every_trait = if everywhere {
+        let y = pheno.y.select_columns(&assigned.per_block[0]);
+        Some(NattoTraits::new(&y, w, &params)?)
+    } else {
+        None
+    };
     let progress = Progress::new("fitted", selected.len(), "blocks");
     for b in selected {
         let (block, traits) = (&blocks[b], &assigned.per_block[b]);
@@ -315,49 +109,25 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
         );
         let (g_block, rounded) = block_dosages(&geno, block);
         n_rounded += rounded;
-        let y_block = subset_columns(&pheno.y, traits.iter().copied())?;
-        let results = natto::fit_natto_traits(&y_block, &g_block, &w, &params)?;
+        let results = match &every_trait {
+            Some(natto) => natto.fit_each(&g_block)?,
+            None => fit_natto_traits(&pheno.y.select_columns(traits), &g_block, w, &params)?,
+        };
         for (&t, res) in traits.iter().zip(results) {
-            match res {
-                Ok(res) => fits.push(TraitFit {
-                    block: b,
-                    trait_idx: t,
-                    res,
-                }),
-                // reported once per trait: without --genes a trait that cannot
-                // be fitted fails the same way in every block
-                Err(e) if !is_skipped[t] => {
-                    warn!("trait {} in block {b}: {e}; not fitted", names[t]);
-                    failed.push((t, b, e.to_string()));
-                    is_skipped[t] = true;
-                }
-                Err(_) => {}
-            }
+            fits.push(TraitFit {
+                block: b,
+                trait_idx: t,
+                res: res.with_context(|| format!("trait {} in block {b}", names[t]))?,
+            });
         }
         progress.tick();
     }
 
-    if n_rounded > 0 {
-        info!("rounded {n_rounded} non-integer genotype calls to 0/1/2");
-    }
+    report_rounded(n_rounded);
 
     // ── output ──────────────────────────────────────────────────────────
     let out = args.shard.output(&args.run.output);
-    write_fine_mapping(
-        &out,
-        &block_results(&fits, &blocks),
-        &blocks,
-        names,
-        &EXTRA_COLUMNS,
-        &geno,
-    )?;
-    write_history(
-        &output_path(&out, HISTORY_FILE),
-        &fits,
-        &blocks,
-        names,
-        &geno,
-    )?;
+    write_natto(&out, &fits, None, &blocks, names, &geno)?;
 
     let per_trait: Vec<serde_json::Value> = fits
         .iter()
@@ -367,47 +137,63 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
                 "trait": names[f.trait_idx],
                 "block": f.block,
                 "num_snps": block.num_snps(),
-                "rounds_run": f.res.history.len(),
+                "num_effects": f.res.alpha.len(),
                 "cutoff": f.res.cutoff,
                 "backfit_sweeps_run": f.res.backfit_sweeps_run,
+                "settled": f.res.settled,
             })
         })
         .collect();
     Ok(serde_json::json!({
-        "num_individuals": n,
+        "num_individuals": geno.num_individuals(),
         "num_snps": p,
         "num_covariates": w.ncols(),
         "num_blocks": blocks.len(),
         "traits": per_trait,
-        "skipped_traits": skipped_traits_json(names, &assigned.skipped, &failed),
+        "skipped_traits": skipped_json(names, &assigned.skipped),
     }))
 }
 
-/// The traits not fitted: those with no block, then those a block could not
-/// fit, with that block (the first, in block order).
-fn skipped_traits_json(
-    names: &[Box<str>],
-    skipped: &[(usize, String)],
-    failed: &[(usize, usize, String)],
-) -> serde_json::Value {
-    let mut list = skipped_json(names, skipped);
-    if let Some(list) = list.as_array_mut() {
-        list.extend(
-            failed.iter().map(
-                |(t, b, why)| serde_json::json!({"trait": names[*t], "block": b, "reason": why}),
-            ),
-        );
+/// Log how many calls were not 0, 1 or 2.
+pub(super) fn report_rounded(count: usize) {
+    if count > 0 {
+        info!("rounded {count} non-integer genotype calls to 0/1/2");
     }
-    list
 }
 
-/// The extra columns of NATTO's results: the final round's (unshrunk)
-/// adjusted effect and its IJ se.
-const EXTRA_COLUMNS: [&str; 2] = ["theta", "theta_se"];
+/// The extra columns of NATTO's results: each variant's (unshrunk) effect
+/// adjusted for the selected effects other than its own, and its IJ se; in a
+/// joint fit, then the probability that it acts on some trait.
+const EXTRA_COLUMNS: [&str; 3] = ["theta", "theta_se", "pip_any"];
+
+/// Write the fits (in block order): the results and credible sets, the
+/// effects and the history. `pip_any`: of a joint fit, each fitted block's
+/// probabilities that a variant acts on some trait.
+pub(super) fn write_natto(
+    out: &str,
+    fits: &[TraitFit],
+    pip_any: Option<&[Vec<f64>]>,
+    blocks: &[LdBlock],
+    names: &[Box<str>],
+    geno: &GenotypeMatrix,
+) -> Result<()> {
+    let mut results = block_results(fits, blocks);
+    for ((_, block), any) in results.iter_mut().zip(pip_any.unwrap_or_default()) {
+        let (p, m) = block.z.shape();
+        block
+            .extra
+            .push(DMatrix::from_fn(p, m, |j, _| any[j] as f32));
+    }
+    let extra = &EXTRA_COLUMNS[..if pip_any.is_some() { 3 } else { 2 }];
+    write_fine_mapping(out, &results, blocks, names, extra, geno)?;
+    write_effects(&output_path(out, EFFECTS_FILE), fits, blocks, names, geno)?;
+    write_history(&output_path(out, HISTORY_FILE), fits, blocks, names, geno)
+}
 
 /// The fits of each block (`fits` are in block order) as one result per block:
 /// the posterior moments over the selected effects, the round-1 Wald z, the
-/// credible sets, and the final round's theta and se ([`EXTRA_COLUMNS`]).
+/// credible sets, and the adjusted theta and se (the first two
+/// [`EXTRA_COLUMNS`]).
 fn block_results(fits: &[TraitFit], blocks: &[LdBlock]) -> Vec<(usize, BlockTraitFit)> {
     fits.chunk_by(|a, b| a.block == b.block)
         .map(|fs| {
@@ -422,6 +208,7 @@ fn block_results(fits: &[TraitFit], blocks: &[LdBlock]) -> Vec<(usize, BlockTrai
                     r.credible_sets
                         .iter()
                         .enumerate()
+                        .filter(|(_, cs)| !cs.is_empty())
                         .map(|(l, cs)| CredibleSet {
                             effect: l,
                             members: cs.iter().map(|&j| (j, r.alpha[l][j] as f32)).collect(),
@@ -438,8 +225,8 @@ fn block_results(fits: &[TraitFit], blocks: &[LdBlock]) -> Vec<(usize, BlockTrai
                     avg_elbo: f32::NAN,
                     credible_sets,
                 },
-                z: col(|r| &r.first().z_wald),
-                extra: vec![col(|r| &r.last().theta), col(|r| &r.last().se)],
+                z: col(|r| &r.first().z),
+                extra: vec![col(|r| &r.theta), col(|r| &r.theta_se)],
             };
             (fs[0].block, fit)
         })

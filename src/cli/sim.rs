@@ -6,7 +6,7 @@ use anyhow::{ensure, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::genomics::annotations::read_gene_annotations;
 use fqtl_rs::io::genotype::GenotypeMatrix;
-use fqtl_rs::io::plink::{read_genotypes, write_plink, GenotypeInputParams};
+use fqtl_rs::io::plink::{read_genotypes, write_plink, GenotypeInputParams, PLINK_FILES};
 use fqtl_rs::io::results::output_path;
 use fqtl_rs::linalg::rand::mix_seed;
 use fqtl_rs::simulation::effects::{CausalParams, EffectMode, EffectSizes};
@@ -63,6 +63,8 @@ pub enum ModeArg {
     Additive,
     Dominant,
     Recessive,
+    /// One copy against none or two
+    Heterozygous,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -105,6 +107,7 @@ impl From<ModeArg> for EffectMode {
             ModeArg::Additive => EffectMode::Additive,
             ModeArg::Dominant => EffectMode::Dominant,
             ModeArg::Recessive => EffectMode::Recessive,
+            ModeArg::Heterozygous => EffectMode::Heterozygous,
         }
     }
 }
@@ -140,7 +143,7 @@ Defaults by preset (an explicit flag overrides its preset's value):
   --num-confounders         0                      0         5
   --num-hidden-factors      5                      5         3
   --mediation               off                    off       on
-  --sumstat                 off                    on        on
+  --write-sumstat                 off                    on        on
   --modes: additive,dominant,recessive for natto; additive for susie and mediation.
 
 Files written under the output prefix:
@@ -150,9 +153,9 @@ Files written under the output prefix:
   .ground_truth.tsv.gz      trait, snp_id, chr, pos, causal, mode, effect, theta_cut1, theta_cut2
   .genetic_covariance.tsv.gz  traits × traits, Σ_j β_j β_j' over the causal variants
   .ld_blocks.bed.gz         the LD blocks
-  with --sumstat: .sumstats.bed.gz and .ld_scores.bed.gz
+  with --write-sumstat: .sumstats.bed.gz and .ld_scores.bed.gz
   with --mediation: .mediation_truth.tsv.gz, .genes.bed.gz and .expression.tsv.gz (observed genes),
-    plus with --sumstat: .eqtl.sumstats.bed.gz (or .eqtl.discovery/.eqtl.replication with --num-discovery)
+    plus with --write-sumstat: .eqtl.sumstats.bed.gz (or .eqtl.discovery/.eqtl.replication with --num-discovery)
     and .collider_biased.sumstats.bed.gz with --induce-collider-bias")]
 pub struct SimArgs {
     #[arg(long, value_enum, default_value_t = Preset::Natto, help_heading = "Run", help = "Defaults for a kind of benchmark (see below)")]
@@ -290,8 +293,21 @@ pub struct SimArgs {
     #[arg(long, help_heading = "Causal effects", help = format!("LD blocks holding causal variants, drawn at random {BY_PRESET}"))]
     pub num_causal_blocks: Option<usize>,
 
-    #[arg(long, help_heading = "Causal effects", help = format!("Causal variants per causal block acting on every trait {BY_PRESET}"))]
+    #[arg(long, help_heading = "Causal effects", help = format!("Shared causal variants per causal block {BY_PRESET}"))]
     pub num_shared_causal: Option<usize>,
+
+    #[arg(
+        long,
+        value_parser = within(0.0..=1.0),
+        default_value_t = 1.0,
+        help_heading = "Causal effects",
+        help = "Probability that a shared variant acts on a given trait (1: every trait)",
+        long_help = "Probability that a shared causal variant acts on a given trait.\n\n\
+                     Each shared variant acts on each trait with this probability, redrawn until it acts on at least one,\n\
+                     so its traits are a random non-empty subset: m q / (1 - (1 - q)^m) of m traits on average.\n\
+                     At 1 (the default) it acts on every trait. Must be above 0."
+    )]
+    pub share_prob: f64,
 
     #[arg(long, help_heading = "Causal effects", help = format!("Causal variants per causal block for each trait alone {BY_PRESET}"))]
     pub num_independent_causal: Option<usize>,
@@ -363,6 +379,19 @@ pub struct SimArgs {
         help = "Log-sd change per allele of each variance QTL"
     )]
     pub vqtl_effect: f64,
+
+    #[arg(
+        long,
+        value_parser = within(0.0..=1.0),
+        default_value_t = 0.0,
+        help_heading = "Noise",
+        help = "Correlation of the noise between every two traits through a shared, unmeasured environment",
+        long_help = "Correlation of the noise between every two traits through a shared, unmeasured environment.\n\n\
+                     Each trait's noise is sqrt(rho) u + sqrt(1 - rho) e, with u an environment shared by every trait of an\n\
+                     individual and e the trait's own. u does not depend on the genotypes and no covariate carries it. It acts\n\
+                     on the noise's share of the variance only. With one trait it does nothing."
+    )]
+    pub env_correlation: f64,
 
     // ── observed trait ──────────────────────────────────────────────────
     #[arg(
@@ -496,7 +525,7 @@ pub struct SimArgs {
         help_heading = "Summary statistics",
         help = format!("Also write GWAS summary statistics and LD scores (and eQTL statistics with --mediation) {BY_PRESET}")
     )]
-    pub sumstat: Option<bool>,
+    pub write_sumstat: Option<bool>,
 }
 
 /// The settings that depend on the preset, as resolved.
@@ -520,7 +549,38 @@ struct Resolved {
     sumstat: bool,
 }
 
+/// The files a simulation may write beside its genotypes.
+const FILES: [&str; 17] = [
+    "bg.bed",
+    "bg.bim",
+    "bg.fam",
+    "pheno.tsv.gz",
+    "covar.tsv.gz",
+    "ground_truth.tsv.gz",
+    "genetic_covariance.tsv.gz",
+    "ld_blocks.bed.gz",
+    "mediation_truth.tsv.gz",
+    "genes.bed.gz",
+    "expression.tsv.gz",
+    "ld_scores.bed.gz",
+    "sumstats.bed.gz",
+    "eqtl.sumstats.bed.gz",
+    "eqtl.discovery.sumstats.bed.gz",
+    "eqtl.replication.sumstats.bed.gz",
+    "collider_biased.sumstats.bed.gz",
+];
+
 impl SimArgs {
+    /// The files the run may write, as names after its output prefix: no
+    /// genotypes if they are given, for those may have the same prefix.
+    pub fn files(&self) -> Vec<&'static str> {
+        let genotypes: &[&str] = match self.bed_prefix {
+            Some(_) => &[],
+            None => &PLINK_FILES,
+        };
+        [genotypes, &FILES].concat()
+    }
+
     fn admixture(&self) -> bool {
         self.bed_prefix.is_none() && self.genotypes == GenotypeModel::Admixture
     }
@@ -569,7 +629,7 @@ impl SimArgs {
             num_confounders: self.num_confounders.unwrap_or(pick(0, 0, 5)),
             num_hidden_factors: self.num_hidden_factors.unwrap_or(pick(5, 5, 3)),
             mediation: self.mediation.unwrap_or(p == Mediation),
-            sumstat: self.sumstat.unwrap_or(p != Natto),
+            sumstat: self.write_sumstat.unwrap_or(p != Natto),
         }
     }
 
@@ -627,7 +687,7 @@ pub fn run(args: &SimArgs) -> Result<serde_json::Value> {
     let trait_type = args.trait_type()?;
     ensure!(
         !(args.induce_collider_bias || args.num_discovery.is_some()) || (r.mediation && r.sumstat),
-        "--induce-collider-bias and --num-discovery need --mediation and --sumstat"
+        "--induce-collider-bias and --num-discovery need --mediation and --write-sumstat"
     );
     ensure!(
         args.num_background_snps == 0 || args.admixture(),
@@ -711,6 +771,7 @@ pub fn run(args: &SimArgs) -> Result<serde_json::Value> {
             num_traits: r.num_traits,
             num_causal_blocks: r.num_causal_blocks,
             num_shared_causal: r.num_shared_causal,
+            share_prob: args.share_prob,
             num_independent_causal: r.num_independent_causal,
             num_genetic_factors: args.num_genetic_factors,
             effect_sizes: r.effect_sizes.into(),
@@ -724,6 +785,7 @@ pub fn run(args: &SimArgs) -> Result<serde_json::Value> {
         num_hidden_factors: r.num_hidden_factors,
         num_null_covariates: args.num_null_covariates,
         noise: args.noise.into(),
+        env_correlation: args.env_correlation,
         trait_type,
         num_vqtl: args.num_vqtl,
         vqtl_effect: args.vqtl_effect,

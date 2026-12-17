@@ -14,7 +14,7 @@ use crate::mcp::check_command;
 use anyhow::{bail, ensure, Context, Result};
 use fqtl_rs::io::results::ensure_no_outputs;
 use run::{task_state, Queued, Resources, RunSpec, TaskFiles, TaskSpec, TaskState};
-pub use run::{Executor, RunDir, ENDING_GRACE};
+pub use run::{Executor, RunDir, ENDING_GRACE_SECS};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -139,7 +139,7 @@ pub fn check_keys(value: &Value, known: &[&str], what: &str) -> Result<()> {
     Ok(())
 }
 
-/// A `cluster_submit` call.
+/// A `batch_submit` call.
 #[derive(Deserialize)]
 pub struct SubmitRequest {
     pub command: String,
@@ -213,8 +213,10 @@ pub fn submit(req: SubmitRequest) -> Result<Value> {
     let all: Vec<usize> = (0..spec.tasks.len()).collect();
     let made = prepare(&run, &spec).and_then(|()| start(&run, &spec, &all));
     if let Err(e) = made {
-        // nothing was submitted: leave no folder to block a retry
-        let _ = std::fs::remove_dir_all(&dir);
+        // leave no folder to block a retry, unless Slurm has some of the run
+        if !e.is::<slurm::AtLarge>() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         return Err(e);
     }
     status(&run)
@@ -409,43 +411,24 @@ struct States {
     /// The executor's details: its job ids, or the local runner's pid.
     executor: Map<String, Value>,
     cancelled: bool,
+    /// The Slurm array element of each task.
+    elements: HashMap<usize, String>,
 }
 
 /// Every task's state.
 fn states(run: &RunDir, spec: &RunSpec) -> Result<States> {
     let cancelled = run.path("cancelled.json").exists();
     let mut files: Vec<TaskFiles> = (0..spec.tasks.len()).map(|i| run.task_files(i)).collect();
+    let submissions = slurm::submissions(run)?;
+    let elements = slurm::elements(&submissions);
     let (queued, executor): (Vec<Queued>, Value) = match spec.executor {
-        Executor::Slurm => {
-            // ask only about the arrays that still have a task without an end
-            let open: Vec<_> = slurm::submissions(run)?
-                .into_iter()
-                .filter(|s| s.tasks.iter().any(|&i| files[i].exit.is_none()))
-                .collect();
-            let ids: Vec<&str> = open.iter().map(|s| s.job_id.as_str()).collect();
-            match slurm::queue(&open) {
-                Some(q) => {
-                    let queued = (0..files.len())
-                        .map(|i| match q.get(&i) {
-                            Some(&state) => state,
-                            // a cancelled run's tasks are cancelled however they ended
-                            None if cancelled => Queued::Gone,
-                            None => run.recheck_gone(i, &mut files[i]),
-                        })
-                        .collect();
-                    (queued, json!({"slurm_jobs": ids}))
-                }
-                None => (
-                    vec![Queued::Unknown; files.len()],
-                    json!({"slurm_jobs": ids, "queue": "squeue failed"}),
-                ),
-            }
-        }
+        Executor::Slurm => slurm_queue(run, &elements, &submissions, &mut files, cancelled),
         Executor::Local => {
             let pid = local_runner(run);
             let queued = files
                 .iter()
                 .map(|f| match (pid, f.started) {
+                    _ if f.exit.is_some() => Queued::Gone,
                     (None, _) => Queued::Gone,
                     (Some(_), true) => Queued::Running,
                     (Some(_), false) => Queued::Pending,
@@ -467,7 +450,70 @@ fn states(run: &RunDir, spec: &RunSpec) -> Result<States> {
         files,
         executor,
         cancelled,
+        elements,
     })
+}
+
+/// Where each task stands, in Slurm's queue or gone from it, and the job ids
+/// asked about. A task gone without a visible `exit.json` (looked for again,
+/// into `files`) is [`Queued::Ending`] for a while from when it was first
+/// found so, which the run folder keeps from one status to the next.
+fn slurm_queue(
+    run: &RunDir,
+    elements: &HashMap<usize, String>,
+    submissions: &[slurm::Submission],
+    files: &mut [TaskFiles],
+    cancelled: bool,
+) -> (Vec<Queued>, Value) {
+    // a task that ended otherwise than finished may be queued to run again,
+    // unless the run was cancelled
+    let is_open: Vec<bool> = (files.iter())
+        .map(|f| f.exit.is_none() || !f.finished() && !cancelled)
+        .collect();
+    let open: Vec<&slurm::Submission> = (submissions.iter())
+        .filter(|s| s.tasks.iter().any(|&i| is_open[i]))
+        .collect();
+    let ids: Vec<&str> = open.iter().map(|s| s.job_id.as_str()).collect();
+    let Some(queue) = slurm::queue(&open) else {
+        let unknown = |&open: &bool| if open { Queued::Unknown } else { Queued::Gone };
+        return (
+            is_open.iter().map(unknown).collect(),
+            json!({"slurm_jobs": ids, "queue": "squeue failed"}),
+        );
+    };
+    let (now, before) = (run::now(), run.gone());
+    let mut gone = BTreeMap::new();
+    let queued = (files.iter_mut().enumerate())
+        .map(|(i, files)| {
+            if let Some(&queued) = queue.get(&i) {
+                return queued;
+            }
+            // a cancelled run's tasks are cancelled however they ended
+            if cancelled {
+                return Queued::Gone;
+            }
+            run.look_for_exit(i, files);
+            let Some(element) = elements.get(&i).filter(|_| !files.finished()) else {
+                return Queued::Gone;
+            };
+            let since = match files.exit {
+                Some(_) => run::ENDED,
+                None => before.get(element).copied().unwrap_or(now),
+            };
+            gone.insert(element.clone(), since);
+            if files.exit.is_none() && now.saturating_sub(since) < ENDING_GRACE_SECS {
+                Queued::Ending
+            } else {
+                Queued::Gone
+            }
+        })
+        .collect();
+    if !cancelled && gone != before {
+        if let Err(e) = run.write_gone(&gone) {
+            log::warn!("recording the tasks gone from the queue: {e:#}");
+        }
+    }
+    (queued, json!({"slurm_jobs": ids}))
 }
 
 /// Tasks by state.
@@ -480,7 +526,8 @@ fn counts(states: &[TaskState]) -> BTreeMap<&'static str, usize> {
 }
 
 /// A run's state: counts of tasks by state, the unfinished ones, the end of
-/// the failed ones' logs, and the merge's state.
+/// the logs of the failed and lost ones (Slurm's own tells of a memory limit
+/// or a failed node), and the merge's state.
 pub fn status(run: &RunDir) -> Result<Value> {
     let spec = run.spec()?;
     let s = states(run, &spec)?;
@@ -512,11 +559,14 @@ pub fn status(run: &RunDir) -> Result<Value> {
         .map(describe)
         .collect();
     let failed: Vec<Value> = (0..s.states.len())
-        .filter(|&i| s.states[i] == TaskState::Failed)
+        .filter(|&i| matches!(s.states[i], TaskState::Failed | TaskState::Lost))
         .take(FAILED_SHOWN)
         .map(|i| {
             let mut t = describe(i);
             t["log_tail"] = tail(&run.task_file(i, "log"), TAIL_LINES).into();
+            if let Some(element) = s.elements.get(&i) {
+                t["slurm_log_tail"] = tail(&slurm::log_path(run, element), TAIL_LINES).into();
+            }
             t
         })
         .collect();
@@ -599,7 +649,7 @@ impl RunRef {
     }
 }
 
-/// A `cluster_resubmit` call: the run, and what to change in its resources.
+/// A `batch_resubmit` call: the run, and what to change in its resources.
 #[derive(Deserialize)]
 pub struct ResubmitRequest {
     #[serde(flatten)]
@@ -610,8 +660,8 @@ pub struct ResubmitRequest {
 
 /// Run again every task that did not finish, with the call's resources over
 /// the run's (more time or memory after a timeout or an out-of-memory kill).
-/// Refused while any task is queued or running. A task whose inputs changed
-/// since the run was submitted refuses to run (see [`task`]).
+/// Refused while any task is queued or running, or may be. A task whose
+/// inputs changed since the run was submitted refuses to run (see [`task`]).
 pub fn resubmit(req: ResubmitRequest) -> Result<Value> {
     let run = req.run.find()?;
     let mut spec = run.spec()?;

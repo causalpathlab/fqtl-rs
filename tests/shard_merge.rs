@@ -2,30 +2,10 @@
 //! the outputs of the whole run, for every fine-mapping command.
 
 use fqtl_rs::io::parquet::read_table;
-use std::process::{Command, Output};
 
-fn fqtl(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fqtl"))
-        .args(args)
-        .output()
-        .expect("run fqtl")
-}
-
-fn ok(args: &[&str]) {
-    let out = fqtl(args);
-    assert!(
-        out.status.success(),
-        "fqtl {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-/// The error of a run that must fail.
-fn fails(args: &[&str]) -> String {
-    let out = fqtl(args);
-    assert!(!out.status.success(), "fqtl {args:?} should fail");
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{fails, ok};
 
 /// The number of row groups (one per block) of a parquet table.
 fn row_groups(path: &str) -> usize {
@@ -119,14 +99,14 @@ impl Data {
             &self.p("blocks.bed"),
         ];
         args.extend(shared.iter().map(|&a| a.to_owned()));
-        args.extend(["--jobs".into(), "1".into()]);
+        args.extend(["--threads".into(), "1".into()]);
         match command[0] {
             "fit-susie-rss" => {
                 args.extend(["--chromosome", "1", "--sumstat"].map(String::from));
                 args.push(self.p("ss.sumstats.bed.gz"));
             }
             _ => {
-                if command[0] == "fit-susie" {
+                if ["fit-susie", "fit-mtsusie"].contains(&command[0]) {
                     args.extend(["--chromosome".into(), "1".into()]);
                 }
                 args.extend(["--pheno".into(), self.p("pheno2.tsv")]);
@@ -149,9 +129,11 @@ const NUM_SHARDS: usize = 3;
 fn every_fit_command_sharded_and_merged_equals_the_whole_run() {
     let data = Data::new();
     let p = |f: &str| data.p(f);
-    let commands: [(&str, &[&str]); 4] = [
+    let commands: [(&str, &[&str]); 6] = [
         ("natto", &["fit-natto"]),
+        ("mtnatto", &["fit-mtnatto"]),
         ("susie", &["fit-susie"]),
+        ("mtsusie", &["fit-mtsusie"]),
         ("ibss", &["fit-susie-rss"]),
         (
             "mcmc",
@@ -182,8 +164,8 @@ fn every_fit_command_sharded_and_merged_equals_the_whole_run() {
         ok(&merge);
 
         let mut files = vec!["results.parquet", "credible_sets.parquet"];
-        if name == "natto" {
-            files.push("history.parquet");
+        if name.ends_with("natto") {
+            files.extend(["history.parquet", "effects.parquet"]);
         }
         for file in files {
             // as printed: the NATTO history holds NaNs, which equal nothing
@@ -257,7 +239,7 @@ fn cached_ld_bases_give_the_fits_of_computed_ones_and_shard_like_a_fit() {
         "1",
         "--ld-blocks",
         &p("blocks.bed"),
-        "--jobs",
+        "--threads",
         "1",
     ];
     let ld_svd = |out: &str, extra: &[&str]| {
@@ -290,7 +272,7 @@ fn cached_ld_bases_give_the_fits_of_computed_ones_and_shard_like_a_fit() {
     let mut args = vec!["fit-susie-rss", "-o", &rank_out];
     let rank_args = data.args(&["fit-susie-rss"]);
     args.extend(rank_args.iter().skip(1).map(String::as_str));
-    args.extend(["--ld-svd", &cache, "--max-rank", "7"]);
+    args.extend(["--ld-svd", &cache, "--ld-svd-rank", "7"]);
     let err = fails(&args);
-    assert!(err.contains("--max-rank"), "{err}");
+    assert!(err.contains("--ld-svd-rank"), "{err}");
 }

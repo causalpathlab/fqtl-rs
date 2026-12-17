@@ -1,22 +1,27 @@
 //! Argument groups shared by the commands, and their conversion into library settings.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use candle_core::Device;
 use clap::{Args, ValueEnum};
 use fqtl_rs::finemap::blocks::compute_block_shards;
-use fqtl_rs::genomics::annotations::read_gene_annotations;
+use fqtl_rs::genomics::annotations::{read_gene_annotations, Gene};
 use fqtl_rs::genomics::impute::{impute_ld_blocks, ImputeCounts, LdImputeParams};
-use fqtl_rs::io::genotype::GenotypeMatrix;
-use fqtl_rs::io::plink::GenotypeInputParams;
+use fqtl_rs::io::genotype::{filter_individuals, GenotypeMatrix, GenotypeReader};
+use fqtl_rs::io::plink::{read_genotypes, BedReader, GenotypeInputParams};
 use fqtl_rs::io::results::{resolve_chromosome_path, CHROMOSOME_PLACEHOLDER};
 use fqtl_rs::io::text::read_id_table;
 use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
+use fqtl_rs::natto::{compute_ancestry_pcs, Estimator, LogitParams, NattoParams, PipModel};
+use fqtl_rs::stats::multi_trait::TraitCorrelation;
 use fqtl_rs::summary_stats::ld_block::{
-    assign_traits, LdBlock, LdBlockInputParams, LdBlockParams, TraitAssignment,
+    assign_traits, select_ld_blocks, LdBlock, LdBlockInputParams, LdBlockParams, TraitAssignment,
 };
+use fqtl_rs::susie::individual::unusable_traits;
 use log::{info, warn};
 use nalgebra::{DMatrix, DVector};
 use serde::Serialize;
+use std::collections::HashSet;
+use std::ops::Bound::Excluded;
 
 // ── Run: output, threads, seed ───────────────────────────────────────────────
 
@@ -27,6 +32,7 @@ pub struct RunArgs {
     #[arg(
         short,
         long,
+        value_parser = output_prefix,
         help_heading = "Run",
         help = "Output file prefix",
         long_help = "Prefix for every file this run writes.\n\
@@ -40,24 +46,24 @@ pub struct RunArgs {
         help_heading = "Run",
         help = "Number of threads (0 = all cores)"
     )]
-    pub jobs: usize,
+    pub threads: usize,
 }
 
 impl RunArgs {
-    /// Create the output directory and size the global thread pool from `--jobs`.
+    /// Create the output directory and size the global thread pool from `--threads`.
     pub fn init(&self) -> Result<()> {
         fqtl_rs::io::text::mkdir_parent(&self.output)?;
-        if self.jobs > 0 {
+        if self.threads > 0 {
             rayon::ThreadPoolBuilder::new()
-                .num_threads(self.jobs)
+                .num_threads(self.threads)
                 .build_global()
-                .context("setting --jobs")?;
+                .context("setting --threads")?;
         }
         Ok(())
     }
 
-    /// Number of threads in use: `--jobs`, or all cores.
-    pub fn num_jobs(&self) -> usize {
+    /// Number of threads in use: `--threads`, or all cores.
+    pub fn num_threads(&self) -> usize {
         rayon::current_num_threads()
     }
 }
@@ -114,7 +120,7 @@ pub struct ShardArgs {
         long_help = "Fit shard I of N (written I/N, I from 1 to N).\n\
                      A shard fits a stretch of consecutive LD blocks; the N stretches have about equal expected cost.\n\
                      What the blocks share still comes from the whole input: the blocks themselves, the traits of each block, NATTO's default cutoff.\n\
-                     So every shard repeats that work: estimated LD blocks (give --ld-blocks to skip it) and fit-natto's --pc-bed PCs.\n\
+                     So every shard repeats that work: estimated LD blocks (give --ld-blocks to skip it) and the NATTO fits' --pc-bed PCs.\n\
                      Outputs go to {output}.shard-I-of-N.*.\n\
                      `fqtl merge -o {output} {output}.shard-*-of-N` joins them into the outputs of one run."
     )]
@@ -301,7 +307,7 @@ pub struct LdBlockArgs {
         help_heading = "LD Blocks",
         help = "LD block file (BED: chr, start, end); estimated if omitted",
         long_help = "LD block file in BED format (chr, start, end).\n\
-                     Each block is fine-mapped independently.\n\
+                     Each block is fine-mapped independently; variants in none are left out, with a warning.\n\
                      If omitted, blocks are estimated from the genotypes via Nystrom and rSVD embedding distances."
     )]
     pub ld_blocks: Option<Box<str>>,
@@ -322,7 +328,7 @@ pub struct LdBlockArgs {
         help_heading = "LD Blocks",
         help = "rSVD rank for LD block estimation"
     )]
-    pub ld_rank: usize,
+    pub block_rank: usize,
 
     #[arg(
         long,
@@ -350,7 +356,7 @@ impl LdBlockArgs {
             file: self.ld_blocks.clone(),
             estimate: LdBlockParams {
                 num_landmarks: self.num_landmarks,
-                num_components: self.ld_rank,
+                num_components: self.block_rank,
                 min_block_snps: Some(self.min_block_snps),
                 max_block_snps: Some(self.max_block_snps),
                 seed,
@@ -365,7 +371,7 @@ impl LdBlockArgs {
 #[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MissingCalls {
-    /// Leave them to the fit: fit-natto leaves each out of its variant's fit; fit-susie fills each with its variant's mean
+    /// Leave them to the fit: the NATTO fits leave each out of its variant's fit; fit-susie and fit-mtsusie fill each with its variant's mean
     #[default]
     None,
     /// Fill them from LD first, as `fqtl impute` does, among the fit's individuals; the calls it cannot make go to the fit as missing
@@ -444,6 +450,12 @@ impl LdImputeArgs {
 /// `--impute-missing`, with its LD settings, of a fit on genotypes.
 #[derive(Args, Debug, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
+#[command(
+    mut_arg("num_neighbours", |a| a.long("impute-num-neighbours")),
+    mut_arg("ridge", |a| a.long("impute-ridge")),
+    mut_arg("max_distance", |a| a.long("impute-max-distance")),
+    mut_arg("min_r2", |a| a.long("impute-min-r2")),
+)]
 pub struct MissingCallArgs {
     #[arg(
         long,
@@ -455,8 +467,18 @@ pub struct MissingCallArgs {
     pub impute_missing: MissingCalls,
 
     #[command(flatten)]
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "serialize_impute_flags")]
     pub ld: LdImputeArgs,
+}
+
+/// The LD settings under their flags in a fit, `impute-*`.
+fn serialize_impute_flags<S: serde::Serializer>(
+    ld: &LdImputeArgs,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    let flags = serde_json::to_value(ld).map_err(serde::ser::Error::custom)?;
+    let flags = flags.as_object().into_iter().flatten();
+    s.collect_map(flags.map(|(flag, v)| (format!("impute-{flag}"), v)))
 }
 
 impl MissingCallArgs {
@@ -513,7 +535,39 @@ pub struct SusieModelArgs {
     pub prior_var: Option<f32>,
 }
 
+/// IBSS settings shared by `fit-susie` and `fit-mtsusie`.
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct IbssArgs {
+    #[arg(
+        value_parser = at_least(1),
+        long,
+        default_value_t = 100,
+        help_heading = "Algorithm",
+        help = "Max IBSS sweeps"
+    )]
+    pub num_iterations: usize,
+
+    #[arg(
+        long,
+        value_parser = non_negative::<f64>(),
+        default_value_t = 1e-3,
+        help_heading = "Algorithm",
+        help = "ELBO convergence tolerance"
+    )]
+    pub tol: f64,
+}
+
 // ── Value checks (clap reports a failure with the flag's name) ─────────────
+
+/// An output prefix: the start of file names, not a folder.
+pub fn output_prefix(s: &str) -> Result<Box<str>> {
+    ensure!(
+        !s.is_empty() && !s.ends_with('/'),
+        "must end in the start of file names, like '{s}run'"
+    );
+    Ok(s.into())
+}
 
 /// A count of at least `min`.
 pub fn at_least(min: usize) -> impl Fn(&str) -> Result<usize> + Clone + Send + Sync + 'static {
@@ -592,38 +646,42 @@ pub struct GeneArgs {
     pub genes: Option<Box<str>>,
 }
 
+/// The genes of the `--genes` file `path`, on `chromosome` if given; an error
+/// if there are none.
+pub fn read_genes(path: &str, chromosome: Option<&str>) -> Result<Vec<Gene>> {
+    let genes = read_gene_annotations(path, chromosome, None, None, 0)?.genes;
+    ensure!(
+        !genes.is_empty(),
+        "--genes {path}: no genes read{} (BED files must end in .bed or .bed.gz)",
+        chromosome.map_or(String::new(), |c| format!(" on chromosome {c}"))
+    );
+    Ok(genes)
+}
+
 impl GeneArgs {
     /// Assign the traits `names` to `blocks`: by TSS with `--genes`, else every
-    /// trait to every block. Skipped traits are logged.
+    /// trait to every block. The `unusable` ones, which cannot be fitted (with
+    /// the reasons), go to none, and lead the skipped ones; those skipped here
+    /// are logged. An error if no trait is left.
     pub fn assign(
         &self,
         blocks: &[LdBlock],
         geno: &GenotypeMatrix,
         names: &[Box<str>],
         chromosome: Option<&str>,
+        unusable: Vec<(usize, String)>,
     ) -> Result<TraitAssignment> {
         let genes = match self.genes.as_deref() {
             None => None,
-            Some(path) => {
-                let genes = read_gene_annotations(path, chromosome, None, None, 0)?.genes;
-                ensure!(
-                    !genes.is_empty(),
-                    "--genes {path}: no genes read{} (BED files must end in .bed or .bed.gz)",
-                    chromosome.map_or(String::new(), |c| format!(" on chromosome {c}"))
-                );
-                Some(genes)
-            }
+            Some(path) => Some(read_genes(path, chromosome)?),
         };
-        let out = assign_traits(
+        let mut out = assign_traits(
             blocks,
             &geno.chromosomes,
             &geno.positions,
             names,
             genes.as_deref(),
         );
-        for (t, why) in &out.skipped {
-            warn!("trait {}: {why}; not fitted", names[*t]);
-        }
         if genes.is_some() {
             let placed: usize = out.per_block.iter().map(Vec::len).sum();
             ensure!(
@@ -636,8 +694,33 @@ impl GeneArgs {
                 out.per_block.iter().filter(|b| !b.is_empty()).count()
             );
         }
+        let is_unusable: HashSet<usize> = unusable.iter().map(|&(t, _)| t).collect();
+        for traits in &mut out.per_block {
+            traits.retain(|t| !is_unusable.contains(t));
+        }
+        out.skipped.retain(|(t, _)| !is_unusable.contains(t));
+        warn_skipped(names, &out.skipped);
+        out.skipped.splice(0..0, unusable);
+        if out.per_block.iter().all(Vec::is_empty) {
+            return Err(no_trait(names, &out.skipped));
+        }
         Ok(out)
     }
+}
+
+/// Log the `skipped` traits, with the reasons.
+pub fn warn_skipped(names: &[Box<str>], skipped: &[(usize, String)]) {
+    for (t, why) in skipped {
+        warn!("trait {}: {why}; not fitted", names[*t]);
+    }
+}
+
+/// The error of a run whose traits are all `skipped`, with the first reason.
+fn no_trait(names: &[Box<str>], skipped: &[(usize, String)]) -> anyhow::Error {
+    let why = skipped.first().map_or(String::new(), |(t, why)| {
+        format!(" (trait {}: {why})", names[*t])
+    });
+    anyhow!("no trait can be fitted{why}")
 }
 
 /// Traits that were not fitted, with the reason, for the parameters JSON.
@@ -696,7 +779,7 @@ pub struct PhenotypeArgs {
             "Covariate tables, comma-separated (paths cannot contain commas).\n\
              Each has a header and the individual id in its first column.\n",
             table_formats!(),
-            "\nTheir columns are joined by id: known covariates, `fqtl pcs` ancestry or expression PCs.\n\
+            "\nTheir columns are joined by id: known covariates, `fqtl pca` ancestry or expression PCs.\n\
                      {chr} in a path stands for --chromosome.\n\
                      For example, pcs.loco-{chr}.pcs.tsv.gz picks the PCs that leave the fitted chromosome out.\n\
                      A missing covariate (NA, a non-numeric cell, or no row for the individual) is filled with that covariate's observed mean.\n\
@@ -718,6 +801,58 @@ pub struct Phenotype {
     pub w: DMatrix<f64>,
 }
 
+/// The genotypes (a missing call is NaN) and phenotypes of the individuals
+/// with both.
+fn read_individuals(
+    genotypes: &GenotypeArgs,
+    phenotype: &PhenotypeArgs,
+) -> Result<(GenotypeMatrix, Phenotype)> {
+    let mut geno = read_genotypes(&GenotypeInputParams {
+        fill_missing_by_mean: false,
+        ..GenotypeInputParams::from(genotypes)
+    })?;
+    let pheno = phenotype.read(&geno, genotypes.chromosome.as_deref())?;
+    filter_individuals(&mut geno, &pheno.keep);
+    Ok((geno, pheno))
+}
+
+/// The genotypes and phenotypes of a SuSiE fit on individual-level data.
+pub struct SusieData {
+    /// The genotypes of the individuals kept; a missing call is NaN.
+    pub geno: GenotypeMatrix,
+    pub pheno: Phenotype,
+    /// Traits that cannot be fitted ([`unusable_traits`]), with the reason.
+    pub skipped: Vec<(usize, String)>,
+}
+
+impl SusieData {
+    /// Read the tables for `command`, warning of the traits skipped. Missing
+    /// calls stay missing: each block fills them with the variant's mean.
+    pub fn read(
+        command: &str,
+        genotypes: &GenotypeArgs,
+        phenotype: &PhenotypeArgs,
+    ) -> Result<Self> {
+        let (geno, pheno) = read_individuals(genotypes, phenotype)?;
+        let n = geno.num_individuals();
+        ensure!(n > 2, "{command}: only {n} individuals with complete data");
+        info!(
+            "{command}: {} individuals, {} variants, {} traits, {} covariates",
+            n,
+            geno.num_snps(),
+            pheno.names.len(),
+            pheno.w.ncols()
+        );
+        let skipped = unusable_traits(&pheno.y, &pheno.w);
+        warn_skipped(&pheno.names, &skipped);
+        Ok(Self {
+            geno,
+            pheno,
+            skipped,
+        })
+    }
+}
+
 impl PhenotypeArgs {
     /// Read the tables and keep the genotyped individuals with at least one
     /// observed phenotype. Other missing phenotypes stay NaN: each trait leaves
@@ -728,6 +863,9 @@ impl PhenotypeArgs {
         let pheno = read_id_table(&self.pheno)?;
         if pheno.names.is_empty() {
             bail!("{} has no phenotype column after the id column", self.pheno);
+        }
+        if let Some(c) = first_repeated(&self.pheno_cols) {
+            bail!("--pheno-cols names '{c}' twice");
         }
         let cols: Vec<usize> = if self.pheno_cols.is_empty() {
             (0..pheno.names.len()).collect()
@@ -743,13 +881,17 @@ impl PhenotypeArgs {
                 })
                 .collect::<Result<_>>()?
         };
+        let asked: HashSet<_> = cols.iter().map(|&c| &pheno.names[c]).collect();
+        if let Some(name) = first_repeated(pheno.names.iter().filter(|n| asked.contains(n))) {
+            bail!("{} has a column '{name}' twice", self.pheno);
+        }
         let paths = self
             .covar
             .iter()
             .map(|path| covariate_path(path, chromosome))
             .collect::<Result<Vec<_>>>()?;
-        if let Some(dup) = (1..paths.len()).find(|&i| paths[..i].contains(&paths[i])) {
-            bail!("--covar {} is given twice", paths[dup]);
+        if let Some(path) = first_repeated(&paths) {
+            bail!("--covar {path} is given twice");
         }
         let covar = paths
             .into_iter()
@@ -774,6 +916,12 @@ impl PhenotypeArgs {
         }
         // each kept individual's table rows, looked up once
         let ids = || keep.iter().map(|&i| &geno.individual_ids[i]);
+        if let Some(id) = first_repeated(ids()) {
+            bail!(
+                "the genotypes have the individual id '{id}' twice: the phenotype is joined by \
+                 individual id alone (not family id), so each must be unique"
+            );
+        }
         let y_rows: Vec<&[f64]> = ids().map(|id| pheno.rows[id].as_slice()).collect();
         let y = DMatrix::from_fn(n, cols.len(), |r, c| {
             let v = y_rows[r][cols[c]];
@@ -812,8 +960,14 @@ impl PhenotypeArgs {
     }
 }
 
+/// The first item seen before.
+fn first_repeated<T: std::hash::Hash + Eq + Copy>(items: impl IntoIterator<Item = T>) -> Option<T> {
+    let mut seen = HashSet::new();
+    items.into_iter().find(|&x| !seen.insert(x))
+}
+
 /// A `--covar` path with `{chr}` replaced by the fitted chromosome's
-/// canonical name, as `fqtl pcs --loco` names its files.
+/// canonical name, as `fqtl pca --loco` names its files.
 fn covariate_path(path: &str, chromosome: Option<&str>) -> Result<String> {
     if !path.contains(CHROMOSOME_PLACEHOLDER) {
         return Ok(path.to_owned());
@@ -870,6 +1024,303 @@ fn covariates_with_indicators(w: &DMatrix<f64>, names: &[Box<str>]) -> Result<DM
     } else {
         DMatrix::from_columns(&cols)
     })
+}
+
+// ── Traits fitted together ───────────────────────────────────────────────────
+
+/// Warn when one pair of traits is correlated above this: a few near-copies
+/// among many traits hardly move the typical correlation.
+const MAX_PAIR_CORRELATION: f64 = 0.5;
+
+/// The traits that are fitted: all of `names` but the `skipped`, and an error
+/// if that leaves none.
+pub fn fitted_traits(names: &[Box<str>], skipped: &[(usize, String)]) -> Result<Vec<usize>> {
+    let traits: Vec<usize> = (0..names.len())
+        .filter(|t| skipped.iter().all(|(s, _)| s != t))
+        .collect();
+    if traits.is_empty() {
+        return Err(no_trait(names, skipped));
+    }
+    Ok(traits)
+}
+
+/// The LD blocks of `geno`, each to fit `traits` in, and the numbers of those
+/// this shard fits, whose missing calls are filled as `missing` says.
+pub fn joint_blocks(
+    geno: &mut GenotypeMatrix,
+    traits: &[usize],
+    ld: &LdBlockArgs,
+    missing: &MissingCallArgs,
+    shard: &ShardArgs,
+    seed: u64,
+) -> Result<(Vec<LdBlock>, Vec<usize>)> {
+    let blocks = select_ld_blocks(geno, &ld.to_params(seed))?;
+    info!("Using {} LD blocks", blocks.len());
+    let per_block = vec![traits.to_vec(); blocks.len()];
+    let selected = shard.blocks(&block_costs(&blocks, &per_block));
+    missing.apply(geno, &blocks, &per_block, &selected)?;
+    Ok((blocks, selected))
+}
+
+/// Log the typical correlation the covariates leave between the traits and
+/// return it, with a warning of a pair of near-copies; `name` gives a trait's
+/// name.
+pub fn report_trait_correlation<'a>(
+    correlation: &TraitCorrelation,
+    name: impl Fn(usize) -> &'a str,
+) -> f64 {
+    info!(
+        "correlation the covariates leave between traits: {:.2}",
+        correlation.typical
+    );
+    if let Some((s, t, size)) = correlation.closest.filter(|c| c.2 > MAX_PAIR_CORRELATION) {
+        warn!(
+            "traits {} and {} have a correlation of {size:.2} given the covariates: near-copies \
+             count the same evidence more than once, and can give false credible sets",
+            name(s),
+            name(t)
+        );
+    }
+    // rounded: the shards of a run, on different machines, must agree
+    (correlation.typical * 1e4).round() / 1e4
+}
+
+/// Warn that the correlation left between the traits, which a joint fit takes
+/// as independent, is too high, with what it does to the fit.
+pub fn warn_correlated_traits(correlation: f64, consequence: &str) {
+    warn!(
+        "the covariates leave a correlation of {correlation:.2} between traits, which the model \
+         takes as independent: if it is an environment they share, {consequence}. Add covariates \
+         that carry it, e.g. expression PCs of other genes (fqtl pca --pheno --loco)"
+    );
+}
+
+// ── NATTO ────────────────────────────────────────────────────────────────────
+
+/// How each cut's contrast adjusts for the outcome.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NattoEstimator {
+    /// With a cross-fitted kernel-ridge expected outcome shared by both arms
+    Aipw,
+    /// With a constant expected outcome: the Hájek contrast
+    Hajek,
+}
+
+impl From<NattoEstimator> for Estimator {
+    fn from(e: NattoEstimator) -> Self {
+        match e {
+            NattoEstimator::Aipw => Estimator::Aipw,
+            NattoEstimator::Hajek => Estimator::Hajek,
+        }
+    }
+}
+
+/// What gives the variants' Bayes factors, and so the PIPs.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NattoPip {
+    /// Both cuts' contrasts jointly, as asymptotically normal estimates
+    AsymptoticNormality,
+    /// The variant's propensity with the trait against without it, over four
+    /// modes of action: 0|12, 01|2, 1|02 and additive
+    Nested,
+}
+
+impl From<NattoPip> for PipModel {
+    fn from(p: NattoPip) -> Self {
+        match p {
+            NattoPip::AsymptoticNormality => PipModel::AsymptoticNormality,
+            NattoPip::Nested => PipModel::Nested,
+        }
+    }
+}
+
+/// NATTO's settings, shared by `fit-natto` and `fit-mtnatto`.
+#[derive(Args, Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct NattoArgs {
+    #[arg(
+        long,
+        help_heading = "Ancestry",
+        help = "PLINK BED prefix of genome-wide variants; its top PCs join the covariates"
+    )]
+    pub pc_bed: Option<Box<str>>,
+
+    #[arg(
+        value_parser = at_least(1),
+        long,
+        default_value_t = 5,
+        help_heading = "Ancestry",
+        help = "Number of PCs from --pc-bed"
+    )]
+    pub num_pcs: usize,
+
+    #[arg(
+        value_parser = at_least(1),
+        short = 'L',
+        long,
+        default_value_t = 10,
+        help_heading = "NATTO",
+        help = "Maximum number of selections L"
+    )]
+    pub num_components: usize,
+
+    #[arg(
+        value_parser = at_least(2),
+        long,
+        default_value_t = 5,
+        help_heading = "NATTO",
+        help = "Cross-fitting folds"
+    )]
+    pub num_folds: usize,
+
+    #[arg(
+        long,
+        value_parser = within((Excluded(0.0), Excluded(1.0))),
+        default_value_t = 0.95,
+        help_heading = "NATTO",
+        help = "Credible-set coverage"
+    )]
+    pub coverage: f64,
+
+    #[arg(
+        long,
+        value_parser = positive::<f64>(),
+        help_heading = "NATTO",
+        help = "Stopping cutoff on |z| (default: Bonferroni, qnorm(1 - 0.05/(2p)))",
+        long_help = "Stopping cutoff on |z|.\n\
+                     Default: Bonferroni, qnorm(1 - 0.05/(2p)).\n\
+                     Here p is the number of variants each trait is tested at: all variants, or with --genes the variants of the trait's block."
+    )]
+    pub cutoff: Option<f64>,
+
+    #[arg(
+        long,
+        value_parser = positive::<f64>(),
+        default_value_t = 0.2,
+        help_heading = "NATTO",
+        help = "ABF prior sd of an effect, as a fraction of sd(y)"
+    )]
+    pub prior_sd_ratio: f64,
+
+    #[arg(
+        long,
+        default_value_t = 10,
+        help_heading = "NATTO",
+        help = "Drop a cut if an arm has fewer samples in a training fold"
+    )]
+    pub min_arm: usize,
+
+    #[arg(
+        long,
+        default_value_t = 20.0,
+        help_heading = "NATTO",
+        help = "Drop a cut if its smaller arm's effective sample size under overlap weights is below this"
+    )]
+    pub min_arm_ess: f64,
+
+    #[arg(
+        value_parser = at_least(1),
+        long,
+        default_value_t = LogitParams::default().max_iter,
+        help_heading = "NATTO",
+        help = "Newton iterations a propensity fit takes at most; a cut whose fit needs more is left out"
+    )]
+    pub propensity_num_iterations: usize,
+
+    #[arg(
+        long,
+        value_parser = positive::<f64>(),
+        default_value_t = LogitParams::default().tol,
+        help_heading = "NATTO",
+        help = "Propensity fits stop once a Newton step changes the penalized log-likelihood by at most this times 1 + |log-likelihood|"
+    )]
+    pub propensity_tol: f64,
+
+    #[arg(
+        long,
+        default_value_t = NattoParams::default().backfit_sweeps,
+        help_heading = "NATTO",
+        help = "Backfitting sweeps after the forward rounds, at most (0 = off): they stop once one changes no effect"
+    )]
+    pub backfit_sweeps: usize,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = NattoEstimator::Aipw,
+        help_heading = "NATTO",
+        help = "Contrast of each cut"
+    )]
+    pub estimator: NattoEstimator,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = NattoPip::AsymptoticNormality,
+        help_heading = "NATTO",
+        help = "What the PIPs are computed from, and so which variants are selected; each effect is estimated and tested the same way",
+    )]
+    pub pip: NattoPip,
+}
+
+impl NattoArgs {
+    /// The library's settings, with `cutoff` where `--cutoff` is not given.
+    pub fn to_params(&self, seed: u64, cutoff: Option<f64>) -> NattoParams {
+        NattoParams {
+            num_components: self.num_components,
+            num_folds: self.num_folds,
+            coverage: self.coverage,
+            cutoff: self.cutoff.or(cutoff),
+            prior_sd_ratio: self.prior_sd_ratio,
+            min_arm: self.min_arm,
+            min_arm_ess: self.min_arm_ess,
+            propensity_max_iter: self.propensity_num_iterations,
+            propensity_tol: self.propensity_tol,
+            seed,
+            backfit_sweeps: self.backfit_sweeps,
+            estimator: self.estimator.into(),
+            pip: self.pip.into(),
+            ..NattoParams::default()
+        }
+    }
+}
+
+/// The genotypes, phenotypes and covariates of a NATTO fit.
+pub struct NattoData {
+    /// The genotypes of the individuals kept. A missing call is NaN (unless
+    /// imputed): it is left out of its own variant's fits.
+    pub geno: GenotypeMatrix,
+    /// With the PCs of `--pc-bed` among its covariates.
+    pub pheno: Phenotype,
+}
+
+impl NattoData {
+    /// Read the tables for `command`.
+    pub fn read(
+        command: &str,
+        genotypes: &GenotypeArgs,
+        phenotype: &PhenotypeArgs,
+        natto: &NattoArgs,
+    ) -> Result<Self> {
+        let (geno, mut pheno) = read_individuals(genotypes, phenotype)?;
+        info!(
+            "{command}: {} individuals, {} variants, {} traits",
+            geno.num_individuals(),
+            geno.num_snps(),
+            pheno.names.len()
+        );
+        if let Some(prefix) = &natto.pc_bed {
+            let gw = BedReader::new(prefix)?.read(None, None)?;
+            let pcs = compute_ancestry_pcs(&gw, &geno, natto.num_pcs)
+                .with_context(|| format!("--pc-bed {prefix}"))?;
+            let q = pheno.w.ncols();
+            pheno.w = pheno.w.resize_horizontally(q + pcs.ncols(), 0.0);
+            pheno.w.columns_mut(q, pcs.ncols()).copy_from(&pcs);
+        }
+        Ok(Self { geno, pheno })
+    }
 }
 
 #[cfg(test)]

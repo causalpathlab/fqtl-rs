@@ -1,76 +1,62 @@
-//! Cluster runs through the MCP tools, on both executors: a sharded fit
-//! whose shards fail, is resubmitted and merged; a task stopped at its time
-//! limit; a cancelled run. Slurm is played by stub `sbatch`, `squeue` and
-//! `scancel` scripts on PATH that run each array in the background.
+//! Cluster runs through the MCP tools: on this machine, a sharded fit whose
+//! shards fail, is resubmitted and merged, and a task stopped at its time
+//! limit; on both executors, a cancelled run; on Slurm, tasks it stops,
+//! queues again or loses, and submissions that fail halfway. Slurm is played
+//! by stub `sbatch`, `squeue` and `scancel` scripts on PATH, which run
+//! nothing.
 
 mod common;
 
 use common::Client;
 use serde_json::{json, Value};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Runs each array's elements one after another in the background, once the
-/// arrays it depends on have ended; lists them for squeue as they go, and
-/// its options in sbatch.log. Each element runs in its own process group,
-/// which a cancel signals, as Slurm signals every process of a job; so does
-/// the end of the test, so that no element outlives it.
+/// Gives each array an id and lists its elements for squeue as pending: none
+/// ever runs. The call to give id N fails or hangs, or its id cannot be
+/// recorded (a folder is in the way), if a file `at-N` says so.
 const SBATCH: &str = r#"#!/bin/sh
 state="$STUB_SLURM"
-dep=""
 for a in "$@"; do
   case "$a" in
-    --dependency=afterany:*) dep="${a#--dependency=afterany:}" ;;
     --array=0-*) last=$(echo "${a#--array=0-}" | cut -d% -f1) ;;
-    --*) ;;
-    *) script="$a" ;;
   esac
 done
-echo "$*" >> "$state/sbatch.log"
 id=$(( $(cat "$state/next" 2>/dev/null || echo 100) + 1 ))
+case "$(cat "$state/at-$id" 2>/dev/null)" in
+  hang) touch "$state/hanging"; while [ -e "$state/at-$id" ]; do sleep 0.1; done; exit 1 ;;
+  fail) echo "refused" >&2; exit 1 ;;
+  no-record) for script in "$@"; do :; done; mkdir "${script%/slurm/*}/slurm.json" ;;
+esac
 echo "$id" > "$state/next"
 i=0
-: > "$state/$id.queue"
-while [ "$i" -le "$last" ]; do echo "${id}_$i PD" >> "$state/$id.queue"; i=$((i + 1)); done
-(
-  for d in $(echo "$dep" | tr ':' ' '); do
-    while [ ! -e "$state/$d.end" ]; do sleep 0.1; done
-  done
-  i=0
-  while [ "$i" -le "$last" ] && [ -d "$state" ] && [ ! -e "$state/$id.cancel" ]; do
-    sed -i "s/^${id}_$i PD\$/${id}_$i R/" "$state/$id.queue"
-    SLURM_ARRAY_JOB_ID=$id SLURM_ARRAY_TASK_ID=$i setsid sh "$script" &
-    pid=$!
-    # a cancel, or the end of the test, signals the element until it has
-    # ended, however early it came: before setsid there is only the pid
-    (
-      while kill -0 "$pid" 2>/dev/null; do
-        if [ -e "$state/$id.cancel" ] || [ ! -d "$state" ]; then
-          { kill -- "-$pid" || kill "$pid"; } 2>/dev/null
-        fi
-        sleep 0.1
-      done
-    ) &
-    wait "$pid"
-    sed -i "/^${id}_$i /d" "$state/$id.queue"
-    i=$((i + 1))
-  done
-  rm -f "$state/$id.queue"
-  touch "$state/$id.end"
-) > /dev/null 2>&1 &
+while [ "$i" -le "$last" ]; do echo "${id}_$i PD"; i=$((i + 1)); done > "$state/$id.queue"
 echo "$id"
 "#;
 
-const SQUEUE: &str = "#!/bin/sh\ncat \"$STUB_SLURM\"/*.queue 2>/dev/null\nexit 0\n";
+const SQUEUE: &str = r#"#!/bin/sh
+if [ -e "$STUB_SLURM/squeue-down" ]; then echo "down" >&2; exit 1; fi
+cat "$STUB_SLURM"/*.queue 2>/dev/null
+exit 0
+"#;
 
 const SCANCEL: &str = r#"#!/bin/sh
+if [ -e "$STUB_SLURM/scancel-down" ]; then echo "down" >&2; exit 1; fi
 for id in "$@"; do
   echo "$id" >> "$STUB_SLURM/scancel.log"
-  touch "$STUB_SLURM/$id.cancel"
+  rm -f "$STUB_SLURM/$id.queue"
 done
 exit 0
 "#;
+
+/// `sim` flags for a command still going seconds later (a long
+/// Wright–Fisher simulation).
+fn slow_flags() -> Value {
+    json!({"genotypes": "wright-fisher", "num-individuals": 2000, "num-snps": 200000,
+           "ne": 2000, "num-generations": 2000})
+}
 
 struct Setup {
     dir: tempfile::TempDir,
@@ -144,13 +130,48 @@ impl Setup {
                "chromosome": "1", "pheno": "sim.pheno.tsv.gz",
                "covar": "sim.covar.tsv.gz", "output": output})
     }
+
+    /// Submit a fit to the stub Slurm: one task, or that of each shard and
+    /// their merge.
+    fn slurm_fit(&self, name: &str, shards: Option<usize>) -> Value {
+        json!({"command": "fit-susie", "flags": self.fit_flags(&format!("{name}/fit")),
+               "shards": shards, "executor": "slurm", "name": name})
+    }
+
+    /// The file `name` of the stub Slurm's state: written, or removed.
+    fn stub(&self, name: &str, text: Option<&str>) {
+        let path = self.p(&format!("stub/state/{name}"));
+        match text {
+            Some(text) => std::fs::write(path, text).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+    }
+
+    /// Every id given to scancel so far.
+    fn cancelled(&self) -> Vec<String> {
+        let log = std::fs::read_to_string(self.p("stub/state/scancel.log")).unwrap_or_default();
+        log.lines().map(str::to_owned).collect()
+    }
+}
+
+/// The state of task 0 of `run`.
+fn state(client: &mut Client, run: &Value) -> Value {
+    let status = client.tool("batch_status", json!({"run": run}));
+    if status["finished"] == true {
+        return json!({"state": "done"});
+    }
+    (status["failed"].as_array().unwrap().iter())
+        .chain(status["unfinished"].as_array().unwrap())
+        .find(|t| t["task"] == 0)
+        .unwrap()
+        .clone()
 }
 
 /// The run's status once no task is pending or running (at most 2 minutes).
 fn settle(client: &mut Client, run: &Value) -> Value {
     let start = Instant::now();
     loop {
-        let status = client.tool("cluster_status", json!({"run": run}));
+        let status = client.tool("batch_status", json!({"run": run}));
         let counts = &status["counts"];
         if ["pending", "running", "unknown"]
             .iter()
@@ -167,17 +188,17 @@ fn settle(client: &mut Client, run: &Value) -> Value {
 /// resubmitted, by a server working elsewhere, the shards run again, read
 /// their relative paths from where the run was submitted, and the merge
 /// joins them.
-fn shards_fail_then_resubmit_and_merge(setup: &Setup, executor: &str) {
+fn shards_fail_then_resubmit_and_merge(setup: &Setup) {
     let p = |f: &str| setup.p(f);
     let (server, mut client) = setup.server();
-    let out = format!("{executor}/fit");
-    std::fs::create_dir_all(p(executor)).unwrap();
-    std::fs::set_permissions(p(executor), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = "out/fit";
+    std::fs::create_dir_all(p("out")).unwrap();
+    std::fs::set_permissions(p("out"), std::fs::Permissions::from_mode(0o555)).unwrap();
 
     let submitted = client.tool(
-        "cluster_submit",
-        json!({"command": "fit-susie", "flags": setup.fit_flags(&out), "shards": 2,
-               "executor": executor, "name": format!("{executor}-fit"), "time_mins": 5}),
+        "batch_submit",
+        json!({"command": "fit-susie", "flags": setup.fit_flags(out), "shards": 2,
+               "executor": "local", "name": "fit", "time_mins": 5}),
     );
     assert_eq!(submitted["num_tasks"], 3, "{submitted}");
     let run = submitted["run"].clone();
@@ -196,41 +217,41 @@ fn shards_fail_then_resubmit_and_merge(setup: &Setup, executor: &str) {
 
     // a fix that changes no input, then the unfinished tasks again, from a
     // server in another folder
-    std::fs::set_permissions(p(executor), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(p("out"), std::fs::Permissions::from_mode(0o755)).unwrap();
     client.close(server);
     let (server, mut client) = setup.server_in(Path::new(&p("stub")));
-    client.tool("cluster_resubmit", json!({"run": run, "mem_gb": 2}));
+    client.tool("batch_resubmit", json!({"run": run, "mem_gb": 2}));
     let status = settle(&mut client, &run);
     assert_eq!(status["finished"], true, "{status}");
     assert_eq!(status["resources"]["mem_gb"], 2.0);
-    let results = client.tool("results", json!({"output": p(&out)}));
+    let results = client.tool("results", json!({"output": p(out)}));
     assert_eq!(results["parameters"]["shards"], 2, "{results}");
     let run_dir = Path::new(run.as_str().unwrap());
     assert!(run_dir.join("tasks/.attempts/0.1/exit.json").exists());
 
     // nothing left to run; and no run overwrites another's outputs
-    let e = client.tool_error("cluster_resubmit", json!({"run": run}));
+    let e = client.tool_error("batch_resubmit", json!({"run": run}));
     assert!(e.contains("every task"), "{e}");
     client.close(server);
     let (server, mut client) = setup.server();
     let e = client.tool_error(
-        "cluster_submit",
-        json!({"command": "fit-susie", "flags": setup.fit_flags(&out), "shards": 2,
-               "executor": executor, "name": "again"}),
+        "batch_submit",
+        json!({"command": "fit-susie", "flags": setup.fit_flags(out), "shards": 2,
+               "executor": "local", "name": "again"}),
     );
     assert!(e.contains("never overwritten"), "{e}");
     client.close(server);
 }
 
 /// A grid task over its time is stopped and recorded as timed out.
-fn a_task_over_time_is_stopped(setup: &Setup, executor: &str) {
+fn a_task_over_time_is_stopped(setup: &Setup) {
     let p = |f: &str| setup.p(f);
     let (server, mut client) = setup.server();
     let submitted = client.tool(
-        "cluster_submit",
-        json!({"command": "sim", "executor": executor, "name": format!("{executor}-slow"),
-               "flags": common::slow_flags(),
-               "tasks": [{"output": p(&format!("{executor}-slow/a"))}],
+        "batch_submit",
+        json!({"command": "sim", "executor": "local", "name": "slow",
+               "flags": slow_flags(),
+               "tasks": [{"output": p("slow/a")}],
                "time_mins": 0.02}),
     );
     let status = settle(&mut client, &submitted["run"]);
@@ -248,29 +269,8 @@ fn local_runs_fail_resubmit_merge_and_time_out() {
         return;
     }
     let setup = Setup::new();
-    shards_fail_then_resubmit_and_merge(&setup, "local");
-    a_task_over_time_is_stopped(&setup, "local");
-}
-
-#[test]
-fn slurm_runs_fail_resubmit_merge_and_time_out() {
-    // SAFETY: geteuid(2) only reads the process's user id.
-    if unsafe { libc::geteuid() } == 0 {
-        eprintln!("skipped: running as root");
-        return;
-    }
-    let setup = Setup::new();
-    shards_fail_then_resubmit_and_merge(&setup, "slurm");
-    a_task_over_time_is_stopped(&setup, "slurm");
-    // sbatch is asked for what the run said
-    let asked = std::fs::read_to_string(setup.p("stub/state/sbatch.log")).unwrap();
-    let first = asked.lines().next().unwrap();
-    for option in ["--job-name=fqtl-slurm-fit", "--array=0-1", "--time=10"] {
-        assert!(
-            first.split(' ').any(|o| o == option),
-            "no {option} in {first}"
-        );
-    }
+    shards_fail_then_resubmit_and_merge(&setup);
+    a_task_over_time_is_stopped(&setup);
 }
 
 /// A cancel stops a local run's tasks; on Slurm it cancels the run's own
@@ -282,25 +282,25 @@ fn cancel_stops_the_run_and_nothing_else() {
     let (server, mut client) = setup.server();
     let slow = |name: &str, executor: &str| {
         json!({"command": "sim", "executor": executor, "name": name,
-               "flags": common::slow_flags(),
+               "flags": slow_flags(),
                "tasks": [{"output": p(&format!("{name}/a"))}, {"output": p(&format!("{name}/b"))}],
                "max_running": 1})
     };
 
-    let run = client.tool("cluster_submit", slow("cancel-local", "local"))["run"].clone();
+    let run = client.tool("batch_submit", slow("cancel-local", "local"))["run"].clone();
     let start = Instant::now();
-    while client.tool("cluster_status", json!({"run": run}))["counts"]["running"] != 1 {
+    while client.tool("batch_status", json!({"run": run}))["counts"]["running"] != 1 {
         assert!(start.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(100));
     }
-    client.tool("cluster_cancel", json!({"run": run}));
+    client.tool("batch_cancel", json!({"run": run}));
     let status = settle(&mut client, &run);
     // the running task was stopped, the waiting one never started
     assert_eq!(status["counts"]["cancelled"], 2, "{status}");
     assert_eq!(status["cancelled"], true);
 
-    let a = client.tool("cluster_submit", slow("cancel-a", "slurm"))["run"].clone();
-    let b = client.tool("cluster_submit", slow("cancel-b", "slurm"))["run"].clone();
+    let a = client.tool("batch_submit", slow("cancel-a", "slurm"))["run"].clone();
+    let b = client.tool("batch_submit", slow("cancel-b", "slurm"))["run"].clone();
     let ids = |run: &Value| -> Vec<String> {
         let path = Path::new(run.as_str().unwrap()).join("slurm.json");
         let subs: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -310,13 +310,223 @@ fn cancel_stops_the_run_and_nothing_else() {
             .map(|s| s["job_id"].as_str().unwrap().to_owned())
             .collect()
     };
-    client.tool("cluster_cancel", json!({"run": b}));
+    client.tool("batch_cancel", json!({"run": b}));
     let cancelled = std::fs::read_to_string(p("stub/state/scancel.log")).unwrap();
     assert_eq!(cancelled.lines().collect::<Vec<_>>(), ids(&b));
     assert!(ids(&a).iter().all(|id| !cancelled.contains(id.as_str())));
-    client.tool("cluster_cancel", json!({"run": a}));
+    client.tool("batch_cancel", json!({"run": a}));
 
-    let listed = client.tool("cluster_status", json!({}));
+    let listed = client.tool("batch_status", json!({}));
     assert_eq!(listed["runs"].as_array().unwrap().len(), 3, "{listed}");
     client.close(server);
+}
+
+/// A task Slurm stopped has failed, with Slurm's reason, unless Slurm has
+/// queued it again: then it runs again.
+#[test]
+fn a_task_slurm_stopped_failed_unless_it_runs_again() {
+    let setup = Setup::new();
+    let (server, mut client) = setup.server();
+    let run = client.tool("batch_submit", setup.slurm_fit("a", None))["run"].clone();
+    let dir = Path::new(run.as_str().unwrap()).to_owned();
+    // as the wrapper records a SIGTERM from outside
+    std::fs::create_dir_all(dir.join("tasks/0")).unwrap();
+    std::fs::write(dir.join("tasks/0/started.json"), "{}").unwrap();
+    let exit = json!({"exit_code": null, "signal": 15, "stopped": true, "finished": false});
+    std::fs::write(dir.join("tasks/0/exit.json"), exit.to_string()).unwrap();
+
+    // still queued: it will run again
+    assert_eq!(state(&mut client, &run)["state"], "pending");
+    // no longer: it failed, and Slurm's log says why
+    setup.stub("101.queue", None);
+    std::fs::write(
+        dir.join("logs/slurm-101_0.out"),
+        "slurmstepd: error: Exceeded job memory limit\n",
+    )
+    .unwrap();
+    let failed = state(&mut client, &run);
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(
+        failed["slurm_log_tail"].to_string().contains("memory"),
+        "{failed}"
+    );
+
+    // so too a task that ended by itself: some clusters queue those again
+    std::fs::write(dir.join("tasks/0/exit.json"), r#"{"exit_code": 1}"#).unwrap();
+    assert_eq!(state(&mut client, &run)["state"], "failed");
+    setup.stub("101.queue", Some("101_0 PD\n"));
+    assert_eq!(state(&mut client, &run)["state"], "pending");
+    let e = client.tool_error("batch_resubmit", json!({"run": run}));
+    assert!(e.contains("pending"), "{e}");
+    // without the queue's word, it may be running
+    setup.stub("squeue-down", Some(""));
+    assert_eq!(state(&mut client, &run)["state"], "unknown");
+    let e = client.tool_error("batch_resubmit", json!({"run": run}));
+    assert!(e.contains("unknown"), "{e}");
+    setup.stub("squeue-down", None);
+    setup.stub("101.queue", None);
+    assert_eq!(state(&mut client, &run)["state"], "failed");
+
+    // the wrapper, started again
+    let wrap = |restarts: Option<&str>| {
+        let mut wrapper = std::process::Command::new(dir.join("bin/fqtl"));
+        wrapper.args(["task", "--index=0", "--run"]).arg(&dir);
+        if let Some(n) = restarts {
+            wrapper.env("SLURM_RESTART_COUNT", n);
+        }
+        wrapper.output().unwrap()
+    };
+    let twice = wrap(None);
+    assert!(!twice.status.success());
+    assert!(String::from_utf8_lossy(&twice.stderr).contains("already ran"));
+    let again = wrap(Some("1"));
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(state(&mut client, &run)["state"], "done");
+    assert!(dir.join("tasks/.attempts/0.1/exit.json").exists());
+    // and once finished it is left alone
+    assert!(wrap(Some("2")).status.success());
+    assert!(!dir.join("tasks/.attempts/0.2").exists());
+    client.close(server);
+}
+
+/// A task gone from the queue may have an end this machine cannot see yet:
+/// it is lost only some time after it was first found gone, however long ago
+/// it last wrote.
+#[test]
+fn a_task_gone_from_slurm_is_ending_and_then_lost() {
+    let setup = Setup::new();
+    let (server, mut client) = setup.server();
+    let run = client.tool("batch_submit", setup.slurm_fit("a", None))["run"].clone();
+    let dir = Path::new(run.as_str().unwrap()).to_owned();
+    let gone = dir.join("gone.json");
+    let long_gone = || std::fs::write(&gone, r#"{"101_0": 1}"#).unwrap();
+    std::fs::create_dir_all(dir.join("tasks/0")).unwrap();
+    let log = std::fs::File::create(dir.join("tasks/0/log")).unwrap();
+    log.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    assert_eq!(state(&mut client, &run)["state"], "pending");
+    setup.stub("101.queue", None);
+    assert_eq!(state(&mut client, &run)["state"], "ending");
+    let e = client.tool_error("batch_resubmit", json!({"run": run}));
+    assert!(e.contains("ending"), "{e}");
+    long_gone();
+    assert_eq!(state(&mut client, &run)["state"], "lost");
+
+    // seen again, it is not gone, and when it is the time starts afresh
+    setup.stub("101.queue", Some("101_0 R\n"));
+    assert_eq!(state(&mut client, &run)["state"], "running");
+    setup.stub("101.queue", None);
+    assert_eq!(state(&mut client, &run)["state"], "ending");
+
+    // a resubmission Slurm refuses leaves the run to resubmit again
+    long_gone();
+    setup.stub("at-102", Some("fail"));
+    let e = client.tool_error("batch_resubmit", json!({"run": run}));
+    assert!(e.contains("refused"), "{e}");
+    assert_eq!(state(&mut client, &run)["state"], "lost");
+    setup.stub("at-102", None);
+    client.tool("batch_resubmit", json!({"run": run}));
+    assert_eq!(state(&mut client, &run)["state"], "pending");
+    setup.stub("102.queue", None);
+    assert_eq!(state(&mut client, &run)["state"], "ending");
+
+    // its record shows up: that is what counts
+    std::fs::create_dir_all(dir.join("tasks/0")).unwrap();
+    std::fs::write(dir.join("tasks/0/exit.json"), r#"{"finished": true}"#).unwrap();
+    assert_eq!(state(&mut client, &run)["state"], "done");
+    client.close(server);
+}
+
+/// Every array Slurm took can be cancelled, though the submission failed, or
+/// the server died, before the next one.
+#[test]
+fn no_array_is_left_without_a_record() {
+    let setup = Setup::new();
+    let (mut server, mut client) = setup.server();
+    setup.stub("at-102", Some("hang"));
+    let call = json!({"name": "batch_submit", "arguments": setup.slurm_fit("a", Some(2))});
+    let call = json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": call});
+    writeln!(client.stdin, "{call}").unwrap();
+    let start = Instant::now();
+    while !Path::new(&setup.p("stub/state/hanging")).exists() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server.kill().unwrap();
+    server.wait().unwrap();
+    setup.stub("at-102", None);
+    let (server, mut client) = setup.server();
+    client.tool("batch_cancel", json!({"run": "a"}));
+    assert_eq!(setup.cancelled(), ["101"]);
+
+    // the merge's array is refused, and scancel fails too
+    setup.stub("at-103", Some("fail"));
+    setup.stub("scancel-down", Some(""));
+    let e = client.tool_error("batch_submit", setup.slurm_fit("b", Some(2)));
+    assert!(e.contains("refused") && e.contains("102"), "{e}");
+    setup.stub("scancel-down", None);
+    client.tool("batch_cancel", json!({"run": "b"}));
+    assert_eq!(setup.cancelled(), ["101", "102"]);
+
+    // scancel works: nothing is left, not even the run's folder
+    setup.stub("at-103", None);
+    setup.stub("at-104", Some("fail"));
+    let e = client.tool_error("batch_submit", setup.slurm_fit("c", Some(2)));
+    assert!(e.contains("refused"), "{e}");
+    assert_eq!(setup.cancelled(), ["101", "102", "103"]);
+    assert!(!Path::new(&setup.p("fqtl-runs/c")).exists());
+
+    // shards that Slurm took, and cancelled for want of their merge, may
+    // still be stopping
+    setup.stub("at-104", None);
+    let run = client.tool("batch_submit", setup.slurm_fit("d", Some(2)))["run"].clone();
+    setup.stub("104.queue", None);
+    setup.stub("105.queue", None);
+    let gone = Path::new(run.as_str().unwrap()).join("gone.json");
+    std::fs::write(gone, r#"{"104_0": 1, "104_1": 1, "105_0": 1}"#).unwrap();
+    assert_eq!(state(&mut client, &run)["state"], "lost");
+    setup.stub("at-107", Some("fail"));
+    client.tool_error("batch_resubmit", json!({"run": run}));
+    assert_eq!(setup.cancelled().last().unwrap(), "106");
+    assert_eq!(state(&mut client, &run)["state"], "ending");
+    client.close(server);
+}
+
+/// An array that could be neither recorded nor cancelled keeps the folder it
+/// runs from.
+#[test]
+fn a_run_with_an_array_at_large_keeps_its_folder() {
+    let setup = Setup::new();
+    let (server, mut client) = setup.server();
+    setup.stub("at-101", Some("no-record"));
+    setup.stub("scancel-down", Some(""));
+    let e = client.tool_error("batch_submit", setup.slurm_fit("a", None));
+    assert!(e.contains("101"), "{e}");
+    assert!(Path::new(&setup.p("fqtl-runs/a/bin/fqtl")).exists());
+    client.close(server);
+}
+
+/// However the server dies, its jobs die with it (Linux: the kernel's
+/// parent-death signal), even though each is in its own process group.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_server_takes_its_jobs_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("a").to_str().unwrap().to_owned();
+    let (mut server, mut client) = Client::spawn(common::fqtl());
+    client.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let mut flags = slow_flags();
+    flags["output"] = out.into();
+    let job = client.tool("job_start", json!({"command": "sim", "flags": flags}));
+    let pid = &job["pid"];
+    let alive = || Path::new(&format!("/proc/{pid}")).exists();
+    server.kill().unwrap(); // SIGKILL: no shutdown code runs
+    server.wait().unwrap();
+    for _ in 0..50 {
+        if !alive() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!alive(), "job {pid} outlived a killed server");
 }

@@ -5,14 +5,22 @@
 //! residuals, with the genotypes standardized. Regressing them out of the
 //! phenotype alone would let a variant correlated with a covariate (an
 //! ancestry-informative one) pick up the covariate's effect.
+//!
+//! fit-mtsusie's fit of one LD block is the same recipe, then multi-trait
+//! SuSiE on all the traits together ([`fit_block_mt_susie`]).
 
 use crate::finemap::result::{BlockFitResult, ElboMean};
 use crate::linalg::traits::ConvertMatOps;
-use crate::stats::mean_sd_sample;
+use crate::stats::multi_trait::{trait_correlation, TraitCorrelation};
+use crate::stats::{mean_sd_sample, mixture_mean_se};
 use crate::summary_stats::marginal_ols::{compute_block_sumstats, compute_yty_diagonal};
 use crate::summary_stats::rss::{observed_groups, ObservedGroup};
 use crate::susie::ibss::{fit_susie_ibss_traits, ibss_block_result, IbssParams};
-use anyhow::{anyhow, ensure, Result};
+use crate::susie::multi_trait::{
+    fit_mt_susie_given_covariates, CovariateProjection, MtSusieParams, MtSusieResult,
+};
+use crate::susie::susie_credible_sets;
+use anyhow::{anyhow, bail, ensure, Result};
 use candle_core::Device;
 use nalgebra::DMatrix;
 
@@ -44,18 +52,19 @@ pub fn remove_covariate_effects(m: &DMatrix<f64>, w: &DMatrix<f64>) -> Result<DM
     Ok(m - z * coef)
 }
 
-/// Whether a column with sd `before` has none left once the covariates are
-/// regressed out (sd `after`): the covariates explain it, and what remains is
-/// rounding. Data may come in f32 (precision about 1e-7), so the threshold
-/// sits above that.
-fn explained_by_covariates(before: f64, after: f64) -> bool {
-    after <= 1e-6 * before
+/// Whether a column of mean `mean` and sd `before` has none left once the
+/// covariates are regressed out (sd `after`): the covariates explain it, or it
+/// is constant, and what remains is rounding. Data may come in f32 (precision
+/// about 1e-7), so the first threshold sits above that; a constant is off its
+/// mean by f64's rounding of a sum alone.
+fn no_variance_left(mean: f64, before: f64, after: f64) -> bool {
+    after <= 1e-6 * before || before <= 1e-12 * mean.abs()
 }
 
 /// The traits (columns of `y`, NaN = missing) that cannot be fitted with the
 /// covariates `w`, with the reason: too few observed values for the
 /// covariates, or no variance left once they are regressed out on the
-/// trait's observed rows.
+/// trait's observed rows, as of a constant trait.
 pub fn unusable_traits(y: &DMatrix<f64>, w: &DMatrix<f64>) -> Vec<(usize, String)> {
     let mut skipped = Vec::new();
     for group in observed_groups(y) {
@@ -74,9 +83,9 @@ pub fn unusable_traits(y: &DMatrix<f64>, w: &DMatrix<f64>) -> Vec<(usize, String
             }
         };
         for (k, &c) in group.cols.iter().enumerate() {
-            let (_, before) = mean_sd_sample(y_obs.column(k).as_slice());
+            let (mean, before) = mean_sd_sample(y_obs.column(k).as_slice());
             let (_, after) = mean_sd_sample(resid.column(k).as_slice());
-            if explained_by_covariates(before, after) {
+            if no_variance_left(mean, before, after) {
                 skipped.push((c, "no variance left after regressing out covariates".into()));
             }
         }
@@ -104,7 +113,7 @@ struct Prepared {
 /// scaled by their sd (n - 1), as `susie(standardize = TRUE)`. A missing
 /// call is filled with the variant's mean on these rows first (susieR takes
 /// no missing genotypes). A variant with no variance left
-/// ([`explained_by_covariates`]) is left out: it carries no information, and
+/// ([`no_variance_left`]) is left out: it carries no information, and
 /// susieR would hand it about p times the prior weight of the others.
 fn prepare(
     x: &DMatrix<f32>,
@@ -121,7 +130,7 @@ fn prepare(
     );
     // [X | y] on the group's rows
     let mut xy = DMatrix::<f64>::zeros(n, p + k);
-    let mut raw_sd = Vec::with_capacity(p);
+    let mut raw = Vec::with_capacity(p);
     for j in 0..p {
         let obs = rows
             .iter()
@@ -133,7 +142,7 @@ fn prepare(
             let v = f64::from(x[(i, j)]);
             col[r] = if v.is_nan() { mean } else { v };
         }
-        raw_sd.push(mean_sd_sample(col.as_slice()).1);
+        raw.push(mean_sd_sample(col.as_slice()));
     }
     for (c, &t) in group.cols.iter().enumerate() {
         for (r, &i) in rows.iter().enumerate() {
@@ -144,9 +153,9 @@ fn prepare(
     drop(xy);
     let mut kept = Vec::new();
     let mut csd = Vec::new();
-    for (j, &before) in raw_sd.iter().enumerate() {
+    for (j, &(mean, before)) in raw.iter().enumerate() {
         let (_, sd) = mean_sd_sample(resid.column(j).as_slice());
-        if before > 0.0 && !explained_by_covariates(before, sd) {
+        if !no_variance_left(mean, before, sd) {
             kept.push(j);
             csd.push(sd);
         }
@@ -251,6 +260,117 @@ pub fn block_marginal_z(x: &DMatrix<f32>, y: &DMatrix<f64>, w: &DMatrix<f64>) ->
         }
     }
     z
+}
+
+/// One LD block's multi-trait fit.
+pub struct MtBlockFit {
+    /// Per trait, as fit-susie's: PIPs, posterior means and sds per allele,
+    /// and credible sets, whose `effect` is the same number on every trait
+    /// the effect acts on.
+    pub fit: BlockFitResult,
+    /// Marginal z-scores (variants × traits), as [`fit_block_susie`]'s.
+    pub z: DMatrix<f32>,
+    /// `1 - Π_l (1 - α_lj)`, the probability that the variant acts on some
+    /// trait, per variant.
+    pub pip_any: Vec<f32>,
+}
+
+/// Fit one LD block's traits together by multi-trait SuSiE
+/// ([`fit_mt_susie_given_covariates`]): `x`, `y` and `w` as
+/// [`fit_block_susie`]'s. The covariates are regressed out of each trait and
+/// of the genotypes over the individuals the trait is observed in. Missing
+/// calls are filled, and the genotypes scaled, over the individuals with any
+/// trait observed, so that an effect's prior is on one scale for every
+/// trait. An error if a trait cannot be fitted ([`unusable_traits`]): leave
+/// those out first.
+pub fn fit_block_mt_susie(
+    x: &DMatrix<f32>,
+    y: &DMatrix<f64>,
+    w: &DMatrix<f64>,
+    params: &MtSusieParams,
+) -> Result<MtBlockFit> {
+    if let Some((t, why)) = unusable_traits(y, w).first() {
+        bail!("trait {t} cannot be fitted: {why}");
+    }
+    let (p, k) = (x.ncols(), y.ncols());
+    let rows: Vec<usize> = (0..y.nrows())
+        .filter(|&i| y.row(i).iter().any(|v| !v.is_nan()))
+        .collect();
+    // traits that share their individuals share this design too
+    let mut groups = observed_groups(y);
+    let one_design = groups.len() == 1;
+    let design = if one_design {
+        groups.swap_remove(0)
+    } else {
+        ObservedGroup { rows, cols: vec![] }
+    };
+    let g = prepare(x, y, w, &design)?;
+    ensure!(!g.kept.is_empty(), "no variant has variance left");
+    let (y_rows, w_rows) = (y.select_rows(&design.rows), w.select_rows(&design.rows));
+    let result = fit_mt_susie_given_covariates(&g.x, &y_rows, &w_rows, params)?;
+    let x32 = g.x.map(|v| v as f32);
+    if !result.converged {
+        log::warn!(
+            "multi-trait SuSiE did not converge in {} sweeps",
+            params.max_iter
+        );
+    }
+    let elbo = result.elbo_trace.last().map_or(f64::NAN, |e| e / k as f64);
+    let mut fit = BlockFitResult::zeros(p, k, elbo as f32);
+    let all: Vec<usize> = (0..k).collect();
+    fit.absorb(mt_block_result(&result, &x32, &g.csd), &g.kept, &all);
+    let mut pip_any = vec![0.0; p];
+    for (&j, &pip) in g.kept.iter().zip(&result.pip) {
+        pip_any[j] = pip as f32;
+    }
+    let z = if one_design {
+        let mut z = DMatrix::from_element(p, k, f32::NAN);
+        marginal_z_into(&g, &x32, &all, &mut z);
+        z
+    } else {
+        block_marginal_z(x, y, w)
+    };
+    Ok(MtBlockFit { fit, z, pip_any })
+}
+
+/// The fit's results per trait, effects per allele (`csd`: the sds the
+/// design's columns were scaled by). On trait `t`, effect `l` is a single
+/// effect of weights `α_lj γ_ljt`, whose sum is the probability that it acts
+/// there; it has a credible set there only if that reaches the coverage.
+fn mt_block_result(result: &MtSusieResult, x: &DMatrix<f32>, csd: &[f64]) -> BlockFitResult {
+    let (p, m) = (x.ncols(), result.sigma2.len());
+    let mut out = BlockFitResult::zeros(p, m, 0.0);
+    for t in 0..m {
+        let weights = result.trait_weights(t);
+        let pip = crate::stats::pip(&weights, p);
+        let mean: Vec<Vec<f64>> = (result.mu.iter())
+            .map(|mu| mu.column(t).iter().copied().collect())
+            .collect();
+        let sd: Vec<Vec<f64>> = (result.s2.iter())
+            .map(|s2| s2.column(t).iter().map(|v| v.sqrt()).collect())
+            .collect();
+        let (mean, se) = mixture_mean_se(p, &weights, &mean, &sd);
+        for j in 0..p {
+            out.pip[(j, t)] = pip[j] as f32;
+            out.posterior_mean[(j, t)] = (mean[j] / csd[j]) as f32;
+            out.posterior_se[(j, t)] = (se[j] / csd[j]) as f32;
+        }
+        let weights: Vec<Vec<f32>> = (weights.iter())
+            .map(|w| w.iter().map(|&v| v as f32).collect())
+            .collect();
+        out.credible_sets[t] = susie_credible_sets(&weights, None, x);
+    }
+    out
+}
+
+/// The correlation the covariates `w` leave between the traits `y` (NaN =
+/// missing): that of their residuals ([`trait_correlation`]).
+pub fn estimate_trait_correlation(y: &DMatrix<f64>, w: &DMatrix<f64>) -> Result<TraitCorrelation> {
+    ensure!(
+        w.nrows() == y.nrows(),
+        "y and the covariates differ in rows"
+    );
+    trait_correlation(&CovariateProjection::new(y, w).residuals(y), w.ncols())
 }
 
 #[cfg(test)]

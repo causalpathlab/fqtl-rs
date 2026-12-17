@@ -61,15 +61,29 @@ fn natto_and_susie_share_the_output_format() {
         run(&args)
     };
     fit(&["fit-natto"], "natto");
+    fit(&["fit-mtnatto"], "mtnatto");
     fit(&["fit-susie", "--chromosome", "1"], "susie");
+    fit(&["fit-mtsusie", "--chromosome", "1"], "mtsusie");
 
     let natto = read_table(&p("natto.results.parquet")).unwrap();
+    let mtnatto = read_table(&p("mtnatto.results.parquet")).unwrap();
     let susie = read_table(&p("susie.results.parquet")).unwrap();
+    let mtsusie = read_table(&p("mtsusie.results.parquet")).unwrap();
     assert_eq!(header(&susie), SHARED);
     assert_eq!(header(&natto), format!("{SHARED}\ttheta\ttheta_se"));
+    assert_eq!(
+        header(&mtnatto),
+        format!("{SHARED}\ttheta\ttheta_se\tpip_any")
+    );
+    assert_eq!(header(&mtsusie), format!("{SHARED}\tpip_any"));
     // every cs is null or an effect's number, and each variant in a set is
     // in the set file
-    for (results, out) in [(&natto, "natto"), (&susie, "susie")] {
+    for (results, out) in [
+        (&natto, "natto"),
+        (&mtnatto, "mtnatto"),
+        (&susie, "susie"),
+        (&mtsusie, "mtsusie"),
+    ] {
         let sets = read_table(&p(&format!("{out}.credible_sets.parquet"))).unwrap();
         assert_eq!(header(&sets), "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha");
         let (I32(set_block), I32(set_cs), Str(set_snp)) = (
@@ -114,7 +128,9 @@ fn natto_and_susie_share_the_output_format() {
     for (out, command) in [
         ("sim", "sim"),
         ("natto", "fit-natto"),
+        ("mtnatto", "fit-mtnatto"),
         ("susie", "fit-susie"),
+        ("mtsusie", "fit-mtsusie"),
     ] {
         let text = std::fs::read_to_string(p(&format!("{out}.parameters.json"))).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -132,4 +148,47 @@ fn natto_and_susie_share_the_output_format() {
         susie["num_blocks"].is_u64(),
         "the run's own summary is kept"
     );
+}
+
+/// The LD imputation settings go by `impute-*` in a fit, on the command line
+/// and in the parameters file, and by their own names in `impute`.
+#[test]
+fn a_fits_imputation_flags_have_a_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
+    run(&[
+        "sim",
+        "-o",
+        &p("sim"),
+        "--num-snps",
+        "40",
+        "--num-individuals",
+        "100",
+    ]);
+    let (bed, pheno, out) = (p("sim"), p("sim.pheno.tsv.gz"), p("fit"));
+    let fit = [
+        "fit-susie",
+        "--bed-prefix",
+        &bed,
+        "--pheno",
+        &pheno,
+        "--chromosome",
+        "1",
+    ];
+    run(&[&fit[..], &["--impute-min-r2", "0.7", "-o", &out]].concat());
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(p("fit.parameters.json")).unwrap()).unwrap();
+    assert_eq!(json["args"]["impute-min-r2"], 0.7);
+    assert!(json["args"].get("min-r2").is_none() && json["args"]["impute-ridge"].is_number());
+    run(&[
+        "impute",
+        "--bed-prefix",
+        &bed,
+        "--chromosome",
+        "1",
+        "--min-r2",
+        "0.7",
+        "-o",
+        &p("i"),
+    ]);
 }

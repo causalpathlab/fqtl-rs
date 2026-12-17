@@ -102,15 +102,15 @@ fn tools_are_listed_with_input_schemas() {
         names,
         [
             "commands",
-            "run",
+            "job_start",
             "job_status",
             "job_wait",
             "job_cancel",
             "results",
-            "cluster_submit",
-            "cluster_status",
-            "cluster_resubmit",
-            "cluster_cancel"
+            "batch_submit",
+            "batch_status",
+            "batch_resubmit",
+            "batch_cancel"
         ]
     );
     for t in tools {
@@ -140,6 +140,14 @@ fn commands_come_from_the_command_line_definition() {
     assert_eq!(flag("algorithm")["choices"], json!(["ibss", "mcmc"]));
     assert!(flag("shard").get("positional").is_none());
 
+    for command in ["fit-natto", "fit-mtnatto"] {
+        let natto = call("commands", json!({"command": command}));
+        let flags = natto["structuredContent"]["flags"].as_array().unwrap();
+        let pip = flags.iter().find(|f| f["flag"] == "pip").unwrap();
+        assert_eq!(pip["choices"], json!(["asymptotic-normality", "nested"]));
+        assert_eq!(pip["default"], "asymptotic-normality");
+    }
+
     let merge = call("commands", json!({"command": "merge"}));
     let shards = merge["structuredContent"]["flags"]
         .as_array()
@@ -156,22 +164,71 @@ fn commands_come_from_the_command_line_definition() {
     assert_eq!(bad["isError"], true);
 }
 
+/// The argv of a `command`'s `flags`, or the error.
+fn argv(command: &str, flags: Value) -> Result<Vec<String>, String> {
+    tools::check_command(command, flags.as_object().unwrap())
+        .map(|(argv, _)| argv)
+        .map_err(|e| e.to_string())
+}
+
 #[test]
 fn flags_become_long_options() {
-    let flags =
-        json!({"a": 1, "b": true, "c": false, "d": ["x", "y"], "e": "s", "--f": 0.5, "g": null});
+    let flags = json!({
+        "bed-prefix": "b", "chromosome": 22, "pheno": "p", "covar": ["x", "y"],
+        "--prior-var": 0.5, "tol": null, "verbose": false, "output": "o"});
     assert_eq!(
-        tools::flags_to_argv(flags.as_object().unwrap(), &[]).unwrap(),
-        ["--a=1", "--b", "--d=x", "--d=y", "--e=s", "--f=0.5"]
+        argv("fit-susie", flags).unwrap(),
+        [
+            "--bed-prefix=b",
+            "--chromosome=22",
+            "--pheno=p",
+            "--covar=x",
+            "--covar=y",
+            "--prior-var=0.5",
+            "--output=o",
+        ]
     );
-    assert!(tools::flags_to_argv(json!({"a": {"b": 1}}).as_object().unwrap(), &[]).is_err());
+    let e = argv("sim", json!({"output": "o", "h2": {"b": 1}})).unwrap_err();
+    assert!(e.contains("h2"), "{e}");
+}
+
+/// A switch is there or not; a flag that takes true or false is given its
+/// value, for false may not be its default.
+#[test]
+fn false_is_a_value_where_the_flag_takes_one() {
+    let sim = |mediation: bool| {
+        let flags = json!({"preset": "mediation", "mediation": mediation,
+                           "induce-collider-bias": mediation, "output": "o"});
+        argv("sim", flags).unwrap()
+    };
+    assert_eq!(
+        sim(true),
+        [
+            "--preset=mediation",
+            "--mediation=true",
+            "--induce-collider-bias",
+            "--output=o"
+        ]
+    );
+    assert_eq!(
+        sim(false),
+        ["--preset=mediation", "--mediation=false", "--output=o"]
+    );
+}
+
+#[test]
+fn an_unknown_flag_is_refused_whatever_its_value() {
+    for value in [json!(1), json!(true), json!(false), json!(null), json!([])] {
+        let e = argv("sim", json!({"output": "o", "no-such": value})).unwrap_err();
+        assert!(e.contains("no-such"), "{value}: {e}");
+    }
 }
 
 #[test]
 fn positional_values_come_last_after_a_separator() {
     let flags = json!({"shards": ["a", "-b"], "output": "o"});
     assert_eq!(
-        tools::flags_to_argv(flags.as_object().unwrap(), &["shards"]).unwrap(),
+        argv("merge", flags).unwrap(),
         ["--output=o", "--", "a", "-b"]
     );
 }
@@ -183,7 +240,7 @@ fn a_run_is_checked_before_anything_starts() {
 
     // clap's own message
     let got = call(
-        "run",
+        "job_start",
         json!({"command": "sim", "flags": {"output": out, "num-individuals": 0}}),
     );
     assert_eq!(got["isError"], true);
@@ -191,13 +248,19 @@ fn a_run_is_checked_before_anything_starts() {
     assert!(text.contains("--num-individuals"), "{text}");
 
     for command in ["mcp", "no-such"] {
-        let got = call("run", json!({"command": command, "flags": {"output": out}}));
+        let got = call(
+            "job_start",
+            json!({"command": command, "flags": {"output": out}}),
+        );
         assert_eq!(got["isError"], true, "{command}");
     }
 
     // outputs are never overwritten
     std::fs::write(format!("{out}.bed"), "").unwrap();
-    let got = call("run", json!({"command": "sim", "flags": {"output": out}}));
+    let got = call(
+        "job_start",
+        json!({"command": "sim", "flags": {"output": out}}),
+    );
     assert_eq!(got["isError"], true);
     assert!(got["content"][0]["text"]
         .as_str()
@@ -377,4 +440,38 @@ fn results_keep_the_highest_pips_over_many_rows_and_skip_nan() {
     let rs2_pip = 74.0 / 200.0;
     assert_eq!(sets[0]["top"][1]["pip"], rs2_pip);
     assert_eq!(sets[1]["top"][0]["pip"], rs2_pip);
+}
+
+/// Variants go by name in the credible sets: the same name in another block
+/// is another variant, and one twice in a block could be either.
+#[test]
+fn results_tell_variants_of_one_name_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("fit").to_str().unwrap().to_owned();
+    std::fs::write(format!("{out}.parameters.json"), "{}").unwrap();
+    table(
+        format!("{out}.results.parquet"),
+        &results_schema(&["trait"], &[]),
+        "chr\tpos\tsnp_id\ttrait\tblock\tpip\tcs\n\
+         1\t100\trs1\ty\t0\t0.9\t1\n\
+         1\t200\t.\ty\t0\t0.3\t1\n\
+         1\t300\t.\ty\t0\t0.2\t.\n\
+         2\t100\trs1\ty\t1\t0.1\t.\n",
+    );
+    table(
+        format!("{out}.credible_sets.parquet"),
+        &credible_sets_schema(&["trait"]),
+        "trait\tblock\tcs\tsnp_id\talpha\tcum_alpha\n\
+         y\t0\t1\trs1\t0.8\t0.8\n\
+         y\t0\t1\t.\t0.2\t1.0\n",
+    );
+    let r = call("results", json!({"output": out}))["structuredContent"].clone();
+    let top = &r["credible_sets"][0]["top"];
+    let at = |v: &Value| (v["chr"].clone(), v["pos"].clone(), v["pip"].clone());
+    assert_eq!(at(&top[0]), (json!("1"), json!(100), json!(0.9)));
+    assert_eq!(at(&top[1]), (json!(null), json!(null), json!(null)));
+    let first = &r["top_variants"][0];
+    assert_eq!(at(first), (json!("1"), json!(100), json!(0.9)));
+    assert_eq!(first["block"], 0);
+    assert_eq!(r["top_variants"][3]["block"], 1);
 }

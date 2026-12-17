@@ -185,7 +185,7 @@ pub struct RssRunParams {
     pub prior_var: Option<f32>,
     /// Base seed; block `b` uses `seed + b`.
     pub seed: u64,
-    /// Number of parallel block-fitting jobs.
+    /// Number of threads fitting blocks.
     pub num_jobs: usize,
 }
 
@@ -241,7 +241,7 @@ pub fn run_blocks<F: RssBlockFitter>(
 ) -> Result<Vec<(usize, BlockFitResult)>> {
     let t = input.zscores.ncols();
     info!(
-        "Fitting {} models for {} of {} blocks ({} jobs)",
+        "Fitting {} models for {} of {} blocks ({} threads)",
         fitter.method_name(),
         selected.len(),
         input.blocks.len(),

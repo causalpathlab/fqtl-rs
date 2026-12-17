@@ -1,9 +1,12 @@
 //! Causal variants and their effects on one or more traits.
 //!
 //! `num_causal_blocks` LD blocks are drawn at random among those with room
-//! for the causal variants. In each, `num_shared_causal` variants act on every
-//! trait, and each trait gets `num_independent_causal` variants of its own
-//! from the rest of the block. Effect modes are cycled over the causal
+//! for the causal variants. In each, `num_shared_causal` variants are shared:
+//! each acts on every trait, or with `share_prob = q < 1` on each trait with
+//! probability `q`, conditioned on at least one (a random non-empty subset,
+//! `m q / (1 - (1 - q)^m)` of `m` traits on average). Each trait also gets
+//! `num_independent_causal` variants of its own from the rest of the block;
+//! two traits may draw the same one. Effect modes are cycled over the causal
 //! variants in genome order.
 //!
 //! Effect sizes, per trait at each variant it acts on:
@@ -32,6 +35,8 @@ pub enum EffectMode {
     Additive,
     Dominant,
     Recessive,
+    /// One copy against none or two.
+    Heterozygous,
 }
 
 impl EffectMode {
@@ -41,6 +46,7 @@ impl EffectMode {
             EffectMode::Additive => g,
             EffectMode::Dominant => exposed(g, 0) as u8 as f64,
             EffectMode::Recessive => exposed(g, 1) as u8 as f64,
+            EffectMode::Heterozygous => (exposed(g, 0) && !exposed(g, 1)) as u8 as f64,
         }
     }
 
@@ -49,6 +55,7 @@ impl EffectMode {
             EffectMode::Additive => "additive",
             EffectMode::Dominant => "dominant",
             EffectMode::Recessive => "recessive",
+            EffectMode::Heterozygous => "heterozygous",
         }
     }
 }
@@ -66,8 +73,11 @@ pub enum EffectSizes {
 pub struct CausalParams {
     pub num_traits: usize,
     pub num_causal_blocks: usize,
-    /// Causal variants per causal block that act on every trait.
+    /// Shared causal variants per causal block.
     pub num_shared_causal: usize,
+    /// Probability that a shared variant acts on a given trait, conditioned
+    /// on at least one; 1 is every trait.
+    pub share_prob: f64,
     /// Causal variants per causal block for each trait alone.
     pub num_independent_causal: usize,
     /// Genetic factors behind the shared effects (0: independent per trait).
@@ -83,6 +93,7 @@ impl Default for CausalParams {
             num_traits: 1,
             num_causal_blocks: 3,
             num_shared_causal: 1,
+            share_prob: 1.0,
             num_independent_causal: 0,
             num_genetic_factors: 0,
             effect_sizes: EffectSizes::Uniform,
@@ -100,7 +111,7 @@ impl Default for CausalParams {
 pub struct CausalSite {
     pub snp: usize,
     pub mode: EffectMode,
-    /// Acts on every trait (else on `traits` alone).
+    /// Drawn as a shared variant (else as one trait's own).
     pub shared: bool,
     /// The traits it acts on, in increasing order.
     pub traits: Vec<usize>,
@@ -115,6 +126,8 @@ pub fn sample_sites(
     let t = params.num_traits;
     ensure!(t > 0, "need at least one trait");
     ensure!(!params.modes.is_empty(), "no effect modes");
+    let q = params.share_prob;
+    ensure!(q > 0.0 && q <= 1.0, "share_prob must be in (0, 1], got {q}");
     let per_block = params.num_shared_causal + params.num_independent_causal;
     if params.num_causal_blocks == 0 || per_block == 0 {
         return Ok(Vec::new());
@@ -139,12 +152,19 @@ pub fn sample_sites(
         let mut local: Vec<usize> = (block.snp_start..block.snp_end).collect();
         local.shuffle(rng);
         let (shared, rest) = local.split_at(params.num_shared_causal);
-        sites.extend(shared.iter().map(|&snp| CausalSite {
-            snp,
-            mode: EffectMode::Additive,
-            shared: true,
-            traits: (0..t).collect(),
-        }));
+        for &snp in shared {
+            let traits = if q < 1.0 {
+                share_subset(t, q, rng)
+            } else {
+                (0..t).collect()
+            };
+            sites.push(CausalSite {
+                snp,
+                mode: EffectMode::Additive,
+                shared: true,
+                traits,
+            });
+        }
         let mut own: Vec<(usize, usize)> = Vec::new(); // (snp, trait)
         for tt in 0..t {
             let mut pool = rest.to_vec();
@@ -173,6 +193,19 @@ pub fn sample_sites(
         s.mode = params.modes[c % params.modes.len()];
     }
     Ok(sites)
+}
+
+/// Each of `t` traits with probability `q` in (0, 1), given that at least one
+/// is: the first from its distribution, `P(k) = (1 - q)^k q / (1 - (1 - q)^t)`,
+/// and each after it with probability `q`.
+fn share_subset(t: usize, q: f64, rng: &mut StdRng) -> Vec<usize> {
+    let log_none = (-q).ln_1p();
+    let any = -(t as f64 * log_none).exp_m1();
+    let first = (-rng.random::<f64>() * any).ln_1p() / log_none;
+    let first = (first as usize).min(t - 1);
+    let mut traits = vec![first];
+    traits.extend((first + 1..t).filter(|_| rng.random_bool(q)));
+    traits
 }
 
 /// Raw effect sizes, sites × traits (0 where a site does not act on a trait).
@@ -205,7 +238,10 @@ pub fn sample_effect_sizes(
         match (&lambda, site.shared) {
             (Some(lambda), true) => {
                 let f = nalgebra::DVector::from_fn(h, |_, _| StandardNormal.sample(rng));
-                b.row_mut(c).copy_from(&(lambda * f).transpose());
+                let beta = lambda * f;
+                for &tt in &site.traits {
+                    b[(c, tt)] = beta[tt];
+                }
             }
             _ => {
                 for &tt in &site.traits {
@@ -249,114 +285,4 @@ pub fn genetic_covariance(b: &DMatrix<f64>) -> DMatrix<f64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::summary_stats::ld_block::compute_uniform_ld_blocks;
-    use rand::SeedableRng;
-
-    fn blocks(p: usize, size: usize) -> Vec<LdBlock> {
-        let pos: Vec<u64> = (1..=p as u64).collect();
-        compute_uniform_ld_blocks(p, size, &pos, &vec!["1".into(); p])
-    }
-
-    #[test]
-    fn shared_and_own_variants_per_block() {
-        let prm = CausalParams {
-            num_traits: 3,
-            num_causal_blocks: 2,
-            num_shared_causal: 2,
-            num_independent_causal: 1,
-            ..Default::default()
-        };
-        let bl = blocks(100, 20);
-        let sites = sample_sites(&bl, &prm, &mut StdRng::seed_from_u64(1)).unwrap();
-        let shared: Vec<&CausalSite> = sites.iter().filter(|s| s.shared).collect();
-        assert_eq!(shared.len(), 4);
-        for tt in 0..3 {
-            let own = sites.iter().filter(|s| !s.shared && s.traits.contains(&tt));
-            assert_eq!(own.count(), 2, "trait {tt}");
-        }
-        // the causal variants sit in exactly two blocks, in genome order,
-        // with the modes cycled along them
-        let used: std::collections::BTreeSet<usize> = sites.iter().map(|s| s.snp / 20).collect();
-        assert_eq!(used.len(), 2);
-        assert!(sites.windows(2).all(|w| w[0].snp < w[1].snp));
-        let modes: Vec<EffectMode> = sites.iter().map(|s| s.mode).collect();
-        for (c, m) in modes.iter().enumerate() {
-            assert_eq!(*m, prm.modes[c % 3]);
-        }
-    }
-
-    #[test]
-    fn too_few_blocks_is_an_error() {
-        let prm = CausalParams {
-            num_causal_blocks: 6,
-            ..Default::default()
-        };
-        assert!(sample_sites(&blocks(50, 10), &prm, &mut StdRng::seed_from_u64(1)).is_err());
-    }
-
-    #[test]
-    fn uniform_sizes_are_not_small() {
-        let prm = CausalParams {
-            num_traits: 2,
-            num_causal_blocks: 5,
-            ..Default::default()
-        };
-        let mut rng = StdRng::seed_from_u64(2);
-        let sites = sample_sites(&blocks(100, 10), &prm, &mut rng).unwrap();
-        let b = sample_effect_sizes(&sites, &prm, &mut rng).unwrap();
-        assert!(b.iter().all(|x| (0.5..1.0).contains(&x.abs())));
-    }
-
-    /// Shared loci with independent per-trait effects give no genetic
-    /// correlation; a genome-wide Λ does.
-    #[test]
-    fn genetic_factors_correlate_traits() {
-        let mean_abs_r = |h: usize| {
-            let prm = CausalParams {
-                num_traits: 8,
-                num_causal_blocks: 40,
-                num_shared_causal: 5,
-                num_genetic_factors: h,
-                effect_sizes: EffectSizes::Normal,
-                ..Default::default()
-            };
-            let mut rng = StdRng::seed_from_u64(3);
-            let sites = sample_sites(&blocks(2000, 50), &prm, &mut rng).unwrap();
-            let cov = genetic_covariance(&sample_effect_sizes(&sites, &prm, &mut rng).unwrap());
-            let mut s = 0.0;
-            for i in 0..8 {
-                for j in (i + 1)..8 {
-                    s += (cov[(i, j)] / (cov[(i, i)] * cov[(j, j)]).sqrt()).abs();
-                }
-            }
-            s / 28.0
-        };
-        let (none, one) = (mean_abs_r(0), mean_abs_r(1));
-        assert!(none < 0.15, "independent effects: mean |r_g| {none}");
-        assert!(one > 0.9, "one factor: mean |r_g| {one}");
-    }
-
-    #[test]
-    fn genetic_values_follow_the_modes() {
-        let geno = DMatrix::from_row_slice(3, 1, &[0f32, 1.0, 2.0]);
-        let b = DMatrix::from_element(1, 1, 2.0);
-        let site = |mode| CausalSite {
-            snp: 0,
-            mode,
-            shared: true,
-            traits: vec![0],
-        };
-        let g = |mode| {
-            genetic_values(&geno, &[site(mode)], &b)
-                .column(0)
-                .iter()
-                .copied()
-                .collect::<Vec<f64>>()
-        };
-        assert_eq!(g(EffectMode::Additive), vec![0.0, 2.0, 4.0]);
-        assert_eq!(g(EffectMode::Dominant), vec![0.0, 2.0, 2.0]);
-        assert_eq!(g(EffectMode::Recessive), vec![0.0, 0.0, 2.0]);
-    }
-}
+mod tests;

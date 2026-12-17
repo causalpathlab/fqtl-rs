@@ -1,7 +1,7 @@
 //! `fit-susie-rss`: SuSiE fine-mapping from GWAS summary statistics and an LD
 //! reference panel, fit by IBSS or MCMC on the RSS likelihood.
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use clap::{Args, ValueEnum};
 use log::info;
 use nalgebra::DMatrix;
@@ -38,6 +38,8 @@ pub struct FitSusieRssArgs {
         help_heading = "Input",
         help = "GWAS summary statistics file (.sumstats.bed.gz)",
         long_help = "BGZF-compressed summary statistics file in BED-like format.\n\
+                     Its header line, starting with #, names the columns, tab-separated; without one they\n\
+                     must be the 12 that fqtl sim writes. Lines starting with ## are comments.\n\
                      Required columns: chr, end (or pos), z (or zscore).\n\
                      Optional columns: start, snp_id, a1/ea, a2/nea, trait_idx (or trait), n, beta, se, pvalue.\n\
                      The trait column holds column indices (0, 1, ...) or trait names, such as gene ids for --genes.\n\
@@ -66,15 +68,15 @@ pub struct FitSusieRssArgs {
         help_heading = "RSS Eigenspace",
         help = "Max rank for per-block rSVD (default: reference panel sample size n)"
     )]
-    pub max_rank: Option<usize>,
+    pub ld_svd_rank: Option<usize>,
 
     #[arg(
         long,
         value_parser = positive::<f64>(),
         help_heading = "RSS Eigenspace",
-        help = "SVD regularization lambda (default: 0.1 / max_rank)"
+        help = "SVD regularization lambda (default: 0.1 / the --ld-svd-rank)"
     )]
-    pub lambda: Option<f64>,
+    pub ld_lambda: Option<f64>,
 
     #[arg(
         long,
@@ -82,7 +84,7 @@ pub struct FitSusieRssArgs {
         help = "LD eigen bases from `fqtl ld-svd`, used instead of an SVD per block",
         long_help = "LD eigen bases written by `fqtl ld-svd` ({output}.ld_svd.safetensors).\n\
                      They are used instead of computing each block's randomized SVD.\n\
-                     They must be of the same reference individuals, LD blocks and --max-rank.\n\
+                     They must be of the same reference individuals, LD blocks and --ld-svd-rank.\n\
                      A trait missing some of a block's z-scores gets its own SVD of its variants."
     )]
     pub ld_svd: Option<Box<str>>,
@@ -179,7 +181,7 @@ impl FitSusieRssArgs {
             sumstat: self.sumstat.clone(),
             reference: (&self.reference).into(),
             ld_blocks: self.ld.to_params(self.rng.seed),
-            max_rank: self.max_rank,
+            max_rank: self.ld_svd_rank,
             pve_adjust: !self.no_pve_adjust,
             ld_svd: self.ld_svd.clone(),
         }
@@ -189,16 +191,16 @@ impl FitSusieRssArgs {
 /// Fit and write the outputs; returns the run summary for the parameters file.
 pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
     args.run.init()?;
-    let num_jobs = args.run.num_jobs();
+    let num_jobs = args.run.num_threads();
     let run = RssRunParams {
         num_components: args.model.num_components,
-        lambda: args.lambda,
+        lambda: args.ld_lambda,
         ldsc_intercept: args.ldsc_intercept,
         prior_var: args.model.prior_var,
         seed: args.rng.seed,
         num_jobs,
     };
-    info!("Algorithm: {:?}, jobs: {}", args.algorithm, run.num_jobs);
+    info!("Algorithm: {:?}, threads: {}", args.algorithm, run.num_jobs);
 
     let mut input = read_sumstat_input(&args.input_params())?;
     let skipped = assign_traits_to_blocks(args, &mut input)?;
@@ -208,15 +210,19 @@ pub fn run(args: &FitSusieRssArgs) -> Result<serde_json::Value> {
         None => info!("prior_var: h²/L from each block's own LDSC h²"),
     }
 
+    // the number of traits with a z-score in each block
+    let num_traits: Vec<usize> = (input.blocks.iter())
+        .map(|b| observed_traits(&input.zscores.rows(b.snp_start, b.num_snps())).len())
+        .collect();
+    ensure!(
+        num_traits.iter().any(|&m| m > 0),
+        "fit-susie-rss: no trait has a z-score in an LD block it would be fitted in"
+    );
     // a block's cost: its LD SVD, p², and each trait's fit, p × L (both × rank)
-    let costs: Vec<f64> = input
-        .blocks
-        .iter()
-        .map(|block| {
+    let costs: Vec<f64> = (input.blocks.iter().zip(&num_traits))
+        .map(|(block, &m)| {
             let p = block.num_snps() as f64;
-            let z = input.zscores.rows(block.snp_start, block.num_snps());
-            let m = observed_traits(&z).len() as f64;
-            p * (p + m * run.num_components as f64)
+            p * (p + (m * run.num_components) as f64)
         })
         .collect();
     let blocks = args.shard.blocks(&costs);
@@ -248,6 +254,7 @@ fn assign_traits_to_blocks(
         &input.geno,
         &input.trait_names,
         args.reference.chromosome.as_deref(),
+        vec![],
     )?;
     // everything else, variants outside every block included, is missing
     let z = &input.zscores;

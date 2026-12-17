@@ -112,7 +112,7 @@ impl LdSvdCache {
         let rank = effective_rank(max_rank, geno.num_individuals());
         ensure!(
             self.info.rank == rank,
-            "the LD SVD has rank {}, the fit {rank}: use the same --max-rank",
+            "the LD SVD has rank {}, the fit {rank}: use the same --ld-svd-rank",
             self.info.rank
         );
         Ok(())

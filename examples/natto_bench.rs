@@ -43,8 +43,8 @@ fn susie_pip(g: &DMatrix<f64>, y: &[f64]) -> Vec<f64> {
         .pip
 }
 
-/// Per variant: PIP, round-1 z, final-round z, and the effect whose credible
-/// set holds it (largest alpha) of one method.
+/// Per variant: PIP, round-1 z, z adjusted for the effects other than its own,
+/// and the effect whose credible set holds it (largest alpha) of one method.
 struct Fit {
     pip: Vec<f64>,
     z1: Vec<f64>,
@@ -188,16 +188,21 @@ fn main() {
             };
             let run = |w: &DMatrix<f64>, prm: &NattoParams| -> Fit {
                 let res = fit_natto(&y, &g, w, prm).unwrap();
-                let effect = (0..p)
+                let effect: Vec<Option<usize>> = (0..p)
                     .map(|j| {
                         (0..res.alpha.len())
                             .filter(|&l| res.credible_sets[l].contains(&j))
                             .max_by(|&a, &b| res.alpha[a][j].total_cmp(&res.alpha[b][j]))
                     })
                     .collect();
+                // of a variant in an effect's set, the round that selected it: the
+                // last is adjusted for the effect itself
+                let zlast = (effect.iter().enumerate())
+                    .map(|(j, l)| l.map_or(res.last(), |l| &res.history[l + 1]).z[j])
+                    .collect();
                 Fit {
-                    z1: res.first().z_wald.clone(),
-                    zlast: res.last().z_wald.clone(),
+                    z1: res.first().z.clone(),
+                    zlast,
                     pip: res.pip,
                     effect,
                 }

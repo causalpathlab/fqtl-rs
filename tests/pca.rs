@@ -1,4 +1,4 @@
-//! `fqtl pcs`: covariate tables of ancestry or expression PCs, read back by
+//! `fqtl pca`: covariate tables of ancestry or expression PCs, read back by
 //! the fits' `--covar`.
 
 use fqtl_rs::io::genotype::GenotypeMatrix;
@@ -67,7 +67,7 @@ fn ancestry_pcs_as_covariates_equal_fit_nattos_pc_bed() {
         "5",
     ]);
     ok(&[
-        "pcs",
+        "pca",
         "--bed-prefix",
         &p("sim.bg"),
         "--num-pcs",
@@ -169,7 +169,7 @@ fn loco_pcs_leave_each_chromosome_out() {
     write_plink(&p("two"), &two).unwrap();
 
     ok(&[
-        "pcs",
+        "pca",
         "--bed-prefix",
         &p("both"),
         "--loco",
@@ -179,7 +179,7 @@ fn loco_pcs_leave_each_chromosome_out() {
         &p("loco"),
     ]);
     ok(&[
-        "pcs",
+        "pca",
         "--bed-prefix",
         &p("two"),
         "--num-pcs",
@@ -193,7 +193,7 @@ fn loco_pcs_leave_each_chromosome_out() {
     );
     assert!(std::path::Path::new(&p("loco.loco-2.pcs.tsv.gz")).exists());
 
-    let one = fqtl(&["pcs", "--bed-prefix", &p("two"), "--loco", "-o", &p("x")]);
+    let one = fqtl(&["pca", "--bed-prefix", &p("two"), "--loco", "-o", &p("x")]);
     assert!(!one.status.success(), "--loco on one chromosome");
 }
 
@@ -213,7 +213,7 @@ fn expression_pcs_have_one_row_per_individual_in_the_tables_order() {
     }
     std::fs::write(p("expr.tsv"), table).unwrap();
     ok(&[
-        "pcs",
+        "pca",
         "--pheno",
         &p("expr.tsv"),
         "--num-pcs",
@@ -230,4 +230,118 @@ fn expression_pcs_have_one_row_per_individual_in_the_tables_order() {
     let want: Vec<String> = (0..20).map(|i| format!("z{i}")).collect();
     assert_eq!(ids, want);
     assert!(got.lines().skip(1).all(|l| l.split('\t').count() == 3));
+}
+
+/// Expression PCs with `--loco` are those of the table without the genes of
+/// the chromosome left out, so no gene tested there enters them; a trait with
+/// no gene record is in no set.
+#[test]
+fn loco_expression_pcs_leave_each_chromosomes_genes_out() {
+    let d = Dir::new();
+    let p = |f: &str| d.p(f);
+    // genes 0..6 on chromosome 1, 6..14 on chromosome 2, and one unknown
+    let names: Vec<String> = (0..14).map(|g| format!("GENE{g}")).collect();
+    let value = |i: usize, g: usize| (((i + 1) * (2 * g + 3) * (i + g + 5)) % 17) as f64;
+    let table = |genes: &[usize], unknown: bool| {
+        let mut t = String::from("id");
+        for &g in genes {
+            t.push_str(&format!("\t{}", names[g]));
+        }
+        if unknown {
+            t.push_str("\tUNKNOWN");
+        }
+        t.push('\n');
+        for i in 0..30 {
+            t.push_str(&format!("z{i}"));
+            for &g in genes {
+                t.push_str(&format!("\t{}", value(i, g)));
+            }
+            if unknown {
+                t.push_str(&format!("\t{}", 100 * (i % 3)));
+            }
+            t.push('\n');
+        }
+        t
+    };
+    // the two chromosomes' genes interleaved in the table and the annotation
+    let order = [0, 6, 1, 7, 2, 8, 3, 9, 4, 10, 5, 11, 12, 13];
+    std::fs::write(p("expr.tsv"), table(&order, true)).unwrap();
+    let (one, two): (Vec<usize>, Vec<usize>) = order.iter().partition(|&&g| g < 6);
+    std::fs::write(p("one.tsv"), table(&one, false)).unwrap();
+    std::fs::write(p("two.tsv"), table(&two, false)).unwrap();
+    let bed: String = order
+        .iter()
+        .rev()
+        .map(|&g| {
+            let chr = if g < 6 { "chr1" } else { "chr2" };
+            let at = 1000 * (g + 1);
+            format!("{chr}\t{at}\t{}\t{}\t{}\t+\n", at + 50, names[g], names[g])
+        })
+        .collect();
+    std::fs::write(p("genes.bed"), bed).unwrap();
+
+    let pcs = |pheno: &str, out: &str, extra: &[&str]| {
+        let (pheno, out) = (p(pheno), p(out));
+        let mut args = vec!["pca", "--pheno", &pheno, "--num-pcs", "3", "-o", &out];
+        args.extend_from_slice(extra);
+        ok(&args);
+    };
+    pcs("expr.tsv", "loco", &["--loco", "--genes", &p("genes.bed")]);
+    pcs("one.tsv", "one", &[]);
+    pcs("two.tsv", "two", &[]);
+    assert_eq!(
+        text(&p("loco.loco-1.pcs.tsv.gz")),
+        text(&p("two.pcs.tsv.gz"))
+    );
+    assert_eq!(
+        text(&p("loco.loco-2.pcs.tsv.gz")),
+        text(&p("one.pcs.tsv.gz"))
+    );
+    assert_ne!(text(&p("one.pcs.tsv.gz")), text(&p("two.pcs.tsv.gz")));
+
+    let expr = p("expr.tsv");
+    let bare = fqtl(&["pca", "--pheno", &expr, "--loco", "-o", &p("x")]);
+    let err = String::from_utf8_lossy(&bare.stderr).into_owned();
+    assert!(!bare.status.success() && err.contains("--genes"), "{err}");
+}
+
+/// PCs come from the variants that are not fitted: fitted ones are known by
+/// where they are, whatever their names.
+#[test]
+fn pc_bed_leaves_out_the_fitted_variants_by_position() {
+    // genotypes of `n` individuals at (chromosome, position, name)
+    let geno = |variants: &[(&str, u64, &str)]| GenotypeMatrix {
+        genotypes: DMatrix::from_fn(30, variants.len(), |i, j| {
+            // the same genotypes at the same place, whatever the name
+            let (chr, pos, _) = variants[j];
+            let k = chr.parse::<usize>().unwrap() * 31 + pos as usize;
+            ((i * k + i * i) % 7 % 3) as f32
+        }),
+        individual_ids: (0..30).map(|i| format!("id{i}").into()).collect(),
+        snp_ids: variants.iter().map(|v| v.2.into()).collect(),
+        chromosomes: variants.iter().map(|v| v.0.into()).collect(),
+        positions: variants.iter().map(|v| v.1).collect(),
+        allele1: vec!["A".into(); variants.len()],
+        allele2: vec!["G".into(); variants.len()],
+    };
+    let fitted = geno(&[("1", 10, "rs1"), ("1", 20, "rs2"), ("1", 30, ".")]);
+    let others = [
+        ("1", 95, "."),
+        ("2", 10, "rs1"),
+        ("2", 20, "rs2"),
+        ("2", 35, "."),
+        ("3", 45, "."),
+        ("3", 55, "x"),
+    ];
+    let want = fqtl_rs::natto::compute_ancestry_pcs(&geno(&others), &fitted, 2).unwrap();
+    // the fitted ones too, under other names
+    let mut all = vec![("1", 10, "1:10:A:G"), ("1", 20, "1:20:A:G"), ("1", 30, "x")];
+    all.extend(others);
+    let got = fqtl_rs::natto::compute_ancestry_pcs(&geno(&all), &fitted, 2).unwrap();
+    assert_eq!(got, want);
+    // and under their own names, at places of another assembly
+    all[0] = ("1", 1010, "rs1");
+    all[1] = ("1", 1020, "rs2");
+    let got = fqtl_rs::natto::compute_ancestry_pcs(&geno(&all), &fitted, 2).unwrap();
+    assert_eq!(got, want);
 }
