@@ -82,7 +82,7 @@ pub fn list() -> Vec<Value> {
                 "command": {"type": "string", "description": "A command from `commands`"},
                 "flags": {"type": "object", "description": "Long flag names without dashes, e.g. \
                     {\"bed-prefix\": \"data/geno\", \"output\": \"out/fit1\", \"num-components\": 5}; \
-                    a switch is true; a list repeats the flag"},
+                    a switch is true; a list repeats the flag; null leaves it out"},
                 "background": {"type": "boolean", "default": true, "description": "false: wait for \
                     the job (at most 120 s) before replying"},
             }},
@@ -246,20 +246,15 @@ fn commands(name: Option<&str>) -> Result<Value> {
         .filter_map(|a| {
             // a positional argument goes by its name, and its values after
             // `--`; a flag by its long name (one without is left out)
-            let positional = a.is_positional();
-            let flag = if positional {
-                a.get_id().as_str()
-            } else {
-                a.get_long()?
-            };
-            let switch = matches!(a.get_action(), ArgAction::SetTrue | ArgAction::SetFalse);
+            let flag = flag_name(a)?;
+            let switch = is_switch(a);
             let mut f = json!({
                 "flag": flag,
                 "help": a.get_help().map(|h| h.to_string()),
                 "switch": switch,
                 "required": a.is_required_set(),
             });
-            if positional {
+            if a.is_positional() {
                 f["positional"] = true.into();
             }
             if let Some(heading) = a.get_help_heading() {
@@ -333,12 +328,11 @@ pub fn check_command(
     flags: &Map<String, Value>,
 ) -> Result<(Vec<String>, crate::Commands)> {
     let cli = crate::Cli::command();
-    let positionals: Vec<String> = runnable(&cli, command)?
-        .get_positionals()
-        .map(|a| a.get_id().to_string())
-        .collect();
-    let positionals: Vec<&str> = positionals.iter().map(String::as_str).collect();
-    let argv = flags_to_argv(flags, &positionals)?;
+    // a command takes fqtl's own flags too (--verbose)
+    let known = runnable(&cli, command)?
+        .get_arguments()
+        .chain(cli.get_arguments());
+    let argv = flags_to_argv(&known.collect::<Vec<_>>(), flags)?;
     let parsed = parse_argv(&[[command.to_owned()].as_slice(), &argv].concat())?;
     Ok((argv, parsed))
 }
@@ -354,10 +348,27 @@ pub fn parse_argv(argv: &[String]) -> Result<crate::Commands> {
         .commands)
 }
 
-/// Flags as long options: `{"a": 1}` → `--a=1`, `true` → `--a`, `false` and
-/// null → nothing, a list → the flag once per item. The values of the
-/// `positionals` (by name) come last, after `--`, in that order.
-pub fn flags_to_argv(flags: &Map<String, Value>, positionals: &[&str]) -> Result<Vec<String>> {
+/// What a call names an argument: a positional one by its id, a flag by its
+/// long name (none without).
+fn flag_name(arg: &clap::Arg) -> Option<&str> {
+    if arg.is_positional() {
+        Some(arg.get_id().as_str())
+    } else {
+        arg.get_long()
+    }
+}
+
+/// Whether a flag takes no value: given, it is on.
+fn is_switch(arg: &clap::Arg) -> bool {
+    matches!(arg.get_action(), ArgAction::SetTrue | ArgAction::SetFalse)
+}
+
+/// `flags` as long options, of the `known` ones: `{"a": 1}` → `--a=1`, a list
+/// → the flag once per item, null → nothing. A switch is given if true; any
+/// other flag takes true or false as its value, like `--a=false`. The values
+/// of positional arguments come last, after `--`. An unknown name is given
+/// whatever its value, so the parser refuses it.
+fn flags_to_argv(known: &[&clap::Arg], flags: &Map<String, Value>) -> Result<Vec<String>> {
     let mut argv = Vec::new();
     let mut trailing = Vec::new();
     for (name, value) in flags {
@@ -371,16 +382,18 @@ pub fn flags_to_argv(flags: &Map<String, Value>, positionals: &[&str]) -> Result
             })
         };
         let values = match value {
-            Value::Bool(_) | Value::Null => vec![],
+            Value::Null => vec![],
             Value::Array(items) => items.iter().map(scalar).collect::<Result<_>>()?,
             v => vec![scalar(v)?],
         };
-        if positionals.contains(&name) {
-            trailing.extend(values);
-        } else if *value == Value::Bool(true) {
-            argv.push(format!("--{name}"));
-        } else {
-            argv.extend(values.into_iter().map(|v| format!("--{name}={v}")));
+        let arg = known.iter().find(|a| flag_name(a) == Some(name));
+        match (arg, value) {
+            (Some(a), _) if a.is_positional() => trailing.extend(values),
+            (None, _) => argv.push(format!("--{name}")),
+            (Some(a), Value::Bool(on)) if is_switch(a) => {
+                argv.extend(on.then(|| format!("--{name}")));
+            }
+            _ => argv.extend(values.into_iter().map(|v| format!("--{name}={v}"))),
         }
     }
     if !trailing.is_empty() {
