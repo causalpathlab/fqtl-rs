@@ -220,6 +220,14 @@ impl FitRegressionArgs {
     }
 }
 
+/// The tables a fit may write.
+pub const FILES: [&str; 4] = [
+    "mean.parquet",
+    "intercept.parquet",
+    "var.parquet",
+    "disp.parquet",
+];
+
 /// Fit and write the outputs; returns the run summary for the parameters file.
 pub fn run(args: &FitRegressionArgs) -> Result<serde_json::Value> {
     // flag errors before any file is read

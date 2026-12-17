@@ -62,7 +62,10 @@ existing code in line with them; new code follows them from the start.
   defaults included), then the run's own summary. A command's `run` returns
   that summary and `main` writes the file, so no command writes it itself.
   `main` also creates the file, empty, before the run starts: that claims the
-  prefix, so no run overwrites another's outputs (a failed run gives it back).
+  prefix (`cli/claim.rs`). No file is ever overwritten: the claim fails if one
+  that the command writes is there, so `Commands::files` must list them all.
+  A failed run removes what it wrote; a killed run's files make way for the
+  next run on the prefix.
 - `run_key` hashes the command, version, arguments (but `output`, `shard` and
   `threads`) and the size and mtime of each input file; the shards of one run
   share it, and `merge` checks it.

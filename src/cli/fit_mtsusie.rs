@@ -97,7 +97,7 @@ pub fn run(args: &FitMtsusieArgs) -> Result<serde_json::Value> {
         skipped,
     } = SusieData::read("fit-mtsusie", &args.genotypes, &args.phenotype)?;
     let (n, names) = (geno.num_individuals(), &pheno.names);
-    let traits = fitted_traits("fit-mtsusie", names.len(), &skipped)?;
+    let traits = fitted_traits(names, &skipped)?;
     let y = pheno.y.select_columns(&traits);
     let correlation = estimate_trait_correlation(&y, &pheno.w)?;
     let correlation = report_trait_correlation(&correlation, |t| &names[traits[t]]);

@@ -4,7 +4,6 @@
 
 use anyhow::Result;
 use clap::Args;
-use log::warn;
 use serde::Serialize;
 
 use fqtl_rs::natto::{
@@ -16,8 +15,8 @@ use fqtl_rs::stats::multi_trait::trait_correlation;
 
 use super::common::{
     fitted_traits, joint_blocks, report_trait_correlation, skipped_json, warn_correlated_traits,
-    GenotypeArgs, LdBlockArgs, MissingCallArgs, NattoArgs, NattoData, PhenotypeArgs, RunArgs,
-    SeedArgs, ShardArgs,
+    warn_skipped, GenotypeArgs, LdBlockArgs, MissingCallArgs, NattoArgs, NattoData, PhenotypeArgs,
+    RunArgs, SeedArgs, ShardArgs,
 };
 use super::fit_natto::{report_rounded, write_natto};
 
@@ -75,11 +74,9 @@ pub fn run(args: &FitMtnattoArgs) -> Result<serde_json::Value> {
         natto: args.natto.to_params(args.rng.seed, Some(cutoff)),
         ..MtNattoParams::default()
     };
-    let skipped = unusable_outcomes(&pheno.y, &params.natto)?;
-    for (t, why) in &skipped {
-        warn!("trait {}: {why}; not fitted", names[*t]);
-    }
-    let traits = fitted_traits("fit-mtnatto", names.len(), &skipped)?;
+    let skipped = unusable_outcomes(&pheno.y, &params.natto);
+    warn_skipped(names, &skipped);
+    let traits = fitted_traits(names, &skipped)?;
     let natto = NattoTraits::new(&pheno.y.select_columns(&traits), w, &params.natto)?;
     // of what the fit itself leaves of the traits, which is not linear in `w`
     let correlation = trait_correlation(&natto.residuals(), 0)?;

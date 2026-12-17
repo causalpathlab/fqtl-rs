@@ -1,6 +1,6 @@
 //! Argument groups shared by the commands, and their conversion into library settings.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use candle_core::Device;
 use clap::{Args, ValueEnum};
 use fqtl_rs::finemap::blocks::compute_block_shards;
@@ -20,6 +20,7 @@ use fqtl_rs::susie::individual::unusable_traits;
 use log::{info, warn};
 use nalgebra::{DMatrix, DVector};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::ops::Bound::Excluded;
 
 // ── Run: output, threads, seed ───────────────────────────────────────────────
@@ -31,6 +32,7 @@ pub struct RunArgs {
     #[arg(
         short,
         long,
+        value_parser = output_prefix,
         help_heading = "Run",
         help = "Output file prefix",
         long_help = "Prefix for every file this run writes.\n\
@@ -305,7 +307,7 @@ pub struct LdBlockArgs {
         help_heading = "LD Blocks",
         help = "LD block file (BED: chr, start, end); estimated if omitted",
         long_help = "LD block file in BED format (chr, start, end).\n\
-                     Each block is fine-mapped independently.\n\
+                     Each block is fine-mapped independently; variants in none are left out, with a warning.\n\
                      If omitted, blocks are estimated from the genotypes via Nystrom and rSVD embedding distances."
     )]
     pub ld_blocks: Option<Box<str>>,
@@ -558,6 +560,15 @@ pub struct IbssArgs {
 
 // ── Value checks (clap reports a failure with the flag's name) ─────────────
 
+/// An output prefix: the start of file names, not a folder.
+pub fn output_prefix(s: &str) -> Result<Box<str>> {
+    ensure!(
+        !s.is_empty() && !s.ends_with('/'),
+        "must end in the start of file names, like '{s}run'"
+    );
+    Ok(s.into())
+}
+
 /// A count of at least `min`.
 pub fn at_least(min: usize) -> impl Fn(&str) -> Result<usize> + Clone + Send + Sync + 'static {
     move |s| {
@@ -649,28 +660,28 @@ pub fn read_genes(path: &str, chromosome: Option<&str>) -> Result<Vec<Gene>> {
 
 impl GeneArgs {
     /// Assign the traits `names` to `blocks`: by TSS with `--genes`, else every
-    /// trait to every block. Skipped traits are logged.
+    /// trait to every block. The `unusable` ones, which cannot be fitted (with
+    /// the reasons), go to none, and lead the skipped ones; those skipped here
+    /// are logged. An error if no trait is left.
     pub fn assign(
         &self,
         blocks: &[LdBlock],
         geno: &GenotypeMatrix,
         names: &[Box<str>],
         chromosome: Option<&str>,
+        unusable: Vec<(usize, String)>,
     ) -> Result<TraitAssignment> {
         let genes = match self.genes.as_deref() {
             None => None,
             Some(path) => Some(read_genes(path, chromosome)?),
         };
-        let out = assign_traits(
+        let mut out = assign_traits(
             blocks,
             &geno.chromosomes,
             &geno.positions,
             names,
             genes.as_deref(),
         );
-        for (t, why) in &out.skipped {
-            warn!("trait {}: {why}; not fitted", names[*t]);
-        }
         if genes.is_some() {
             let placed: usize = out.per_block.iter().map(Vec::len).sum();
             ensure!(
@@ -683,8 +694,33 @@ impl GeneArgs {
                 out.per_block.iter().filter(|b| !b.is_empty()).count()
             );
         }
+        let is_unusable: HashSet<usize> = unusable.iter().map(|&(t, _)| t).collect();
+        for traits in &mut out.per_block {
+            traits.retain(|t| !is_unusable.contains(t));
+        }
+        out.skipped.retain(|(t, _)| !is_unusable.contains(t));
+        warn_skipped(names, &out.skipped);
+        out.skipped.splice(0..0, unusable);
+        if out.per_block.iter().all(Vec::is_empty) {
+            return Err(no_trait(names, &out.skipped));
+        }
         Ok(out)
     }
+}
+
+/// Log the `skipped` traits, with the reasons.
+pub fn warn_skipped(names: &[Box<str>], skipped: &[(usize, String)]) {
+    for (t, why) in skipped {
+        warn!("trait {}: {why}; not fitted", names[*t]);
+    }
+}
+
+/// The error of a run whose traits are all `skipped`, with the first reason.
+fn no_trait(names: &[Box<str>], skipped: &[(usize, String)]) -> anyhow::Error {
+    let why = skipped.first().map_or(String::new(), |(t, why)| {
+        format!(" (trait {}: {why})", names[*t])
+    });
+    anyhow!("no trait can be fitted{why}")
 }
 
 /// Traits that were not fitted, with the reason, for the parameters JSON.
@@ -808,9 +844,7 @@ impl SusieData {
             pheno.w.ncols()
         );
         let skipped = unusable_traits(&pheno.y, &pheno.w);
-        for (t, why) in &skipped {
-            warn!("trait {}: {why}; not fitted", pheno.names[*t]);
-        }
+        warn_skipped(&pheno.names, &skipped);
         Ok(Self {
             geno,
             pheno,
@@ -830,6 +864,9 @@ impl PhenotypeArgs {
         if pheno.names.is_empty() {
             bail!("{} has no phenotype column after the id column", self.pheno);
         }
+        if let Some(c) = first_repeated(&self.pheno_cols) {
+            bail!("--pheno-cols names '{c}' twice");
+        }
         let cols: Vec<usize> = if self.pheno_cols.is_empty() {
             (0..pheno.names.len()).collect()
         } else {
@@ -844,13 +881,17 @@ impl PhenotypeArgs {
                 })
                 .collect::<Result<_>>()?
         };
+        let asked: HashSet<_> = cols.iter().map(|&c| &pheno.names[c]).collect();
+        if let Some(name) = first_repeated(pheno.names.iter().filter(|n| asked.contains(n))) {
+            bail!("{} has a column '{name}' twice", self.pheno);
+        }
         let paths = self
             .covar
             .iter()
             .map(|path| covariate_path(path, chromosome))
             .collect::<Result<Vec<_>>>()?;
-        if let Some(dup) = (1..paths.len()).find(|&i| paths[..i].contains(&paths[i])) {
-            bail!("--covar {} is given twice", paths[dup]);
+        if let Some(path) = first_repeated(&paths) {
+            bail!("--covar {path} is given twice");
         }
         let covar = paths
             .into_iter()
@@ -875,6 +916,12 @@ impl PhenotypeArgs {
         }
         // each kept individual's table rows, looked up once
         let ids = || keep.iter().map(|&i| &geno.individual_ids[i]);
+        if let Some(id) = first_repeated(ids()) {
+            bail!(
+                "the genotypes have the individual id '{id}' twice: the phenotype is joined by \
+                 individual id alone (not family id), so each must be unique"
+            );
+        }
         let y_rows: Vec<&[f64]> = ids().map(|id| pheno.rows[id].as_slice()).collect();
         let y = DMatrix::from_fn(n, cols.len(), |r, c| {
             let v = y_rows[r][cols[c]];
@@ -911,6 +958,12 @@ impl PhenotypeArgs {
         let names = cols.iter().map(|&c| pheno.names[c].clone()).collect();
         Ok(Phenotype { keep, y, names, w })
     }
+}
+
+/// The first item seen before.
+fn first_repeated<T: std::hash::Hash + Eq + Copy>(items: impl IntoIterator<Item = T>) -> Option<T> {
+    let mut seen = HashSet::new();
+    items.into_iter().find(|&x| !seen.insert(x))
 }
 
 /// A `--covar` path with `{chr}` replaced by the fitted chromosome's
@@ -979,16 +1032,15 @@ fn covariates_with_indicators(w: &DMatrix<f64>, names: &[Box<str>]) -> Result<DM
 /// among many traits hardly move the typical correlation.
 const MAX_PAIR_CORRELATION: f64 = 0.5;
 
-/// The traits that are fitted: all `num_traits` but the `skipped`.
-pub fn fitted_traits(
-    command: &str,
-    num_traits: usize,
-    skipped: &[(usize, String)],
-) -> Result<Vec<usize>> {
-    let traits: Vec<usize> = (0..num_traits)
+/// The traits that are fitted: all of `names` but the `skipped`, and an error
+/// if that leaves none.
+pub fn fitted_traits(names: &[Box<str>], skipped: &[(usize, String)]) -> Result<Vec<usize>> {
+    let traits: Vec<usize> = (0..names.len())
         .filter(|t| skipped.iter().all(|(s, _)| s != t))
         .collect();
-    ensure!(!traits.is_empty(), "{command}: no trait can be fitted");
+    if traits.is_empty() {
+        return Err(no_trait(names, skipped));
+    }
     Ok(traits)
 }
 

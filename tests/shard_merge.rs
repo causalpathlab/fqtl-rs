@@ -2,30 +2,10 @@
 //! the outputs of the whole run, for every fine-mapping command.
 
 use fqtl_rs::io::parquet::read_table;
-use std::process::{Command, Output};
 
-fn fqtl(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fqtl"))
-        .args(args)
-        .output()
-        .expect("run fqtl")
-}
-
-fn ok(args: &[&str]) {
-    let out = fqtl(args);
-    assert!(
-        out.status.success(),
-        "fqtl {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-/// The error of a run that must fail.
-fn fails(args: &[&str]) -> String {
-    let out = fqtl(args);
-    assert!(!out.status.success(), "fqtl {args:?} should fail");
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{fails, ok};
 
 /// The number of row groups (one per block) of a parquet table.
 fn row_groups(path: &str) -> usize {

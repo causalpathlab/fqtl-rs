@@ -156,8 +156,10 @@ fqtl --help
 
 Every command writes `{out}.parameters.json`: the command, fqtl's version, a `run_key`
 naming what the run computes, every argument (defaults included) and a summary of the run.
-A run claims its prefix by creating that file (empty until the run finishes), so it never
-overwrites another run's outputs: a second run on the same `-o` stops at once.
+A run claims its prefix by creating that file (empty until the run finishes), and stops at
+once if another run has it, or if a file it would write is there already: nothing is ever
+overwritten. A run that fails removes what it wrote; one that was killed leaves its files,
+which the next run on the same `-o` replaces.
 
 The fine-mapping commands (`fit-natto`, `fit-mtnatto`, `fit-susie`, `fit-mtsusie`, `fit-susie-rss`) write their results as
 parquet: `{out}.results.parquet` (one row per variant and trait: `chr pos snp_id trait

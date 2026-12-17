@@ -29,7 +29,7 @@ use super::logistic::{
 use super::multi_trait::joint_p_value;
 use super::nested::{GenotypeGivenTrait, NUM_MODES};
 use crate::genomics::alleles::exposed;
-use crate::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
+use crate::linalg::masked::fill_missing_with_means;
 use crate::linalg::rand::mix_seed;
 use crate::linalg::traits::MatOps;
 use crate::stats::mean_sd;
@@ -269,7 +269,7 @@ impl NattoTraits {
     /// `y` (samples x traits; NaN = missing) and the confounders `w`.
     pub fn new(y: &DMatrix<f64>, w: &DMatrix<f64>, params: &NattoParams) -> Result<Self> {
         validate(y, w, params)?;
-        let outs = outcomes(y, params)?;
+        let outs: Vec<_> = outcomes(y, params).collect();
         let confounders = Confounders::new(w, params);
         let usable: Vec<&Outcome> = outs.iter().flatten().collect();
         Ok(Self {
@@ -474,29 +474,25 @@ pub(super) struct Outcome {
 }
 
 impl Outcome {
-    /// Column `t` of the outcomes `y`.
-    fn new(y: &Masked<DMatrix<f64>>, t: usize, params: &NattoParams) -> Result<Self> {
-        let n = y.values.nrows();
-        let obs: Vec<usize> = (0..n).filter(|&i| y.mask[(i, t)] > 0.0).collect();
+    /// The outcome `y` (NaN = missing), or why it cannot be fitted.
+    fn new(y: &[f64], params: &NattoParams) -> Result<Self> {
+        ensure!(
+            !y.iter().any(|v| v.is_infinite()),
+            "outcome has infinite values"
+        );
+        let n = y.len();
+        let obs: Vec<usize> = (0..n).filter(|&i| !y[i].is_nan()).collect();
         let min = 2 * params.num_folds;
         ensure!(
             obs.len() >= min,
             "only {} observed values, need at least {min}",
             obs.len()
         );
-        let y_obs: Vec<f64> = obs.iter().map(|&i| y.values[(i, t)]).collect();
+        let y_obs: Vec<f64> = obs.iter().map(|&i| y[i]).collect();
         ensure!(y_obs.iter().any(|&v| v != y_obs[0]), "outcome is constant");
         let (_, ysd) = mean_sd(&y_obs);
         Ok(Self {
-            y_all: (0..n)
-                .map(|i| {
-                    if y.mask[(i, t)] > 0.0 {
-                        y.values[(i, t)]
-                    } else {
-                        f64::NAN
-                    }
-                })
-                .collect(),
+            y_all: y.to_vec(),
             obs: (obs.len() < n).then_some(obs),
             w0: (params.prior_sd_ratio * ysd).powi(2),
             min_arm: params.min_arm,
@@ -758,23 +754,19 @@ fn usable_cuts(g_j: &[f64], left_out: &[usize], folds: &Folds, min_arm: usize) -
 }
 
 /// Each trait of `y`, or why it cannot be fitted.
-fn outcomes(y: &DMatrix<f64>, params: &NattoParams) -> Result<Vec<Result<Outcome, String>>> {
-    let ym = Masked::<DMatrix<f64>>::from_nan(y)?;
-    Ok((0..y.ncols())
-        .map(|t| {
-            if y.column(t).iter().any(|v| v.is_infinite()) {
-                return Err("outcome has infinite values".into());
-            }
-            Outcome::new(&ym, t, params).map_err(|e| e.to_string())
-        })
-        .collect())
+fn outcomes<'a>(
+    y: &'a DMatrix<f64>,
+    params: &'a NattoParams,
+) -> impl Iterator<Item = Result<Outcome, String>> + 'a {
+    y.column_iter()
+        .map(|c| Outcome::new(c.as_slice(), params).map_err(|e| e.to_string()))
 }
 
 /// The traits of `y` (NaN = missing) that cannot be fitted, with the reason.
-pub fn unusable_outcomes(y: &DMatrix<f64>, params: &NattoParams) -> Result<Vec<(usize, String)>> {
-    Ok((outcomes(y, params)?.into_iter().enumerate())
+pub fn unusable_outcomes(y: &DMatrix<f64>, params: &NattoParams) -> Vec<(usize, String)> {
+    (outcomes(y, params).enumerate())
         .filter_map(|(t, o)| Some((t, o.err()?)))
-        .collect())
+        .collect()
 }
 
 /// That the variants' dosages `g` go with `n` samples, and are dosages.

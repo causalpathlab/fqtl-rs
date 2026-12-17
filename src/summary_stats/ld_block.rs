@@ -2,7 +2,7 @@ use crate::io::genotype::GenotypeMatrix;
 use crate::linalg::masked::{center_scale_observed, fill_missing_with_means};
 use crate::linalg::traits::{MatOps, RandomizedAlgs};
 use anyhow::{Context, Result};
-use log::info;
+use log::{info, warn};
 use nalgebra::DMatrix;
 use rand::seq::index::sample;
 use rand::SeedableRng;
@@ -18,7 +18,9 @@ pub struct LdBlock {
     pub snp_start: usize, // inclusive index into global SNP array
     pub snp_end: usize,   // exclusive
     pub chr: Box<str>,
+    /// First position, as in the `.bim` (from 1).
     pub bp_start: u64,
+    /// Last position, included.
     pub bp_end: u64,
 }
 
@@ -189,7 +191,9 @@ pub fn estimate_ld_blocks(
     Ok(blocks)
 }
 
-/// Load LD blocks from a BED-like file (chr, start, end).
+/// Load LD blocks from a BED file (chr, start, end): a block holds the
+/// variants at positions `start + 1..=end`, BED counting from 0 and leaving
+/// the end out. Warns of variants in no block.
 pub fn read_ld_blocks(
     path: &str,
     snp_positions: &[u64],
@@ -211,7 +215,7 @@ pub fn read_ld_blocks(
             (f.parse::<u64>()).with_context(|| format!("{path}: bad coordinate in line: {line}"))
         };
         let (start, end) = (coordinate(&fields[1])?, coordinate(&fields[2])?);
-        regions.push((fields[0].clone(), start, end));
+        regions.push((fields[0].clone(), start.saturating_add(1), end));
     }
 
     info!("Loaded {} LD block regions from {}", regions.len(), path);
@@ -226,8 +230,7 @@ pub fn read_ld_blocks(
 
         for j in 0..m {
             if chr_eq(snp_chromosomes[j].as_ref(), chr.as_ref())
-                && snp_positions[j] >= *bp_start
-                && snp_positions[j] < *bp_end
+                && (*bp_start..=*bp_end).contains(&snp_positions[j])
             {
                 if snp_start.is_none() {
                     snp_start = Some(j);
@@ -254,6 +257,14 @@ pub fn read_ld_blocks(
     }
 
     info!("Assigned SNPs to {} non-empty LD blocks", blocks.len());
+    let mut in_block = vec![false; m];
+    for b in &blocks {
+        in_block[b.snp_start..b.snp_end].fill(true);
+    }
+    let outside = in_block.iter().filter(|&&b| !b).count();
+    if outside > 0 {
+        warn!("{outside} of {m} variants are in no LD block of {path}: left out");
+    }
     Ok(blocks)
 }
 
@@ -500,13 +511,21 @@ pub struct LdBlockInputParams {
 }
 
 /// LD blocks for `geno`: read from `args.file`, else estimated from the
-/// genotypes (a single block when there are too few variants to split).
+/// genotypes (a single block when there are too few variants to split). An
+/// error if no block holds a variant.
 pub fn select_ld_blocks(geno: &GenotypeMatrix, args: &LdBlockInputParams) -> Result<Vec<LdBlock>> {
     let m = geno.num_snps();
+    anyhow::ensure!(m > 0, "no variant to put in LD blocks");
     let min_block_snps = args.estimate.min_block_snps.unwrap_or(0);
     let blocks = if let Some(ref block_file) = args.file {
         info!("Loading LD blocks from {}", block_file);
-        read_ld_blocks(block_file, &geno.positions, &geno.chromosomes)?
+        let blocks = read_ld_blocks(block_file, &geno.positions, &geno.chromosomes)?;
+        anyhow::ensure!(
+            !blocks.is_empty(),
+            "no LD block of {block_file} holds any of the {m} variants: are they of the same \
+             chromosome and genome assembly?"
+        );
+        blocks
     } else if m > min_block_snps * 2 {
         info!("Estimating LD blocks via Nystrom + rSVD");
         estimate_ld_blocks(

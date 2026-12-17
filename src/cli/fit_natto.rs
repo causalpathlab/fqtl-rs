@@ -1,23 +1,23 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args;
 use fqtl_rs::finemap::output::write_fine_mapping;
 use fqtl_rs::finemap::result::{BlockFitResult, BlockTraitFit};
 use fqtl_rs::io::genotype::GenotypeMatrix;
 use fqtl_rs::io::results::{output_path, EFFECTS_FILE, HISTORY_FILE};
 use fqtl_rs::natto::{
-    block_dosages, bonferroni_cutoff, fit_natto_traits, write_effects, write_history, NattoResult,
-    NattoTraits, TraitFit,
+    block_dosages, bonferroni_cutoff, fit_natto_traits, unusable_outcomes, write_effects,
+    write_history, NattoResult, NattoTraits, TraitFit,
 };
 use fqtl_rs::progress::Progress;
 use fqtl_rs::stats::CredibleSet;
 use fqtl_rs::summary_stats::ld_block::{select_ld_blocks, LdBlock};
-use log::{debug, info, warn};
+use log::{debug, info};
 use nalgebra::DMatrix;
 use serde::Serialize;
 
 use super::common::{
-    block_costs, skipped_json, GeneArgs, GenotypeArgs, LdBlockArgs, MissingCallArgs, NattoArgs,
-    NattoData, PhenotypeArgs, RunArgs, SeedArgs, ShardArgs,
+    block_costs, skipped_json, warn_skipped, GeneArgs, GenotypeArgs, LdBlockArgs, MissingCallArgs,
+    NattoArgs, NattoData, PhenotypeArgs, RunArgs, SeedArgs, ShardArgs,
 };
 
 #[derive(Args, Debug, Clone, Serialize)]
@@ -70,23 +70,18 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     let (p, names, w) = (geno.num_snps(), &pheno.names, &pheno.w);
     let blocks = select_ld_blocks(&geno, &args.ld.to_params(args.rng.seed))?;
     info!("Using {} LD blocks", blocks.len());
-    let assigned =
-        args.genes
-            .assign(&blocks, &geno, names, args.genotypes.chromosome.as_deref())?;
-    let mut is_skipped = vec![false; names.len()];
-    for (t, _) in &assigned.skipped {
-        is_skipped[*t] = true;
-    }
-    // (trait, block, reason) of the traits a block could not fit
-    let mut failed: Vec<(usize, usize, String)> = Vec::new();
-
-    // ── fit ─────────────────────────────────────────────────────────────
     // Bonferroni over every variant a trait is tested at: its own block with
     // --genes, else every block
     let everywhere = args.genes.genes.is_none();
     let params = args
         .natto
         .to_params(args.rng.seed, everywhere.then(|| bonferroni_cutoff(p)));
+    let unusable = unusable_outcomes(&pheno.y, &params);
+    warn_skipped(names, &unusable);
+    let chromosome = args.genotypes.chromosome.as_deref();
+    let assigned = (args.genes).assign(&blocks, &geno, names, chromosome, unusable)?;
+
+    // ── fit ─────────────────────────────────────────────────────────────
     let mut selected = args
         .shard
         .blocks(&block_costs(&blocks, &assigned.per_block));
@@ -95,9 +90,10 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
     let mut fits: Vec<TraitFit> = Vec::new();
     let mut n_rounded = 0usize;
     selected.retain(|&b| !assigned.per_block[b].is_empty());
-    // without --genes every block has every trait
+    // without --genes every block has the same traits
     let every_trait = if everywhere {
-        Some(NattoTraits::new(&pheno.y, w, &params)?)
+        let y = pheno.y.select_columns(&assigned.per_block[0]);
+        Some(NattoTraits::new(&y, w, &params)?)
     } else {
         None
     };
@@ -118,21 +114,11 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
             None => fit_natto_traits(&pheno.y.select_columns(traits), &g_block, w, &params)?,
         };
         for (&t, res) in traits.iter().zip(results) {
-            match res {
-                Ok(res) => fits.push(TraitFit {
-                    block: b,
-                    trait_idx: t,
-                    res,
-                }),
-                // reported once per trait: without --genes a trait that cannot
-                // be fitted fails the same way in every block
-                Err(e) if !is_skipped[t] => {
-                    warn!("trait {} in block {b}: {e}; not fitted", names[t]);
-                    failed.push((t, b, e.to_string()));
-                    is_skipped[t] = true;
-                }
-                Err(_) => {}
-            }
+            fits.push(TraitFit {
+                block: b,
+                trait_idx: t,
+                res: res.with_context(|| format!("trait {} in block {b}", names[t]))?,
+            });
         }
         progress.tick();
     }
@@ -164,26 +150,8 @@ pub fn run(args: &FitNattoArgs) -> Result<serde_json::Value> {
         "num_covariates": w.ncols(),
         "num_blocks": blocks.len(),
         "traits": per_trait,
-        "skipped_traits": skipped_traits_json(names, &assigned.skipped, &failed),
+        "skipped_traits": skipped_json(names, &assigned.skipped),
     }))
-}
-
-/// The traits not fitted: those with no block, then those a block could not
-/// fit, with that block (the first, in block order).
-fn skipped_traits_json(
-    names: &[Box<str>],
-    skipped: &[(usize, String)],
-    failed: &[(usize, usize, String)],
-) -> serde_json::Value {
-    let mut list = skipped_json(names, skipped);
-    if let Some(list) = list.as_array_mut() {
-        list.extend(
-            failed.iter().map(
-                |(t, b, why)| serde_json::json!({"trait": names[*t], "block": b, "reason": why}),
-            ),
-        );
-    }
-    list
 }
 
 /// Log how many calls were not 0, 1 or 2.

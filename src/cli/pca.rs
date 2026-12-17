@@ -101,6 +101,9 @@ struct Source {
     what: (&'static str, &'static str),
 }
 
+/// The files a run may write, as names after its output prefix.
+pub const FILES: [&str; 2] = [PCS_FILE, "loco-*.pcs.tsv.gz"];
+
 /// Compute and write the PCs; returns the run summary for the parameters file.
 pub fn run(args: &PcaArgs) -> Result<serde_json::Value> {
     args.run.init()?;

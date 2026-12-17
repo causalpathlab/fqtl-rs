@@ -359,9 +359,9 @@ fn one_variant() -> (Vec<f64>, Outcome, Exposures) {
     let confounders = Confounders::new(&w, &prm);
     let shared = Shared::new(&g, &confounders);
     let (ex, _) = RoundInputs::new(&shared, &[]).exposures(None, 3);
-    let ym = Masked::<DMatrix<f64>>::from_nan(&y).unwrap();
     let y0: Vec<f64> = y.column(0).iter().copied().collect();
-    (y0, Outcome::new(&ym, 0, &prm).unwrap(), ex)
+    let outcome = Outcome::new(&y0, &prm).unwrap();
+    (y0, outcome, ex)
 }
 
 /// One contrast of every sample, however extreme its propensity, is a cut's
@@ -450,8 +450,7 @@ fn a_later_round_adjusts_for_the_selected_genotypes() {
     let prm = hajek();
     let confounders = Confounders::new(&w, &prm);
     let shared = Shared::new(&gm, &confounders);
-    let ym = Masked::<DMatrix<f64>>::from_nan(&y).unwrap();
-    let out = Outcome::new(&ym, 0, &prm).unwrap();
+    let out = Outcome::new(y.column(0).as_slice(), &prm).unwrap();
     let round = |starts, selected: &[usize]| {
         round_fits(
             &RoundInputs::new(&shared, selected),

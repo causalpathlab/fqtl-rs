@@ -75,28 +75,13 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
     let SusieData {
         mut geno,
         pheno,
-        mut skipped,
+        skipped: unusable,
     } = SusieData::read("fit-susie", &args.genotypes, &args.phenotype)?;
     let (n, names) = (geno.num_individuals(), &pheno.names);
     let blocks = select_ld_blocks(&geno, &args.ld.to_params(args.rng.seed))?;
     info!("Using {} LD blocks", blocks.len());
-    let mut assigned =
-        args.genes
-            .assign(&blocks, &geno, names, args.genotypes.chromosome.as_deref())?;
-    // traits whose phenotype could not be used stay out of every block
-    let mut is_skipped = vec![false; names.len()];
-    for (t, _) in &skipped {
-        is_skipped[*t] = true;
-    }
-    for traits in &mut assigned.per_block {
-        traits.retain(|&t| !is_skipped[t]);
-    }
-    skipped.extend(
-        assigned
-            .skipped
-            .into_iter()
-            .filter(|(t, _)| !is_skipped[*t]),
-    );
+    let chromosome = args.genotypes.chromosome.as_deref();
+    let assigned = (args.genes).assign(&blocks, &geno, names, chromosome, unusable)?;
     let per_block = &assigned.per_block;
     let selected = args.shard.blocks(&block_costs(&blocks, per_block));
     args.missing
@@ -167,6 +152,6 @@ pub fn run(args: &FitSusieArgs) -> Result<serde_json::Value> {
         "num_covariates": pheno.w.ncols(),
         "num_blocks": blocks.len(),
         "traits": names,
-        "skipped_traits": skipped_json(names, &skipped),
+        "skipped_traits": skipped_json(names, &assigned.skipped),
     }))
 }

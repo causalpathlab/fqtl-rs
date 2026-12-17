@@ -6,7 +6,7 @@ use anyhow::{ensure, Result};
 use clap::{Args, ValueEnum};
 use fqtl_rs::genomics::annotations::read_gene_annotations;
 use fqtl_rs::io::genotype::GenotypeMatrix;
-use fqtl_rs::io::plink::{read_genotypes, write_plink, GenotypeInputParams};
+use fqtl_rs::io::plink::{read_genotypes, write_plink, GenotypeInputParams, PLINK_FILES};
 use fqtl_rs::io::results::output_path;
 use fqtl_rs::linalg::rand::mix_seed;
 use fqtl_rs::simulation::effects::{CausalParams, EffectMode, EffectSizes};
@@ -549,7 +549,38 @@ struct Resolved {
     sumstat: bool,
 }
 
+/// The files a simulation may write beside its genotypes.
+const FILES: [&str; 17] = [
+    "bg.bed",
+    "bg.bim",
+    "bg.fam",
+    "pheno.tsv.gz",
+    "covar.tsv.gz",
+    "ground_truth.tsv.gz",
+    "genetic_covariance.tsv.gz",
+    "ld_blocks.bed.gz",
+    "mediation_truth.tsv.gz",
+    "genes.bed.gz",
+    "expression.tsv.gz",
+    "ld_scores.bed.gz",
+    "sumstats.bed.gz",
+    "eqtl.sumstats.bed.gz",
+    "eqtl.discovery.sumstats.bed.gz",
+    "eqtl.replication.sumstats.bed.gz",
+    "collider_biased.sumstats.bed.gz",
+];
+
 impl SimArgs {
+    /// The files the run may write, as names after its output prefix: no
+    /// genotypes if they are given, for those may have the same prefix.
+    pub fn files(&self) -> Vec<&'static str> {
+        let genotypes: &[&str] = match self.bed_prefix {
+            Some(_) => &[],
+            None => &PLINK_FILES,
+        };
+        [genotypes, &FILES].concat()
+    }
+
     fn admixture(&self) -> bool {
         self.bed_prefix.is_none() && self.genotypes == GenotypeModel::Admixture
     }

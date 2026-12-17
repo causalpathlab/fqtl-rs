@@ -1,10 +1,11 @@
 use crate::io::parquet::{ColumnData, ColumnType, TableWriter};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use log::{info, warn};
 use std::path::Path;
 
 use crate::genomics::coordinates::canonical_chr;
 use crate::io::genotype::GenotypeMatrix;
+use crate::io::plink::PLINK_FILES;
 
 /// A run's parameters: `{out}.parameters.json`.
 pub const PARAMETERS_FILE: &str = "parameters.json";
@@ -16,6 +17,9 @@ pub const CREDIBLE_SETS_FILE: &str = "credible_sets.parquet";
 pub const HISTORY_FILE: &str = "history.parquet";
 /// NATTO's selected effects: `{out}.effects.parquet`.
 pub const EFFECTS_FILE: &str = "effects.parquet";
+
+/// The tables a fine-mapping run may write.
+pub const FIT_FILES: [&str; 4] = [RESULTS_FILE, CREDIBLE_SETS_FILE, EFFECTS_FILE, HISTORY_FILE];
 
 /// The path of a run's `file` (one of the `*_FILE` names): `{out}.{file}`.
 pub fn output_path(out: &str, file: &str) -> String {
@@ -44,37 +48,59 @@ pub fn ensure_no_outputs(out: &str) -> Result<()> {
 /// another run whose prefix starts with it (`{out}.v2.*` beside a
 /// `{out}.v2.log`, `.cmd.sh` or `.parameters.json`).
 pub fn output_files(out: &str) -> Result<Vec<String>> {
-    let path = Path::new(out);
-    let dir = match path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
-    let Some(base) = path.file_name().and_then(|b| b.to_str()) else {
-        bail!("output '{out}' names no file");
-    };
-    if !dir.is_dir() {
-        return Ok(vec![]);
-    }
-    let prefix = format!("{base}.");
-    let names: Vec<String> = std::fs::read_dir(dir)
-        .with_context(|| format!("listing {}", dir.display()))?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.starts_with(&prefix))
-        .collect();
+    let names = names_after(out)?;
     // longer prefixes of other runs, each with its own `.`
     let others: Vec<String> = names
         .iter()
         .filter_map(|n| RUN_MARKERS.iter().find_map(|m| n.strip_suffix(m)))
-        .filter(|p| *p != base)
         .map(|p| format!("{p}."))
         .collect();
-    let mut files: Vec<String> = names
-        .into_iter()
+    Ok(names
+        .iter()
         .filter(|n| !others.iter().any(|o| n.starts_with(o.as_str())))
-        .map(|n| dir.join(n).to_string_lossy().into_owned())
-        .collect();
-    files.sort();
+        .map(|n| output_path(out, n))
+        .collect())
+}
+
+/// The files there are of those a run on `out` would write: `{out}.` and one
+/// of `names`, in which a `*` stands for any text.
+pub fn existing_outputs(out: &str, names: &[&str]) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    for name in names {
+        match name.split_once('*') {
+            None => files.extend(Some(output_path(out, name)).filter(|f| Path::new(f).exists())),
+            // only these need the folder listed
+            Some((start, end)) => files.extend(
+                (names_after(out)?.iter())
+                    .filter(|f| f.strip_prefix(start).is_some_and(|f| f.ends_with(end)))
+                    .map(|f| output_path(out, f)),
+            ),
+        }
+    }
     Ok(files)
+}
+
+/// The names, after `{out}.`, of the files there are with that prefix, in
+/// order.
+fn names_after(out: &str) -> Result<Vec<String>> {
+    let (dir, base) = match out.rsplit_once('/') {
+        None => (".", out),
+        Some(("", base)) => ("/", base),
+        Some((dir, base)) => (dir, base),
+    };
+    ensure!(!base.is_empty(), "output '{out}' names no file");
+    let dir = Path::new(dir);
+    if !dir.is_dir() {
+        return Ok(vec![]);
+    }
+    let prefix = format!("{base}.");
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .with_context(|| format!("listing {}", dir.display()))?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|n| n.strip_prefix(&prefix).map(str::to_owned))
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 /// Files every run started here or by fqtl itself leaves: they mark a prefix
@@ -378,9 +404,20 @@ pub fn compute_run_key(command: &str, args: &serde_json::Value) -> String {
             map.remove(key);
         }
     }
-    let chromosome = args["chromosome"].as_str().map(str::to_owned);
-    let mut inputs = Vec::new();
-    collect_input_files(&args, chromosome.as_deref(), &mut inputs);
+    let inputs: Vec<serde_json::Value> = (input_files(&args).into_iter())
+        .filter_map(|path| {
+            let meta = std::fs::metadata(&path).ok()?;
+            let mtime = (meta.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .unwrap_or_default();
+            Some(serde_json::json!([
+                path,
+                meta.len(),
+                mtime.as_secs(),
+                mtime.subsec_nanos()
+            ]))
+        })
+        .collect();
     let key = serde_json::json!({
         "command": command,
         "version": env!("CARGO_PKG_VERSION"),
@@ -405,42 +442,30 @@ pub fn resolve_chromosome_path(path: &str, chromosome: &str) -> String {
     path.replace(CHROMOSOME_PLACEHOLDER, canonical_chr(chromosome))
 }
 
-/// `[path, size, mtime seconds, mtime nanoseconds]` of every file the
-/// strings in `value` name (see [`compute_run_key`]).
+/// Every file the strings in a command's `args` name (see
+/// [`compute_run_key`]), but for those of its output prefix.
+pub fn input_files(args: &serde_json::Value) -> Vec<String> {
+    let mut inputs = Vec::new();
+    for (key, value) in args.as_object().into_iter().flatten() {
+        if !NOT_IN_RUN_KEY.contains(&key.as_str()) {
+            collect_input_files(value, args["chromosome"].as_str(), &mut inputs);
+        }
+    }
+    inputs
+}
+
 fn collect_input_files(
     value: &serde_json::Value,
     chromosome: Option<&str>,
-    inputs: &mut Vec<serde_json::Value>,
+    inputs: &mut Vec<String>,
 ) {
     use serde_json::Value;
     match value {
         Value::String(s) => {
             let s = chromosome.map_or_else(|| s.clone(), |c| resolve_chromosome_path(s, c));
-            let names = [
-                s.clone(),
-                format!("{s}.bed"),
-                format!("{s}.bim"),
-                format!("{s}.fam"),
-            ];
-            for path in names {
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .unwrap_or_default();
-                inputs.push(serde_json::json!([
-                    path,
-                    meta.len(),
-                    mtime.as_secs(),
-                    mtime.subsec_nanos()
-                ]));
-            }
+            let plink = PLINK_FILES.map(|f| output_path(&s, f));
+            let names = std::iter::once(s).chain(plink);
+            inputs.extend(names.filter(|p| Path::new(p).is_file()));
         }
         Value::Array(values) => values
             .iter()

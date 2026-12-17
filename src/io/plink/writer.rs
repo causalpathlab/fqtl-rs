@@ -5,6 +5,9 @@ use std::io::{BufWriter, Write};
 use super::BED_MAGIC;
 use crate::io::genotype::GenotypeMatrix;
 
+/// The files of a PLINK BED, after its prefix.
+pub const PLINK_FILES: [&str; 3] = ["bed", "bim", "fam"];
+
 /// Write a `GenotypeMatrix` to PLINK BED/BIM/FAM files.
 ///
 /// `prefix` is the path prefix; files `{prefix}.bed`, `{prefix}.bim`, and

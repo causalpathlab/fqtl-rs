@@ -7,13 +7,12 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use fqtl_rs::io::parquet::merge_tables_by_block;
-use fqtl_rs::io::results::{output_files, output_path, read_parameters, RUN_MARKERS};
+use fqtl_rs::io::results::{output_files, output_path, read_parameters, FIT_FILES, RUN_MARKERS};
 use fqtl_rs::summary_stats::ld_svd::{merge_ld_svd, LD_SVD_FILE};
 
-use super::common::Shard;
+use super::common::{output_prefix, Shard};
 
 #[derive(Args, Debug, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -29,10 +28,17 @@ pub struct MergeArgs {
     #[arg(
         short,
         long,
+        value_parser = output_prefix,
         help_heading = "Run",
         help = "Output file prefix of the merged run"
     )]
     pub output: Box<str>,
+}
+
+/// The files that merge, as names after a run's output prefix: parquet tables
+/// (one row group per block) and LD SVDs.
+pub fn files() -> Vec<&'static str> {
+    [&FIT_FILES[..], &[LD_SVD_FILE]].concat()
 }
 
 /// The parameters keys every run has; the rest are the run's own summary.
@@ -57,24 +63,16 @@ pub fn run(args: &MergeArgs) -> Result<Value> {
     merged["args"]["output"] = out.into();
     merged["shards"] = count.into();
 
-    let files = shard_files(&shards)?;
-    for (k, file) in files.iter().enumerate() {
+    for file in &shard_files(&shards)? {
         let inputs: Vec<String> = shards
             .iter()
             .map(|s| output_path(&s.prefix, file))
             .collect();
         let merged_file = output_path(out, file);
-        let merged = if file == LD_SVD_FILE {
-            merge_ld_svd(&inputs, &merged_file)
+        if file == LD_SVD_FILE {
+            merge_ld_svd(&inputs, &merged_file)?;
         } else {
-            merge_tables_by_block(&inputs, &merged_file).map(drop)
-        };
-        if let Err(e) = merged {
-            // no partial run left behind
-            for file in &files[..=k] {
-                let _ = std::fs::remove_file(output_path(out, file));
-            }
-            return Err(e);
+            merge_tables_by_block(&inputs, &merged_file)?;
         }
     }
     log::info!("merged {count} shards into {out}");
@@ -87,19 +85,9 @@ pub fn run(args: &MergeArgs) -> Result<Value> {
 /// table with one row group per block, or `ld-svd`'s file.
 fn shard_files(shards: &[ShardRun]) -> Result<Vec<String>> {
     let names = |prefix: &str| -> Result<BTreeSet<String>> {
-        let base = Path::new(prefix)
-            .file_name()
-            .and_then(|b| b.to_str())
-            .with_context(|| format!("shard '{prefix}' names no file"))?;
-        let prefix_dot = format!("{base}.");
         Ok(output_files(prefix)?
             .iter()
-            .filter_map(|f| {
-                Path::new(f)
-                    .file_name()?
-                    .to_str()?
-                    .strip_prefix(&prefix_dot)
-            })
+            .filter_map(|f| f.strip_prefix(prefix)?.strip_prefix('.'))
             .filter(|name| !RUN_MARKERS.contains(&format!(".{name}").as_str()))
             .map(str::to_owned)
             .collect())
@@ -118,14 +106,9 @@ fn shard_files(shards: &[ShardRun]) -> Result<Vec<String>> {
             );
         }
     }
-    if let Some(f) = files
-        .iter()
-        .find(|f| !f.ends_with(".parquet") && f.as_str() != LD_SVD_FILE)
-    {
-        bail!(
-            "{}.{f}: only parquet tables (one row group per block) and LD SVD files merge",
-            first.prefix
-        );
+    let known = self::files();
+    if let Some(f) = files.iter().find(|f| !known.contains(&f.as_str())) {
+        bail!("{}.{f}: only {} merge", first.prefix, known.join(", "));
     }
     ensure!(!files.is_empty(), "{}: no files to merge", first.prefix);
     Ok(files.into_iter().collect())
@@ -254,11 +237,6 @@ fn merge_parameters(params: &[&Value]) -> Result<Value> {
         }
         // stable: a block's items keep their order
         items.sort_by_key(|item| item.get("block").and_then(Value::as_u64));
-        if key == "skipped_traits" {
-            // a whole run skips a trait once, at the first block it fails in
-            let mut traits: HashSet<String> = HashSet::default();
-            items.retain(|item| traits.insert(item["trait"].to_string()));
-        }
         *value = Value::Array(items);
     }
     Ok(Value::Object(merged))
@@ -320,21 +298,5 @@ mod tests {
         let d = json!({"command": "c", "args": {}, "num_blocks": 3});
         let err = merge_parameters(&[&a, &d]).unwrap_err().to_string();
         assert!(err.contains("traits is in some only"), "{err}");
-    }
-
-    #[test]
-    fn a_trait_is_skipped_once_at_its_first_failing_block() {
-        let shard = |skipped: Value| json!({"command": "c", "skipped_traits": skipped});
-        let a = shard(json!([{"trait": "u", "reason": "no gene"},
-                             {"trait": "t", "block": 2, "reason": "constant"}]));
-        let b = shard(json!([{"trait": "u", "reason": "no gene"},
-                             {"trait": "t", "block": 1, "reason": "constant"},
-                             {"trait": "v", "block": 3, "reason": "constant"}]));
-        assert_eq!(
-            merge_parameters(&[&a, &b]).unwrap()["skipped_traits"],
-            json!([{"trait": "u", "reason": "no gene"},
-                   {"trait": "t", "block": 1, "reason": "constant"},
-                   {"trait": "v", "block": 3, "reason": "constant"}])
-        );
     }
 }

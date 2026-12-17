@@ -17,7 +17,9 @@ use cli::sim::SimArgs;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
+use fqtl_rs::io::plink::PLINK_FILES;
 use fqtl_rs::io::results;
+use fqtl_rs::summary_stats::ld_svd::LD_SVD_FILE;
 use log::info;
 use serde::Serialize;
 
@@ -114,6 +116,27 @@ impl Commands {
         })
     }
 
+    /// The files the command may write beside its parameters: their names
+    /// after the output prefix, with `*` for text only the run knows. Those of
+    /// its other settings too, and for a fit those of any fit, so that no old
+    /// file beside the run's passes for one of them.
+    fn files(&self) -> Vec<&'static str> {
+        match self {
+            Commands::Sim(a) => a.files(),
+            Commands::Pca(_) => cli::pca::FILES.to_vec(),
+            Commands::LdSvd(_) => vec![LD_SVD_FILE],
+            Commands::Impute(_) => PLINK_FILES.to_vec(),
+            Commands::FitNatto(_)
+            | Commands::FitMtnatto(_)
+            | Commands::FitSusie(_)
+            | Commands::FitMtsusie(_)
+            | Commands::FitSusieRss(_) => results::FIT_FILES.to_vec(),
+            Commands::FitRegression(_) => cli::fit_regression::FILES.to_vec(),
+            Commands::Merge(_) => cli::merge::files(),
+            Commands::Mcp(_) | Commands::Task(_) => vec![],
+        }
+    }
+
     /// Run the command; returns its summary for the parameters file.
     fn run(&self) -> Result<serde_json::Value> {
         match self {
@@ -180,7 +203,7 @@ fn main() -> Result<()> {
         _ => Some(results::compute_run_key(&name, &args)),
     };
     // held until the parameters are written
-    let claim = cli::claim::claim_output(&out)?;
+    let claim = cli::claim::claim_output(&out, command.files(), &args)?;
     let summary = match command.run() {
         Ok(summary) => summary,
         Err(e) => {
