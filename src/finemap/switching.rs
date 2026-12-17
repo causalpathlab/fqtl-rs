@@ -158,7 +158,7 @@ pub fn switch_fits(single: &str, multi: &str, out: &str) -> Result<SwitchCounts>
     // the multi-trait fit has columns of its own
     let names: Vec<&str> = columns.iter().map(|c| c.0).collect();
     let mut multi_groups = row_groups(&output_path(multi, RESULTS_FILE), Some(&names))?;
-    let set_tables = [
+    let mut set_tables = [
         read_table(&output_path(single, CREDIBLE_SETS_FILE))?,
         read_table(&output_path(multi, CREDIBLE_SETS_FILE))?,
     ];
@@ -195,8 +195,8 @@ pub fn switch_fits(single: &str, multi: &str, out: &str) -> Result<SwitchCounts>
     let mut counts = SwitchCounts::default();
     let mut num_unknown = 0;
     for group in groups {
-        let group = group?;
-        let other = multi_groups.next().with_context(differ)??;
+        let mut group = group?;
+        let mut other = multi_groups.next().with_context(differ)??;
         let same = |name: &str| column(&group, name).ok() == column(&other, name).ok();
         ensure!(
             ["chr", "pos", "snp_id", "trait", "block"]
@@ -216,10 +216,6 @@ pub fn switch_fits(single: &str, multi: &str, out: &str) -> Result<SwitchCounts>
         num_unknown += sets_here(0).len() - known;
         let fits = choose_fits(&sets, &pairs, block.traits.len());
 
-        let row_fits: Vec<Fit> = block.trait_of_row.iter().map(|&t| fits[t]).collect();
-        let rows = (0..row_fits.len()).map(|i| (row_fits[i], i));
-        write(&mut results, [&group, &other], rows.collect())?;
-
         // by trait, each one's sets in the order of its fit's table
         let mut rows: Vec<(usize, Fit, usize)> = Vec::new();
         for (k, fit) in [Fit::SingleTrait, Fit::MultiTrait].into_iter().enumerate() {
@@ -231,7 +227,8 @@ pub fn switch_fits(single: &str, multi: &str, out: &str) -> Result<SwitchCounts>
         }
         rows.sort_by_key(|&(t, ..)| t);
         let rows = rows.into_iter().map(|(_, fit, i)| (fit, i)).collect();
-        write(&mut credible, [&set_tables[0], &set_tables[1]], rows)?;
+        let [single, multi] = &mut set_tables;
+        write(&mut credible, [single, multi], rows)?;
 
         let side = |of: fn(&SetPair) -> usize| {
             let sets: Vec<&TraitSet> = pairs.iter().map(|pair| &sets[of(pair)]).collect();
@@ -254,6 +251,11 @@ pub fn switch_fits(single: &str, multi: &str, out: &str) -> Result<SwitchCounts>
             ColumnData::F32(log_bf),
         ];
         shared.write_row_group(&pairs.each_ref().map(ColumnData::as_column))?;
+
+        // last: it takes the rows out of the tables that `block` reads
+        let rows = block.trait_of_row.iter().enumerate();
+        let rows = rows.map(|(i, &t)| (fits[t], i)).collect();
+        write(&mut results, [&mut group, &mut other], rows)?;
 
         let multi = fits.iter().filter(|&&fit| fit == Fit::MultiTrait).count();
         counts.num_blocks += 1;
@@ -281,6 +283,8 @@ struct Block<'a> {
     num_tested: usize,
     /// The traits, in the order of their first rows.
     traits: Vec<&'a str>,
+    /// Each trait's index in `traits`.
+    trait_index: HashMap<&'a str, usize>,
     trait_of_row: Vec<usize>,
     /// Each variant name's index, `None` if several variants have it.
     variants: HashMap<&'a str, Option<usize>>,
@@ -292,10 +296,10 @@ impl<'a> Block<'a> {
             bail!("the block column is not an integer's");
         };
         let mut traits: Vec<&str> = Vec::new();
-        let mut index: HashMap<&str, usize> = HashMap::default();
+        let mut trait_index: HashMap<&str, usize> = HashMap::default();
         let trait_of_row: Vec<usize> = (text(group, "trait")?.iter())
             .map(|name| {
-                *index.entry(name).or_insert_with(|| {
+                *trait_index.entry(name).or_insert_with(|| {
                     traits.push(name);
                     traits.len() - 1
                 })
@@ -319,13 +323,14 @@ impl<'a> Block<'a> {
             number: blocks[0],
             num_tested: tested.count(),
             traits,
+            trait_index,
             trait_of_row,
             variants,
         })
     }
 
     fn trait_idx(&self, name: &str) -> Result<usize> {
-        (self.traits.iter().position(|&t| t == name))
+        (self.trait_index.get(name).copied())
             .with_context(|| format!("LD block {}: no results for trait {name}", self.number))
     }
 
@@ -390,17 +395,20 @@ fn writer(path: &str, columns: &[(&str, ColumnType)]) -> Result<TableWriter> {
 }
 
 /// Write `rows`, each a row of the named fit's table (`[single, multi]`), as
-/// a row group.
-fn write(writer: &mut TableWriter, tables: [&Table; 2], rows: Vec<(Fit, usize)>) -> Result<()> {
-    fn pick<T: Clone>(single: &[T], multi: &[T], rows: &[(Fit, usize)]) -> Vec<T> {
-        let of = |fit| match fit {
-            Fit::SingleTrait => single,
-            Fit::MultiTrait => multi,
-        };
-        rows.iter().map(|&(fit, i)| of(fit)[i].clone()).collect()
+/// a row group. The values are moved out of the tables, not copied, so a row
+/// can be written once.
+fn write(writer: &mut TableWriter, tables: [&mut Table; 2], rows: Vec<(Fit, usize)>) -> Result<()> {
+    fn pick<T: Default>(single: &mut [T], multi: &mut [T], rows: &[(Fit, usize)]) -> Vec<T> {
+        (rows.iter())
+            .map(|&(fit, i)| match fit {
+                Fit::SingleTrait => std::mem::take(&mut single[i]),
+                Fit::MultiTrait => std::mem::take(&mut multi[i]),
+            })
+            .collect()
     }
     use ColumnData::{OptI32, Str, F32, I32, I64};
-    let mut columns = (tables[0].iter().zip(tables[1]))
+    let [single, multi] = tables;
+    let mut columns = (single.iter_mut().zip(multi))
         .map(|((name, single), (_, multi))| {
             Ok(match (single, multi) {
                 (Str(s), Str(m)) => Str(pick(s, m, &rows)),
