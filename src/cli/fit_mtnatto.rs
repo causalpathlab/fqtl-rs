@@ -79,7 +79,7 @@ pub fn run(args: &FitMtnattoArgs) -> Result<serde_json::Value> {
     let traits = fitted_traits(names, &skipped)?;
     let natto = NattoTraits::new(&pheno.y.select_columns(&traits), w, &params.natto)?;
     // of what the fit itself leaves of the traits, which is not linear in `w`
-    let correlation = trait_correlation(&natto.residuals(), 0)?;
+    let correlation = trait_correlation(&natto.residuals(), 0);
     let correlation = report_trait_correlation(&correlation, |t| &names[traits[t]]);
     let inflation = joint_test_inflation(traits.len(), correlation, cutoff);
     if inflation > MAX_INFLATION {

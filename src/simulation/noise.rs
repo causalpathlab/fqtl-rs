@@ -19,17 +19,6 @@ pub enum NoiseModel {
     VarianceQtl,
 }
 
-impl NoiseModel {
-    pub fn name(self) -> &'static str {
-        match self {
-            NoiseModel::Gaussian => "gaussian",
-            NoiseModel::StudentT => "t3",
-            NoiseModel::Skewed => "skewed",
-            NoiseModel::VarianceQtl => "vqtl",
-        }
-    }
-}
-
 /// Per-individual sd multipliers with mean square 1: `exp(effect · Σ_v
 /// (G_iv − mean_v))` over the variance QTLs `vqtl`; all 1 without any.
 pub fn vqtl_scale(geno: &DMatrix<f32>, vqtl: &[usize], effect: f64) -> Vec<f64> {
@@ -87,8 +76,7 @@ mod tests {
             let v = e.iter().map(|x| (x - m).powi(2)).sum::<f64>() / e.len() as f64;
             assert!(
                 m.abs() < 0.02 && (v - 1.0).abs() < 0.1,
-                "{}: mean {m}, var {v}",
-                model.name()
+                "{model:?}: mean {m}, var {v}"
             );
         }
     }

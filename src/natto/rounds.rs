@@ -29,9 +29,9 @@ use super::logistic::{
 use super::multi_trait::joint_p_value;
 use super::nested::{GenotypeGivenTrait, NUM_MODES};
 use crate::genomics::alleles::exposed;
+use crate::linalg::dmatrix::scale_columns;
 use crate::linalg::masked::fill_missing_with_means;
 use crate::linalg::rand::mix_seed;
-use crate::linalg::traits::MatOps;
 use crate::stats::mean_sd;
 use anyhow::{ensure, Result};
 use log::warn;
@@ -68,11 +68,11 @@ pub enum Estimator {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PipModel {
     /// Both cuts' contrasts jointly, as asymptotically normal estimates
-    /// ([`super::abf`]).
+    /// (the `abf` module).
     #[default]
     AsymptoticNormality,
     /// The genotype given the trait, over the modes of action
-    /// ([`super::nested`]).
+    /// (the `nested` module).
     Nested,
 }
 
@@ -199,7 +199,7 @@ impl Confounders {
         let folds = Folds::new(&label, params.num_folds);
         Self {
             base: FoldDesigns::new(w, Arc::new(folds)),
-            w_std: w.scale_columns(),
+            w_std: scale_columns(w),
             logit: LogitParams {
                 ridge: params.ridge,
                 max_iter: params.propensity_max_iter,

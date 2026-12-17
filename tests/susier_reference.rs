@@ -3,7 +3,7 @@
 //! fixture written by `tests/data/susier/make_reference.R`.
 
 use candle_core::{Device, Tensor};
-use fqtl_rs::linalg::traits::ConvertMatOps;
+use fqtl_rs::linalg::dmatrix::to_tensor;
 use fqtl_rs::stats::mean_sd_sample;
 use fqtl_rs::susie::ibss::{fit_susie_ibss_traits, IbssParams};
 use fqtl_rs::susie::individual::{fit_block_susie, remove_covariate_effects, unusable_traits};
@@ -89,7 +89,7 @@ fn ibss_matches_susie() {
             let (mean, sd) = mean_sd_sample(col.as_slice());
             col.apply(|v| *v = (*v - mean) / sd);
         }
-        let xt: Tensor = xs.to_tensor(&Device::Cpu).unwrap();
+        let xt: Tensor = to_tensor(&xs, &Device::Cpu).unwrap();
         let res = fit_susie_ibss_traits(&xt, &y, &params())
             .unwrap()
             .pop()

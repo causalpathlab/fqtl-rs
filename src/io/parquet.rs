@@ -1,170 +1,16 @@
+use anyhow::Context;
 use parquet::basic::Type as ParquetType;
 use parquet::basic::{Compression, ConvertedType, ZstdLevel};
 use parquet::data_type::ByteArray;
 use parquet::data_type::{ByteArrayType, FloatType, Int32Type, Int64Type};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
-use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
-use parquet::record::RowAccessor;
-use parquet::schema::types::ColumnPath;
 use parquet::schema::types::Type as SchemaType;
-use rustc_hash::FxHashSet as HashSet;
+use parquet::schema::types::{ColumnDescPtr, ColumnPath};
 use std::fs::File;
 use std::sync::Arc;
-
-pub struct ParquetReader {
-    pub row_major_data: Vec<f64>,
-    pub row_names: Vec<Box<str>>,
-    pub column_names: Vec<Box<str>>,
-}
-
-impl ParquetReader {
-    /// Create a new parquet reader for a matrix with row and column
-    /// names.
-    ///
-    /// * `row_name_index`: if `None`, no column is treated as row names
-    ///   (row names will be generated as "0", "1", "2", ...)
-    ///
-    /// * `select_columns_index`: if `None`, use all the other columns
-    ///
-    /// * `select_columns_names`: if `None`, use all the other columns
-    pub fn new(
-        file_path: &str,
-        row_name_index: Option<usize>,
-        select_columns_index: Option<&[usize]>,
-        select_columns_names: Option<&[Box<str>]>,
-    ) -> anyhow::Result<Self> {
-        use anyhow::Context;
-        let file = File::open(file_path).with_context(|| format!("opening {file_path}"))?;
-        let reader =
-            SerializedFileReader::new(file).with_context(|| format!("reading {file_path}"))?;
-        let metadata = reader.metadata();
-        let nrows = metadata.file_metadata().num_rows() as usize;
-        let fields = metadata.file_metadata().schema().get_fields();
-
-        let select_columns: HashSet<usize> = {
-            let mut indices: HashSet<usize> = Default::default();
-
-            // Add indices from `select_columns_index` if provided
-            if let Some(select) = select_columns_index {
-                indices.extend(select.iter().copied());
-            }
-
-            // Add indices from `select_columns_names` if provided
-            if let Some(names) = select_columns_names {
-                indices.extend(fields.iter().enumerate().filter_map(|(j, f)| {
-                    if names.iter().any(|name| name.as_ref() == f.name()) {
-                        Some(j)
-                    } else {
-                        None
-                    }
-                }));
-            }
-
-            // Default to all columns if neither is provided
-            if indices.is_empty() {
-                (0..fields.len()).collect()
-            } else {
-                indices
-            }
-        };
-
-        // Get the type of the row name column for later use (if specified)
-        let row_name_type = row_name_index.map(|idx| fields[idx].get_physical_type());
-
-        let select_indices = fields
-            .iter()
-            .enumerate()
-            .filter_map(|(j, f)| {
-                // Exclude row_name_index column if specified
-                let is_row_name_col = row_name_index == Some(j);
-                if select_columns.contains(&j) && !is_row_name_col {
-                    let tt = f.get_physical_type();
-                    match tt {
-                        parquet::basic::Type::FLOAT
-                        | parquet::basic::Type::DOUBLE
-                        | parquet::basic::Type::INT32
-                        | parquet::basic::Type::INT64 => Some((tt, j)),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-
-        if select_indices.is_empty() {
-            return Err(anyhow::anyhow!("no available columns"));
-        }
-
-        let ncols = select_indices.len();
-
-        let column_names: Vec<Box<str>> = select_indices
-            .iter()
-            .map(|&(_, j)| fields[j].name().to_string().into_boxed_str())
-            .collect();
-
-        let row_iter = reader.get_row_iter(None)?;
-        let mut row_names: Vec<Box<str>> = Vec::with_capacity(nrows);
-        let mut row_major_data: Vec<f64> = Vec::with_capacity(nrows * ncols);
-
-        for (row_counter, record) in row_iter.enumerate() {
-            let row = record?;
-            // Handle different column types for row names
-            let row_name: Box<str> = match (row_name_index, row_name_type) {
-                (Some(idx), Some(parquet::basic::Type::BYTE_ARRAY)) => {
-                    row.get_string(idx)?.clone().into_boxed_str()
-                }
-                (Some(idx), Some(parquet::basic::Type::DOUBLE)) => {
-                    row.get_double(idx)?.to_string().into_boxed_str()
-                }
-                (Some(idx), Some(parquet::basic::Type::FLOAT)) => {
-                    row.get_float(idx)?.to_string().into_boxed_str()
-                }
-                (Some(idx), Some(parquet::basic::Type::INT32)) => {
-                    row.get_int(idx)?.to_string().into_boxed_str()
-                }
-                (Some(idx), Some(parquet::basic::Type::INT64)) => {
-                    row.get_long(idx)?.to_string().into_boxed_str()
-                }
-                (Some(idx), Some(_)) => {
-                    // Fallback: try string, or use row index
-                    row.get_string(idx)
-                        .map(|s| s.clone().into_boxed_str())
-                        .unwrap_or_else(|_| row_counter.to_string().into_boxed_str())
-                }
-                // No row name column specified, generate numeric names
-                (None, _) | (_, None) => row_counter.to_string().into_boxed_str(),
-            };
-            row_names.push(row_name);
-
-            let numbers: anyhow::Result<Vec<f64>> =
-                select_indices
-                    .iter()
-                    .try_fold(Vec::with_capacity(ncols), |mut acc, &(tt, j)| {
-                        let x = match tt {
-                            parquet::basic::Type::DOUBLE => row.get_double(j)?,
-                            parquet::basic::Type::FLOAT => row.get_float(j)? as f64,
-                            parquet::basic::Type::INT32 => row.get_int(j)? as f64,
-                            parquet::basic::Type::INT64 => row.get_long(j)? as f64,
-                            // the column filter keeps numeric columns only
-                            _ => unreachable!("non-numeric column {j} passed the filter"),
-                        };
-                        acc.push(x);
-                        Ok(acc)
-                    });
-
-            row_major_data.extend(numbers?);
-        }
-
-        Ok(Self {
-            row_major_data,
-            row_names,
-            column_names,
-        })
-    }
-}
 
 /// The format of the tables fqtl writes, in each file's key-value metadata
 /// under [`FORMAT_KEY`]; raised when a column changes meaning or type.
@@ -277,7 +123,6 @@ pub(crate) struct Staged {
 
 impl Staged {
     pub(crate) fn create(path: &str) -> anyhow::Result<(Self, File)> {
-        use anyhow::Context;
         let p = std::path::Path::new(path);
         let name = p
             .file_name()
@@ -302,7 +147,6 @@ impl Staged {
     }
 
     pub(crate) fn commit(mut self) -> anyhow::Result<()> {
-        use anyhow::Context;
         std::fs::rename(&self.tmp, &self.path)
             .with_context(|| format!("renaming {} to {}", self.tmp, self.path))?;
         self.committed = true;
@@ -431,7 +275,7 @@ impl TableWriter {
     /// Write `columns` (the table's, in order, of one length) as a row
     /// group; no row group if they are empty.
     pub fn write_row_group(&mut self, columns: &[Column]) -> anyhow::Result<()> {
-        use anyhow::{ensure, Context};
+        use anyhow::ensure;
         let n = columns.first().map_or(0, Column::len);
         ensure!(
             columns.len() == self.types.len()
@@ -496,7 +340,6 @@ impl TableWriter {
 }
 
 fn open_table(path: &str) -> anyhow::Result<SerializedFileReader<File>> {
-    use anyhow::Context;
     let file = File::open(path).with_context(|| format!("opening {path}"))?;
     SerializedFileReader::new(file).with_context(|| format!("reading {path}"))
 }
@@ -584,7 +427,6 @@ fn read_row_group(
     index: usize,
     columns: &[Leaf],
 ) -> anyhow::Result<Table> {
-    use anyhow::Context;
     use parquet::column::reader::ColumnReader as R;
     let group = reader.get_row_group(index)?;
     let num_rows = usize::try_from(group.metadata().num_rows())?;
@@ -646,16 +488,11 @@ pub struct NumericTable {
 /// read as f64 with a null as NaN; text, decimals, dates and timestamps are
 /// refused, since their values are not plain numbers.
 pub fn read_numeric_table(path: &str) -> anyhow::Result<NumericTable> {
-    use anyhow::{bail, ensure, Context};
+    use anyhow::{bail, ensure};
     use parquet::column::reader::ColumnReader as R;
     let reader = open_table(path)?;
     let meta = reader.metadata().file_metadata();
-    let leaves = meta.schema_descr().columns();
-    ensure!(
-        meta.schema().get_fields().iter().all(|f| f.is_primitive())
-            && leaves.iter().all(|c| c.max_rep_level() == 0),
-        "{path}: a nested or repeated column; only flat tables are read"
-    );
+    let leaves = flat_columns(&reader, path)?;
     let position = |name: &str| leaves.iter().position(|c| c.name() == name);
     let id_col = match pandas_named_index(path, meta.key_value_metadata())? {
         Some(name) => position(&name)
@@ -675,17 +512,14 @@ pub fn read_numeric_table(path: &str) -> anyhow::Result<NumericTable> {
         leaves[id_col].name(),
         type_name(&leaves[id_col])
     );
-    let kinds: Vec<LeafKind> = data_cols
-        .iter()
-        .map(|&k| match kind(k) {
-            Some(kind) if kind != LeafKind::Text => Ok(kind),
-            _ => bail!(
-                "{path}: column {} is {}, not a number; every column but the id must be numeric",
-                leaves[k].name(),
-                type_name(&leaves[k])
-            ),
-        })
-        .collect::<anyhow::Result<_>>()?;
+    for &k in &data_cols {
+        ensure!(
+            kind(k).is_some_and(|kind| kind != LeafKind::Text),
+            "{path}: column {} is {}, not a number; every column but the id must be numeric",
+            leaves[k].name(),
+            type_name(&leaves[k])
+        );
+    }
 
     let mut ids: Vec<Box<str>> = Vec::new();
     let mut columns: Vec<Vec<f64>> = vec![Vec::new(); data_cols.len()];
@@ -693,22 +527,21 @@ pub fn read_numeric_table(path: &str) -> anyhow::Result<NumericTable> {
         let group = reader.get_row_group(g)?;
         let num_rows = usize::try_from(group.metadata().num_rows())?;
         let context = |k: usize| format!("{path}: row group {g}, column {}", leaves[k].name());
-        let column = |k: usize| group.get_column_reader(k).with_context(|| context(k));
-        let nullable = |k: usize| leaves[k].max_def_level() > 0;
 
         let id_text = |v: Option<String>| -> anyhow::Result<Box<str>> {
             v.map(Into::into)
                 .with_context(|| format!("{path}: a null in id column {}", leaves[id_col].name()))
         };
         let unsigned = matches!(id_kind, Some(LeafKind::Int { unsigned: true }));
-        let (n, k) = (num_rows, id_col);
-        let group_ids: Vec<Option<String>> = match column(k)? {
-            R::ByteArrayColumnReader(r) => read_optional(r, n, nullable(k))?
+        let (n, k, nullable) = (num_rows, id_col, leaves[id_col].max_def_level() > 0);
+        let ids_reader = group.get_column_reader(k).with_context(|| context(k))?;
+        let group_ids: Vec<Option<String>> = match ids_reader {
+            R::ByteArrayColumnReader(r) => read_optional(r, n, nullable)?
                 .into_iter()
                 .map(|v| v.map(|b| b.as_utf8().map(str::to_string)).transpose())
                 .collect::<Result<_, _>>()
                 .with_context(|| context(k))?,
-            R::Int32ColumnReader(r) => read_optional(r, n, nullable(k))?
+            R::Int32ColumnReader(r) => read_optional(r, n, nullable)?
                 .into_iter()
                 .map(|v| {
                     v.map(|x| {
@@ -720,7 +553,7 @@ pub fn read_numeric_table(path: &str) -> anyhow::Result<NumericTable> {
                     })
                 })
                 .collect(),
-            R::Int64ColumnReader(r) => read_optional(r, n, nullable(k))?
+            R::Int64ColumnReader(r) => read_optional(r, n, nullable)?
                 .into_iter()
                 .map(|v| {
                     v.map(|x| {
@@ -738,23 +571,9 @@ pub fn read_numeric_table(path: &str) -> anyhow::Result<NumericTable> {
             ids.push(id_text(v)?);
         }
 
-        for ((col, &k), &kind) in columns.iter_mut().zip(&data_cols).zip(&kinds) {
-            let unsigned = kind == LeafKind::Int { unsigned: true };
-            let values = match column(k)? {
-                R::FloatColumnReader(r) => read_f64(r, n, nullable(k), |x| x as f64),
-                R::DoubleColumnReader(r) => read_f64(r, n, nullable(k), |x| x),
-                R::Int32ColumnReader(r) if unsigned => {
-                    read_f64(r, n, nullable(k), |x| x as u32 as f64)
-                }
-                R::Int32ColumnReader(r) => read_f64(r, n, nullable(k), |x| x as f64),
-                R::Int64ColumnReader(r) if unsigned => {
-                    read_f64(r, n, nullable(k), |x| x as u64 as f64)
-                }
-                R::Int64ColumnReader(r) => read_f64(r, n, nullable(k), |x| x as f64),
-                R::BoolColumnReader(r) => read_f64(r, n, nullable(k), |x| f64::from(u8::from(x))),
-                _ => bail!("{}: not a numeric column", context(k)),
-            };
-            col.extend(values.with_context(|| context(k))?);
+        for (col, &k) in columns.iter_mut().zip(&data_cols) {
+            let values = read_numbers(&*group, k).with_context(|| context(k))?;
+            col.extend(values.into_iter().map(|v| v.unwrap_or(f64::NAN)));
         }
     }
     Ok(NumericTable {
@@ -764,7 +583,80 @@ pub fn read_numeric_table(path: &str) -> anyhow::Result<NumericTable> {
     })
 }
 
-/// What [`read_numeric_table`] reads a column as.
+/// The numeric columns of a parquet file from its `first` column on, by name;
+/// columns of other types are left out, and a null is an error.
+pub(crate) fn read_numeric_columns(
+    path: &str,
+    first: usize,
+) -> anyhow::Result<Vec<(Box<str>, Vec<f32>)>> {
+    let reader = open_table(path)?;
+    let leaves = flat_columns(&reader, path)?;
+    let is_number = |k: &usize| leaf_kind(&leaves[*k]).is_some_and(|kind| kind != LeafKind::Text);
+    (first..leaves.len())
+        .filter(is_number)
+        .map(|k| {
+            let name = leaves[k].name();
+            let mut column = Vec::new();
+            for g in 0..reader.num_row_groups() {
+                let values = read_numbers(&*reader.get_row_group(g)?, k)
+                    .with_context(|| format!("{path}: row group {g}, column {name}"))?;
+                for v in values {
+                    column.push(
+                        v.with_context(|| format!("{path}: a null in column {name}"))? as f32,
+                    );
+                }
+            }
+            Ok((name.into(), column))
+        })
+        .collect()
+}
+
+/// A table's columns; an error if any is nested or repeated.
+fn flat_columns<'a>(
+    reader: &'a SerializedFileReader<File>,
+    path: &str,
+) -> anyhow::Result<&'a [ColumnDescPtr]> {
+    let meta = reader.metadata().file_metadata();
+    let leaves = meta.schema_descr().columns();
+    anyhow::ensure!(
+        meta.schema().get_fields().iter().all(|f| f.is_primitive())
+            && leaves.iter().all(|c| c.max_rep_level() == 0),
+        "{path}: a nested or repeated column; only flat tables are read"
+    );
+    Ok(leaves)
+}
+
+/// The values of a row group's column `k`, numbers or booleans, `None` where
+/// null.
+fn read_numbers(group: &dyn RowGroupReader, k: usize) -> anyhow::Result<Vec<Option<f64>>> {
+    use parquet::column::reader::{ColumnReader as R, ColumnReaderImpl};
+    use parquet::data_type::DataType;
+    fn read<T: DataType>(
+        reader: ColumnReaderImpl<T>,
+        num_rows: usize,
+        nullable: bool,
+        to_f64: impl Fn(T::T) -> f64,
+    ) -> anyhow::Result<Vec<Option<f64>>> {
+        let values = read_optional(reader, num_rows, nullable)?;
+        Ok(values.into_iter().map(|v| v.map(&to_f64)).collect())
+    }
+    let n = usize::try_from(group.metadata().num_rows())?;
+    let leaf = group.metadata().column(k).column_descr();
+    let nullable = leaf.max_def_level() > 0;
+    let unsigned = leaf_kind(leaf) == Some(LeafKind::Int { unsigned: true });
+    match group.get_column_reader(k)? {
+        R::FloatColumnReader(r) => read(r, n, nullable, f64::from),
+        R::DoubleColumnReader(r) => read(r, n, nullable, |x| x),
+        R::Int32ColumnReader(r) if unsigned => read(r, n, nullable, |x| f64::from(x as u32)),
+        R::Int32ColumnReader(r) => read(r, n, nullable, f64::from),
+        R::Int64ColumnReader(r) if unsigned => read(r, n, nullable, |x| x as u64 as f64),
+        R::Int64ColumnReader(r) => read(r, n, nullable, |x| x as f64),
+        R::BoolColumnReader(r) => read(r, n, nullable, |x| f64::from(u8::from(x))),
+        _ => anyhow::bail!("not a numeric column"),
+    }
+}
+
+/// What a column is read as.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LeafKind {
     Text,
@@ -851,19 +743,6 @@ fn pandas_named_index(path: &str, kv: Option<&Vec<KeyValue>>) -> anyhow::Result<
             named.join(", ")
         ),
     }
-}
-
-/// A numeric column chunk's `num_rows` values as f64, NaN where null.
-fn read_f64<T: parquet::data_type::DataType>(
-    reader: parquet::column::reader::ColumnReaderImpl<T>,
-    num_rows: usize,
-    nullable: bool,
-    to_f64: impl Fn(T::T) -> f64,
-) -> anyhow::Result<Vec<f64>> {
-    Ok(read_optional(reader, num_rows, nullable)?
-        .into_iter()
-        .map(|v| v.map_or(f64::NAN, &to_f64))
-        .collect())
 }
 
 /// A column chunk's `num_rows` values, `None` where null.
@@ -987,7 +866,7 @@ fn row_group_block(
 /// schemas and metadata must agree, and a block may be in one input only.
 /// Returns the number of rows written.
 pub fn merge_tables_by_block(inputs: &[String], output: &str) -> anyhow::Result<usize> {
-    use anyhow::{bail, ensure, Context};
+    use anyhow::{bail, ensure};
     use parquet::bloom_filter::Sbbf;
     use parquet::column::writer::ColumnCloseResult;
     use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};

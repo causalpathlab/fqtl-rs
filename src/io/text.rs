@@ -23,36 +23,6 @@ use std::path::Path;
 #[cfg(test)]
 mod tests;
 
-/// Define a Delimiter enum to handle both &str and `Vec<char>`
-pub enum Delimiter {
-    Str(String),
-    Chars(Vec<char>),
-}
-
-impl From<&str> for Delimiter {
-    fn from(s: &str) -> Self {
-        Delimiter::Str(s.to_string())
-    }
-}
-
-impl From<Vec<char>> for Delimiter {
-    fn from(chars: Vec<char>) -> Self {
-        Delimiter::Chars(chars)
-    }
-}
-
-impl From<&[char]> for Delimiter {
-    fn from(chars: &[char]) -> Self {
-        Delimiter::Chars(chars.to_vec())
-    }
-}
-
-impl<const N: usize> From<&[char; N]> for Delimiter {
-    fn from(chars: &[char; N]) -> Self {
-        Delimiter::Chars(chars.to_vec())
-    }
-}
-
 /// Read every line of `input_file_path` (gzipped or not) into memory.
 pub fn read_lines(input_file_path: &str) -> anyhow::Result<Vec<Box<str>>> {
     let buf: Box<dyn BufRead> = open_buf_reader(input_file_path)?;
@@ -122,42 +92,15 @@ where
     Ok(ReadLinesResult { lines, header })
 }
 
-///
-/// Specialized function to read lines and parse them into a vector of types.
-///
-/// * `input_file` - file name--either gzipped or not
-/// * `delim` - delimiter
-/// * `hdr_line` - location of a header line (-1 = no header line)
-///
-pub fn read_lines_of_types<T>(
-    input_file: &str,
-    delim: impl Into<Delimiter>,
-    hdr_line: i64,
-) -> anyhow::Result<ReadLinesResult<T>>
-where
-    T: Send + std::str::FromStr + std::fmt::Display,
-    <T as std::str::FromStr>::Err: std::fmt::Debug,
-{
-    let delim = delim.into(); // Convert the input delimiter into the Delimiter enum
-
+/// The numbers on each line of a text file (gzipped or not) of numbers alone,
+/// separated by `delim`.
+pub fn read_lines_of_numbers(input_file: &str, delim: char) -> anyhow::Result<Vec<Vec<f32>>> {
     let parse = |x: &str| {
-        x.parse::<T>()
-            .map_err(|e| anyhow::anyhow!("cannot parse '{x}': {e:?}"))
+        x.parse::<f32>()
+            .with_context(|| format!("cannot parse '{x}'"))
     };
-    let parse_fn = move |line: &str| -> anyhow::Result<Vec<T>> {
-        match &delim {
-            Delimiter::Str(s) => line.split(s.as_str()).map(parse).collect(),
-            Delimiter::Chars(chars) => line.split(chars.as_slice()).map(parse).collect(),
-        }
-    };
-
-    let parse_header_fn = |line: &str| -> Vec<Box<str>> {
-        line.split_whitespace()
-            .map(|x| x.to_owned().into_boxed_str())
-            .collect()
-    };
-
-    read_lines_of_words_generic(input_file, hdr_line, parse_header_fn, parse_fn)
+    let parse_line = |line: &str| line.split(delim).map(parse).collect();
+    Ok(read_lines_of_words_generic(input_file, -1, |_| vec![], parse_line)?.lines)
 }
 
 ///
@@ -197,18 +140,16 @@ pub fn unquote_field(x: &str) -> &str {
     t
 }
 
-/// Read lines and split them into words by `delim`.
+/// Read lines and split them into words at any of `delim`.
 ///
 /// * `input_file` - file name, gzipped or not
-/// * `delim` - delimiter
+/// * `delim` - delimiters
 /// * `hdr_line` - location of a header line (-1 = no header line)
 pub fn read_lines_of_words_delim(
     input_file: &str,
-    delim: impl Into<Delimiter>,
+    delim: &[char],
     hdr_line: i64,
 ) -> anyhow::Result<ReadLinesResult<Box<str>>> {
-    let delim = delim.into(); // Convert the input delimiter into the Delimiter enum
-
     // Outer quotes come off here, once, rather than at each consumer.
     //
     // A csv writer that quotes every field yields `"x"` where the caller asked
@@ -228,16 +169,9 @@ pub fn read_lines_of_words_delim(
     // quote: a GTF attribute column reads `gene_id "X"; gene_name "Y"`, which
     // ends in a quote it needs, and losing it leaves the attribute unparseable.
     let parse_fn = |line: &str| -> Vec<Box<str>> {
-        match &delim {
-            Delimiter::Str(s) => line
-                .split(s.as_str())
-                .map(|x| unquote_field(x).to_owned().into_boxed_str())
-                .collect(),
-            Delimiter::Chars(chars) => line
-                .split(chars.as_slice())
-                .map(|x| unquote_field(x).to_owned().into_boxed_str())
-                .collect(),
-        }
+        line.split(delim)
+            .map(|x| unquote_field(x).to_owned().into_boxed_str())
+            .collect()
     };
 
     read_lines_of_words_generic(input_file, hdr_line, parse_fn, |line| Ok(parse_fn(line)))
@@ -409,9 +343,9 @@ type IdRows = (Vec<Box<str>>, Vec<(Box<str>, Vec<f64>)>);
 
 fn read_text_id_rows(path: &str, format: TableFormat) -> Result<IdRows> {
     let tab = if format == TableFormat::Csv {
-        read_lines_of_words_delim(path, &[','][..], 0)?
+        read_lines_of_words_delim(path, &[','], 0)?
     } else {
-        let tab = read_lines_of_words_delim(path, &['\t'][..], 0)?;
+        let tab = read_lines_of_words_delim(path, &['\t'], 0)?;
         if tab.header.len() > 1 {
             tab
         } else {

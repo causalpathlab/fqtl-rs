@@ -59,7 +59,7 @@ fn projected(x: &DMatrix<f64>, y: &DMatrix<f64>) -> (DMatrix<f64>, DMatrix<f64>)
     let svd = RssSvd::from_genotypes(&x.map(|v| v as f32), x.ncols(), 1e-3).unwrap();
     (
         svd.x_design().map(f64::from),
-        svd.project_zscores(&z).map(f64::from),
+        svd.project_rotated(&svd.rotate(&z), None).map(f64::from),
     )
 }
 

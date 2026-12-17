@@ -10,7 +10,7 @@
 //! Run: cargo test -p fqtl-rs --test rss_susie_recovery -- --nocapture
 
 use anyhow::Result;
-use fqtl_rs::linalg::traits::{MatOps, SampleOps};
+use fqtl_rs::linalg::dmatrix::{rnorm_seeded, scale_columns_inplace};
 use fqtl_rs::simulation::effects::{
     sample_effect_sizes, sample_sites, CausalParams, EffectMode, EffectSizes,
 };
@@ -69,7 +69,7 @@ fn generate_x_with_ld(n: usize, p: usize, block_size: usize, rng: &mut StdRng) -
             j = end;
         }
     }
-    x.scale_columns_inplace();
+    scale_columns_inplace(&mut x);
     x
 }
 
@@ -113,18 +113,18 @@ impl Scenario {
                 g[(i, 0)] += x_block[(i, snp)] * effects.shared_effect_sizes[(0, j)];
             }
         }
-        g.scale_columns_inplace();
+        scale_columns_inplace(&mut g);
         let mut y = g * self.h2_sparse.sqrt();
         if self.h2_poly > 0.0 {
             // polygenic effects: beta_j ~ N(0, 1/p) on every variant
             let normal = Normal::new(0.0f32, (1.0 / p as f32).sqrt()).unwrap();
             let beta = DMatrix::from_fn(p, 1, |_, _| normal.sample(&mut rng));
             let mut g_poly = &x * &beta;
-            g_poly.scale_columns_inplace();
+            scale_columns_inplace(&mut g_poly);
             y += g_poly * self.h2_poly.sqrt();
         }
-        let mut noise = DMatrix::<f32>::rnorm(n, 1);
-        noise.scale_columns_inplace();
+        let mut noise = rnorm_seeded::<f32>(n, 1, 1);
+        scale_columns_inplace(&mut noise);
         y += noise * (1.0 - self.h2_sparse - self.h2_poly).max(0.0).sqrt();
 
         // z_j = x_j' y / sqrt(n) of the causal block
@@ -205,7 +205,7 @@ fn run_rss_ibss(
     prior_variance: f64,
 ) -> Result<Vec<f32>> {
     let mut x = x_block.clone();
-    x.scale_columns_inplace();
+    scale_columns_inplace(&mut x);
     let n = x.nrows();
     let fitter = IbssRss {
         params: IbssParams {

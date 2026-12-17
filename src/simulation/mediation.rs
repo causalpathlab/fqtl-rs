@@ -11,8 +11,7 @@ use rand::{RngExt, SeedableRng};
 use rand_distr::{Distribution, Normal};
 use rayon::prelude::*;
 
-use crate::genomics::annotations::{Gene, GeneAnnotations, GeneId};
-use crate::genomics::coordinates::Strand;
+use crate::genomics::annotations::{Gene, GeneAnnotations};
 
 // ── Gene role classification ────────────────────────────────────────────────
 
@@ -382,18 +381,11 @@ pub fn simulate_gene_annotations(
 
     for g in 0..num_genes {
         let tss = rng.random_range(region_start..region_end);
-        let strand = if rng.random_bool(0.5) {
-            Strand::Forward
-        } else {
-            Strand::Backward
-        };
-
         genes.push(Gene {
-            gene_id: GeneId::Ensembl(Box::from(format!("ENSG{:011}", g))),
+            gene_id: Some(Box::from(format!("ENSG{:011}", g))),
             gene_name: Some(Box::from(format!("Gene{}", g))),
             chromosome: Box::from(chromosome),
             tss,
-            strand,
         });
     }
 
@@ -405,7 +397,7 @@ pub fn simulate_gene_annotations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linalg::traits::SampleOps;
+    use crate::linalg::dmatrix::rnorm_seeded;
     use crate::simulation::confounders::{sample_confounders, sample_mixing};
     use nalgebra::DMatrix;
     use rand::rngs::StdRng;
@@ -413,7 +405,7 @@ mod tests {
     fn make_test_data() -> (DMatrix<f32>, GeneAnnotations, Vec<u64>, Vec<Box<str>>) {
         let n = 500;
         let m = 200;
-        let x = DMatrix::<f32>::rnorm(n, m);
+        let x = rnorm_seeded::<f32>(n, m, 1);
         let positions: Vec<u64> = (0..m).map(|i| (i as u64) * 1000 + 1_000_000).collect();
         let chromosomes: Vec<Box<str>> = vec![Box::from("22"); m];
         let genes = simulate_gene_annotations(
@@ -663,8 +655,7 @@ mod tests {
             assert_eq!(gene.chromosome.as_ref(), "22");
             assert!(gene.tss >= 20_000_000);
             assert!(gene.tss <= 30_000_000);
-            // Check gene ID format
-            matches!(gene.gene_id, GeneId::Ensembl(_));
+            assert!(gene.gene_id.is_some());
         }
     }
 

@@ -193,7 +193,7 @@ fn aipw_falls_back_to_hajek_when_a_fold_has_no_observed_training_sample() {
 
 /// The expected outcome's features on `W` alone, written out.
 fn rff_on_w(w: &DMatrix<f64>) -> Features {
-    Features::new(w.scale_columns(), mix_seed(params().seed, RFF_SALT))
+    Features::new(scale_columns(w), mix_seed(params().seed, RFF_SALT))
 }
 
 #[test]

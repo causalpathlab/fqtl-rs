@@ -1,7 +1,7 @@
 //! Nalgebra-only RSS eigenspace projection for summary-statistics fine-mapping.
 //!
 //! The one implementation of the RSS eigendecomposition, shared by the IBSS
-//! and MCMC fitters, using `crate::linalg::traits::RandomizedAlgs::rsvd`
+//! and MCMC fitters, using [`rsvd`]
 //! for the randomized SVD.
 //!
 //! # Model
@@ -20,8 +20,7 @@
 //! where D̃ = √(D² + λ) are the regularized singular values.
 //! This gives a standard fixed-variance Gaussian regression in K-space.
 
-use crate::linalg::dmatrix::{subset_columns, subset_rows};
-use crate::linalg::traits::RandomizedAlgs;
+use crate::linalg::rsvd::rsvd;
 use anyhow::Result;
 use nalgebra::{DMatrix, DVector};
 use rustc_hash::FxHashMap;
@@ -53,7 +52,7 @@ impl RssEigenBasis {
         let scale = 1.0 / (n as f32).sqrt();
         let x_scaled = x * scale;
 
-        let (_u, d, v) = x_scaled.rsvd(max_rank)?;
+        let (_u, d, v) = rsvd(&x_scaled, max_rank)?;
 
         Ok(Self {
             singular_values: d,
@@ -147,35 +146,8 @@ impl RssSvd {
         }
     }
 
-    /// Project z-scores into the eigenspace: ỹ = D̃⁻¹ V' z.
-    ///
-    /// # Arguments
-    /// * `z` - Z-score matrix, shape (p, T).
-    ///
-    /// # Returns
-    /// Projected z-scores ỹ, shape (K, T).
-    pub fn project_zscores(&self, z: &DMatrix<f32>) -> DMatrix<f32> {
-        self.project_rotated(&self.rotate(z), None)
-    }
-
     pub fn x_design(&self) -> &DMatrix<f32> {
         &self.x_tilde
-    }
-
-    pub fn singular_values(&self) -> &DVector<f32> {
-        &self.singular_values
-    }
-
-    pub fn singular_values_sq(&self) -> Vec<f32> {
-        self.singular_values.iter().map(|&d| d * d).collect()
-    }
-
-    pub fn v_mat(&self) -> &DMatrix<f32> {
-        &self.v_mat
-    }
-
-    pub fn effective_rank(&self) -> usize {
-        self.singular_values.len()
     }
 
     /// V'z: z-scores (variants × traits) rotated into the eigenbasis.
@@ -186,7 +158,8 @@ impl RssSvd {
     /// LD score regression of the rotated z-scores `vt_z` ([`Self::rotate`])
     /// on this block's eigenvalues ([`estimate_ldsc`]).
     pub fn ldsc(&self, vt_z: &DMatrix<f32>) -> LdscFit {
-        estimate_ldsc(&self.singular_values_sq(), vt_z)
+        let eigenvalues: Vec<f32> = self.singular_values.iter().map(|&d| d * d).collect();
+        estimate_ldsc(&eigenvalues, vt_z)
     }
 
     /// The projected response `D̃⁻¹ V'z` from rotated z-scores `vt_z`, each
@@ -300,17 +273,13 @@ impl ObservedGroup {
         &self,
         x: &'a DMatrix<f32>,
         z: &DMatrix<f32>,
-    ) -> Result<(Cow<'a, DMatrix<f32>>, DMatrix<f32>)> {
+    ) -> (Cow<'a, DMatrix<f32>>, DMatrix<f32>) {
         let x = if self.rows.len() == x.ncols() {
             Cow::Borrowed(x)
         } else {
-            Cow::Owned(subset_columns(x, self.rows.iter().copied())?)
+            Cow::Owned(x.select_columns(&self.rows))
         };
-        let z = subset_rows(
-            &subset_columns(z, self.cols.iter().copied())?,
-            self.rows.iter().copied(),
-        )?;
-        Ok((x, z))
+        (x, z.select_columns(&self.cols).select_rows(&self.rows))
     }
 }
 
@@ -404,12 +373,12 @@ mod tests {
 
         let svd = RssSvd::from_genotypes(&x, max_rank, lambda).unwrap();
 
-        assert_eq!(svd.effective_rank(), max_rank);
+        assert_eq!(svd.d_reg_inv.len(), max_rank);
         assert_eq!(svd.x_design().nrows(), max_rank);
         assert_eq!(svd.x_design().ncols(), p);
-        assert_eq!(svd.singular_values().len(), max_rank);
+        assert_eq!(svd.singular_values.len(), max_rank);
 
-        let y_tilde = svd.project_zscores(&z);
+        let y_tilde = svd.project_rotated(&svd.rotate(&z), None);
         assert_eq!(y_tilde.nrows(), max_rank);
         assert_eq!(y_tilde.ncols(), t);
     }
@@ -438,7 +407,7 @@ mod tests {
         let z = DMatrix::from_fn(p, 1, |j, _| x.column(j).dot(&y) / n_sqrt);
 
         let svd = RssSvd::from_genotypes(&x, n, 0.1).unwrap();
-        let y_tilde = svd.project_zscores(&z);
+        let y_tilde = svd.project_rotated(&svd.rotate(&z), None);
 
         // The projected z-scores at the causal SNP direction should be large
         let x_tilde = svd.x_design();
@@ -543,7 +512,7 @@ mod tests {
         assert!((c - 1.5).abs() < 0.15, "intercept {c}");
         // the rescaled projection is the projection of z / √c
         let scaled = DMatrix::from_fn(p, t, |i, j| z[(i, j)] / fit.intercepts[j].sqrt());
-        let want = svd.project_zscores(&scaled);
+        let want = svd.project_rotated(&svd.rotate(&scaled), None);
         let got = svd.project_rotated(&vt_z, Some(&fit.intercepts));
         assert!((got - want).abs().max() < 1e-4);
         let mean_z2 = scaled.iter().map(|v| v * v).sum::<f32>() / scaled.len() as f32;

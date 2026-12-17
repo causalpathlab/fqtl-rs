@@ -10,7 +10,7 @@ use fqtl_rs::io::genotype::{filter_individuals, GenotypeMatrix, GenotypeReader};
 use fqtl_rs::io::plink::{read_genotypes, BedReader, GenotypeInputParams};
 use fqtl_rs::io::results::{resolve_chromosome_path, CHROMOSOME_PLACEHOLDER};
 use fqtl_rs::io::text::read_id_table;
-use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked, MaskedMatOps};
+use fqtl_rs::linalg::masked::{fill_missing_with_means, Masked};
 use fqtl_rs::natto::{compute_ancestry_pcs, Estimator, LogitParams, NattoParams, PipModel};
 use fqtl_rs::stats::multi_trait::TraitCorrelation;
 use fqtl_rs::summary_stats::ld_block::{
@@ -988,8 +988,8 @@ fn covariate_path(path: &str, chromosome: Option<&str>) -> Result<String> {
 /// assumes no unmeasured confounding given both. A covariate observed for no
 /// one is dropped.
 fn covariates_with_indicators(w: &DMatrix<f64>, names: &[Box<str>]) -> Result<DMatrix<f64>> {
-    let masked = Masked::<DMatrix<f64>>::from_nan(w)?;
-    let counts = masked.column_counts()?;
+    let masked = Masked::from_nan(w);
+    let counts = masked.column_counts();
     let mut filled = w.clone();
     fill_missing_with_means(&mut filled);
     let mut cols: Vec<DVector<f64>> = Vec::new();
@@ -1005,7 +1005,7 @@ fn covariates_with_indicators(w: &DMatrix<f64>, names: &[Box<str>]) -> Result<DM
     // one indicator per missing pattern; an all-missing (dropped) covariate's
     // is all ones
     let mut patterns: Vec<DVector<f64>> = Vec::new();
-    for ind in masked.missing_indicators()?.column_iter() {
+    for ind in masked.missing_indicators().column_iter() {
         let ind = ind.into_owned();
         if !ind.iter().all(|&v| v == 1.0) && !patterns.contains(&ind) {
             patterns.push(ind);

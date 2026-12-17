@@ -23,7 +23,7 @@ use log::{log, warn, Level};
 use nalgebra::DMatrix;
 
 use crate::finemap::result::BlockFitResult;
-use crate::linalg::traits::ConvertMatOps;
+use crate::linalg::dmatrix::to_tensor;
 use crate::stats::{
     brent_fmin, log_sum_exp_extended, mean_sd_sample, mixture_mean_se, ser_log_bf, ser_posterior,
 };
@@ -311,8 +311,8 @@ pub fn fit_susie_ibss_traits(
         fits.push(TraitFit::new(&obs, &d_all, l, params));
     }
     let any_missing = fits.iter().any(|f| f.as_ref().is_ok_and(|f| f.num_obs < n));
-    let yc = yc.to_tensor(dev)?.contiguous()?;
-    let mask = mask.to_tensor(dev)?.contiguous()?;
+    let yc = to_tensor(&yc, dev)?.contiguous()?;
+    let mask = to_tensor(&mask, dev)?.contiguous()?;
     if any_missing {
         // d over each response's observed rows: (X∘X)' M
         let d_obs = x.sqr()?.t()?.matmul(&mask)?.to_vec2::<f64>()?;

@@ -1,21 +1,15 @@
 //! Deterministic, thread-order-independent random sampling.
 //!
-//! The `SampleOps` samplers historically fed
-//! `rand::rng()` (OS entropy) through `into_par_iter().map_init(...)`, which is
-//! doubly non-reproducible: the RNG is unseeded, and rayon's work-stealing
-//! assigns flat indices to thread-local RNGs in a scheduling-dependent order,
-//! so even a fixed seed would not pin the output.
-//!
-//! [`collect_f32_seeded`] fixes both. It splits the output range into fixed
-//! contiguous chunks, seeds each chunk from `(seed, chunk_index)`, and fills it
-//! in order. Because the chunk boundaries and per-chunk seeds are pure
-//! functions of `(seed, n)` — never of the thread schedule — the result is
-//! byte-identical across runs, thread counts, and machines (`StdRng` is
-//! ChaCha-based and portable), while still parallelizing across chunks.
+//! [`collect_seeded`] splits the output range into fixed contiguous chunks,
+//! seeds each chunk from `(seed, chunk_index)`, and fills it in order. The
+//! chunk boundaries and per-chunk seeds depend on `(seed, n)` alone, never on
+//! the thread schedule, so the result is byte-identical across runs, thread
+//! counts, and machines (`StdRng` is ChaCha-based and portable), while still
+//! parallelizing across chunks.
 
 use num_traits::NumCast;
 use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::SeedableRng;
 use rand_distr::Distribution;
 use rayon::prelude::*;
 
@@ -34,11 +28,11 @@ pub fn mix_seed(base: u64, salt: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Draw `n` i.i.d. `f32` samples from `dist`, deterministically given `seed`
-/// and independent of the thread schedule. See the module docs for why this is
-/// reproducible where `into_par_iter().map_init(rand::rng, ...)` is not.
-pub fn collect_f32_seeded<D>(n: usize, dist: D, seed: u64) -> Vec<f32>
+/// Draw `n` i.i.d. `f32` samples from `dist`, cast to `T`, deterministically
+/// given `seed` and independent of the thread schedule.
+pub fn collect_seeded<T, D>(n: usize, dist: D, seed: u64) -> Vec<T>
 where
+    T: NumCast + Send,
     D: Distribution<f32> + Clone + Send + Sync,
 {
     if n == 0 {
@@ -55,32 +49,12 @@ where
             // `+ 1` so chunk 0 never collapses to the bare user seed.
             let mut rng = StdRng::seed_from_u64(mix_seed(seed, ci as u64 + 1));
             let dist = dist.clone();
-            (start..end).map(move |_| dist.sample(&mut rng))
+            (start..end).map(move |_| {
+                T::from(dist.sample(&mut rng))
+                    .expect("sampled f32 not representable in target type")
+            })
         })
         .collect()
-}
-
-/// Like [`collect_f32_seeded`] but cast to any numeric `T` (the shared
-/// `Vec<f32> → Vec<T>` step the `nalgebra` / `ndarray` `SampleOps` samplers
-/// otherwise each open-code).
-pub fn collect_seeded<T, D>(n: usize, dist: D, seed: u64) -> Vec<T>
-where
-    T: NumCast + Send,
-    D: Distribution<f32> + Clone + Send + Sync,
-{
-    collect_f32_seeded(n, dist, seed)
-        .into_iter()
-        .map(|x| T::from(x).expect("sampled f32 not representable in target type"))
-        .collect()
-}
-
-/// A fresh entropy-derived seed, for the legacy unseeded samplers that keep
-/// their "random every run" contract (simulations, property tests). Routing
-/// them through [`collect_f32_seeded`] with this seed still removes the
-/// thread-order dependence.
-#[inline]
-pub fn entropy_seed() -> u64 {
-    rand::rng().random()
 }
 
 #[cfg(test)]
@@ -90,15 +64,15 @@ mod tests {
 
     #[test]
     fn same_seed_same_output() {
-        let a = collect_f32_seeded(100_000, StandardNormal, 42);
-        let b = collect_f32_seeded(100_000, StandardNormal, 42);
+        let a = collect_seeded::<f32, _>(100_000, StandardNormal, 42);
+        let b = collect_seeded::<f32, _>(100_000, StandardNormal, 42);
         assert_eq!(a, b, "same seed must reproduce byte-identical output");
     }
 
     #[test]
     fn different_seed_different_output() {
-        let a = collect_f32_seeded(10_000, StandardNormal, 1);
-        let b = collect_f32_seeded(10_000, StandardNormal, 2);
+        let a = collect_seeded::<f32, _>(10_000, StandardNormal, 1);
+        let b = collect_seeded::<f32, _>(10_000, StandardNormal, 2);
         assert_ne!(a, b, "distinct seeds must diverge");
     }
 
@@ -106,12 +80,12 @@ mod tests {
     fn independent_of_thread_count() {
         // A 1-thread pool and the global pool must agree: the chunk decomposition
         // is scheduling-independent by construction.
-        let reference = collect_f32_seeded(200_000, StandardNormal, 7);
+        let reference = collect_seeded::<f32, _>(200_000, StandardNormal, 7);
         let single = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
             .unwrap()
-            .install(|| collect_f32_seeded(200_000, StandardNormal, 7));
+            .install(|| collect_seeded::<f32, _>(200_000, StandardNormal, 7));
         assert_eq!(reference, single);
     }
 

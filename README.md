@@ -115,9 +115,8 @@ leave-one-out PCs.
   against susieR 0.14.2 in `tests/susier_reference.rs`).
   PIPs are susieR's (`susie_get_pip` with `prune_by_cs = FALSE`):
   every effect with a nonzero prior variance counts, credible set or not,
-  so a PIP in the middle overstates the chance the variant is causal:
-  in our simulations about 4% of variants with a PIP of 0.2–0.4 were causal.
-  Call variants from the credible sets or a high PIP. The same holds for `fit-susie-rss`
+  so a PIP in the middle overstates the chance the variant is causal. The same holds for
+  `fit-susie-rss`
 - **`fit-mtsusie`**: multi-trait SuSiE on individual-level genotypes: all the traits of
   `--pheno` (one gene over several tissues or cell types, say) are fitted together in each LD
   block, after `fit-susie`'s covariate recipe. Each effect is on one variant and acts on a
