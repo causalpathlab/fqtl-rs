@@ -162,7 +162,7 @@ fn multi_trait_by_the_rule(results: &Table, credible: &Table) -> BTreeSet<Key> {
                     a.values().any(|a| {
                         b.values().any(|b| {
                             let s: f64 = a.iter().map(|(v, w)| w * b.get(v).unwrap_or(&0.0)).sum();
-                            (p - 1.0) * s > 1.0 - s
+                            (p - 1.0) * s > 1.0 - s || p == 1.0 && s > 0.0
                         })
                     })
                 })

@@ -15,7 +15,8 @@
 //! weight outside the credible sets, so that weight counts as not in common:
 //! S, and with it BF, is a lower bound, whatever the sets' coverage. Rescaling
 //! the sets' weights to sum to 1 would overstate it. Two sets are taken as
-//! shared when BF > 1, so two with no variant in common never are.
+//! shared when BF > 1, so two with no variant in common never are. In a block
+//! with one tested variant no two are distinct, and BF is infinite.
 
 use crate::io::parquet::{
     ensure_format, read_table, row_groups, ColumnData, ColumnType, Table, TableWriter,
@@ -56,7 +57,7 @@ pub struct SetPair {
     pub sets: (usize, usize),
     /// Natural log of the Bayes factor of one shared causal variant against
     /// two distinct ones, a lower bound; infinite if both effects are on the
-    /// same variant for certain.
+    /// same variant for certain, or the block has no second one.
     pub log_bf: f64,
 }
 
@@ -80,7 +81,7 @@ pub fn compare_sets(sets: &[TraitSet], num_tested: usize) -> Vec<SetPair> {
         }
         pairs.extend(overlap.into_iter().map(|(a, s)| SetPair {
             sets: (a, b),
-            log_bf: if s < 1.0 {
+            log_bf: if s < 1.0 && num_tested > 1 {
                 ((num_tested as f64 - 1.0) * s / (1.0 - s)).ln()
             } else {
                 f64::INFINITY

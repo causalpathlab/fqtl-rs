@@ -51,7 +51,8 @@ fn sets_are_compared_by_their_own_weights_between_traits_only() {
     // the same variant for certain: no room for two distinct ones
     let one = [set(0, &[(5, 1.0)]), set(1, &[(5, 1.0)])];
     assert_eq!(compare_sets(&one, 100)[0].log_bf, f64::INFINITY);
-    let only = [set(0, &[(0, 1.0)]), set(1, &[(0, 1.0)])];
+    // nor where no other variant is tested, whatever the weights
+    let only = [set(0, &[(0, 0.97)]), set(1, &[(0, 0.96)])];
     assert_eq!(compare_sets(&only, 1)[0].log_bf, f64::INFINITY);
 }
 
