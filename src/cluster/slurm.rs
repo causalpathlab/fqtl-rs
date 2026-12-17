@@ -35,24 +35,43 @@ fn save_submissions(run: &RunDir, all: &[Submission]) -> Result<()> {
     super::run::write_json(&run.path("slurm.json"), &serde_json::to_value(all)?)
 }
 
+/// The context of a failed submission's error if some of its arrays could not
+/// be cancelled: they may still run.
+#[derive(Debug)]
+pub struct AtLarge(String);
+
+impl std::fmt::Display for AtLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Submit `stages` (task lists, each waiting for the one before) as job
-/// arrays. All or nothing: if any sbatch fails, or the arrays cannot be
-/// recorded, the arrays already submitted are cancelled.
+/// arrays. All or nothing: if any sbatch fails, or an array cannot be
+/// recorded, the arrays already submitted are cancelled ([`AtLarge`] if they
+/// cannot be).
 pub fn submit(run: &RunDir, spec: &RunSpec, stages: &[Vec<usize>]) -> Result<Vec<String>> {
     let mut saved = submissions(run)?;
     let before = saved.len();
-    let submitted = submit_stages(run, spec, stages, &mut saved)
-        // the ids are how the run finds its arrays (status, cancel)
-        .and_then(|()| save_submissions(run, &saved));
-    let new: Vec<String> = saved[before..].iter().map(|s| s.job_id.clone()).collect();
-    if let Err(e) = submitted {
-        let _ = scancel(&new);
-        return Err(e.context("submitting to Slurm (the arrays submitted were cancelled)"));
-    }
-    Ok(new)
+    let submitted = submit_stages(run, spec, stages, &mut saved);
+    let new: Vec<String> = saved.drain(before..).map(|s| s.job_id).collect();
+    let Err(e) = submitted else {
+        return Ok(new);
+    };
+    Err(match scancel(&new) {
+        Ok(()) => e.context("submitting to Slurm (the arrays submitted were cancelled)"),
+        Err(why) => e.context(AtLarge(format!(
+            "submitting to Slurm (its arrays {} were submitted and could not be cancelled: \
+             {why:#}; cancel the run {})",
+            new.join(", "),
+            run.0.display()
+        ))),
+    })
 }
 
-/// Each stage as job arrays after the stage before, appended to `saved`.
+/// Each stage as job arrays after the stage before, appended to `saved` and
+/// put on record one by one: the ids are how the run finds its arrays
+/// (status, cancel), though this process die before the next.
 fn submit_stages(
     run: &RunDir,
     spec: &RunSpec,
@@ -76,6 +95,7 @@ fn submit_stages(
                 job_id,
                 tasks: chunk.to_vec(),
             });
+            save_submissions(run, saved)?;
         }
         after = saved[stage_start..]
             .iter()
@@ -117,10 +137,7 @@ fn sbatch_options(
         format!("--cpus-per-task={}", r.threads),
         format!("--mem={}M", (r.mem_gb * 1024.0).ceil() as u64),
         format!("--time={}", r.time_mins.ceil() as u64 + TIME_MARGIN_MINS),
-        format!(
-            "--output={}",
-            run.path("logs").join("slurm-%A_%a.out").display()
-        ),
+        format!("--output={}", log_path(run, "%A_%a").display()),
     ];
     for (flag, value) in [("partition", &r.partition), ("account", &r.account)] {
         if let Some(v) = value {
@@ -131,6 +148,21 @@ fn sbatch_options(
         options.push(format!("--dependency=afterany:{}", after.join(":")));
     }
     options
+}
+
+/// Slurm's own log of an array element, `<job>_<element>`.
+pub fn log_path(run: &RunDir, element: &str) -> PathBuf {
+    run.path("logs").join(format!("slurm-{element}.out"))
+}
+
+/// The array element each task was last submitted as, `<job>_<element>`.
+pub fn elements(subs: &[Submission]) -> HashMap<usize, String> {
+    let of = |s: &Submission| -> Vec<(usize, String)> {
+        (s.tasks.iter().enumerate())
+            .map(|(k, &task)| (task, format!("{}_{k}", s.job_id)))
+            .collect()
+    };
+    subs.iter().flat_map(of).collect()
 }
 
 /// The sbatch script: element `k` of the array runs the task on line `k + 1`
@@ -199,7 +231,7 @@ fn parse_max_array_size(config: &str) -> Option<usize> {
 
 /// Where each queued task of the run's arrays stands, by task index; `None`
 /// if squeue failed.
-pub fn queue(subs: &[Submission]) -> Option<HashMap<usize, Queued>> {
+pub fn queue(subs: &[&Submission]) -> Option<HashMap<usize, Queued>> {
     if subs.is_empty() {
         return Some(HashMap::new());
     }
@@ -217,8 +249,8 @@ pub fn queue(subs: &[Submission]) -> Option<HashMap<usize, Queued>> {
 }
 
 /// `squeue -h -r -o '%i %t'` lines (`<job>_<element> <state>`) as task states.
-fn parse_squeue(text: &str, subs: &[Submission]) -> HashMap<usize, Queued> {
-    let by_job: HashMap<&str, &Submission> = subs.iter().map(|s| (s.job_id.as_str(), s)).collect();
+fn parse_squeue(text: &str, subs: &[&Submission]) -> HashMap<usize, Queued> {
+    let by_job: HashMap<&str, &Submission> = subs.iter().map(|&s| (s.job_id.as_str(), s)).collect();
     let mut queued = HashMap::new();
     for line in text.lines() {
         let mut words = line.split_whitespace();
@@ -233,7 +265,8 @@ fn parse_squeue(text: &str, subs: &[Submission]) -> HashMap<usize, Queued> {
         };
         if let Some(&task) = sub.tasks.get(element) {
             let q = match state {
-                "PD" | "CF" => Queued::Pending,
+                // the others: stopped, to run again
+                "PD" | "CF" | "RQ" | "RF" | "RH" | "SE" => Queued::Pending,
                 _ => Queued::Running,
             };
             queued.insert(task, q);
@@ -327,8 +360,8 @@ mod tests {
             },
         ];
         let q = parse_squeue(
-            "100_1 R\n100_2 PD\n101_0 PD\n99_0 R\n100_9 R\ngarbage\n",
-            &subs,
+            "100_1 R\n100_2 PD\n101_0 RQ\n99_0 R\n100_9 R\ngarbage\n",
+            &subs.each_ref(),
         );
         assert_eq!(q.len(), 3);
         assert_eq!(q[&2], Queued::Running);

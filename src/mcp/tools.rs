@@ -131,11 +131,12 @@ pub fn list() -> Vec<Value> {
             "name": "batch_status",
             "description": format!(
                 "A run's tasks by state (done, failed, running, pending, ending, lost, \
-                 cancelled), the failed ones' exit and log tail, and the merge's state; every \
-                 run under fqtl-runs/ if none is named. A Slurm task that left the queue \
-                 without a visible exit record is ending for {} s after its last write (a \
-                 shared file system can show it late), then lost.",
-                crate::cluster::ENDING_GRACE.as_secs()
+                 cancelled), the failed and lost ones' exit and log tails (slurm_log_tail: \
+                 Slurm's own, which tells of a memory limit), and the merge's state; every \
+                 run under fqtl-runs/ if none is named. A Slurm task found gone from the queue \
+                 without a visible exit record is ending for {} s (a shared file system can \
+                 show it late), then lost.",
+                crate::cluster::ENDING_GRACE_SECS
             ),
             "inputSchema": {"type": "object", "properties": {
                 "run": run,

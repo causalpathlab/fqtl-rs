@@ -5,6 +5,7 @@
 //! <run>/run.json             RunSpec: tasks (argv each), resources, executor
 //!       bin/fqtl             the binary every task runs (copied at submit)
 //!       events.tsv           submit, resubmit and cancel, with times
+//!       gone.json            the unfinished tasks gone from Slurm's queue, since when
 //!       local.json           the local runner's pid, written by the server that starts it
 //!       logs/local.log       the local runner's log
 //!       tasks/<i>/started.json, exit.json, log
@@ -13,14 +14,15 @@
 //!
 //! The wrapper's files decide a task's fate, not the queue: `exit.json` is
 //! written however the task's command ends, with `finished: true` only when
-//! it exited 0 and finished its outputs.
+//! it exited 0 and finished its outputs. A task that did not finish runs
+//! again if Slurm queues it again.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// Where a run's tasks run.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,35 +146,31 @@ impl RunDir {
         }
     }
 
-    /// A task gone from the queue (`files` as [`RunDir::task_files`] read
-    /// them): if its `exit.json` was not seen, list its folder and read the
-    /// file if the listing has it (a shared file system can answer a lookup
-    /// from a stale cache, but lists a folder afresh). Still unseen, the task
-    /// is [`Queued::Ending`] while its last write is within [`ENDING_GRACE`],
-    /// and [`Queued::Gone`] after.
-    pub fn recheck_gone(&self, index: usize, files: &mut TaskFiles) -> Queued {
+    /// Look again for the `exit.json` that `files` (as [`RunDir::task_files`]
+    /// read them) lacks, in a listing of the task's folder: a shared file
+    /// system can answer a lookup from a stale cache, but lists a folder
+    /// afresh.
+    pub fn look_for_exit(&self, index: usize, files: &mut TaskFiles) {
         if files.exit.is_some() {
-            return Queued::Gone;
+            return;
         }
-        let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(self.task_dir(index))
+        files.exit = std::fs::read_dir(self.task_dir(index))
             .into_iter()
             .flatten()
             .filter_map(|e| e.ok())
-            .collect();
-        files.exit = entries
-            .iter()
             .find(|e| e.file_name() == "exit.json")
             .and_then(|e| read_json(&e.path()).ok());
-        // an mtime ahead of this host's clock counts as just now
-        let quiet_for = entries
-            .iter()
-            .filter_map(|e| e.metadata().ok()?.modified().ok())
-            .max()
-            .map(|t| t.elapsed().unwrap_or_default());
-        match quiet_for {
-            Some(q) if files.exit.is_none() && q < ENDING_GRACE => Queued::Ending,
-            _ => Queued::Gone,
-        }
+    }
+
+    /// The array elements (`<job>_<element>`) found gone from the Slurm queue
+    /// though their task did not finish: when that was first seen (seconds
+    /// since the epoch), or [`ENDED`] if its `exit.json` was.
+    pub fn gone(&self) -> BTreeMap<String, u64> {
+        read_json(&self.path("gone.json")).unwrap_or_default()
+    }
+
+    pub fn write_gone(&self, gone: &BTreeMap<String, u64>) -> Result<()> {
+        write_json(&self.path("gone.json"), &serde_json::to_value(gone)?)
     }
 }
 
@@ -185,10 +183,12 @@ pub struct TaskFiles {
     pub exit: Option<Value>,
 }
 
-/// How long a Slurm task gone from the queue without a visible `exit.json`
-/// is taken to be ending, from its last write, before it is called lost: a
-/// shared file system can show a new file to another node a minute late.
-pub const ENDING_GRACE: Duration = Duration::from_secs(300);
+/// How long a task first found gone from the Slurm queue without a visible
+/// `exit.json` is taken to be ending before it is called lost: a shared file
+/// system can show a new file to another node a minute late.
+pub const ENDING_GRACE_SECS: u64 = 120;
+/// The time in [`RunDir::gone`] of an element known to have ended.
+pub const ENDED: u64 = 0;
 
 impl TaskFiles {
     /// It ended, exited 0 and finished its outputs.
@@ -197,14 +197,14 @@ impl TaskFiles {
     }
 }
 
-/// What the executor says of a task that has not ended.
+/// What the executor says of a task.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Queued {
     Pending,
     Running,
     /// Neither the queue nor the local runner has it.
     Gone,
-    /// Gone from the Slurm queue within [`ENDING_GRACE`] of its last write:
+    /// First found gone from the Slurm queue within [`ENDING_GRACE_SECS`]:
     /// its `exit.json` may not be visible here yet.
     Ending,
     /// The queue could not be asked.
@@ -241,17 +241,21 @@ impl TaskState {
     }
 }
 
-/// A task's state: its own files first (stopped: the wrapper was told to
-/// stop it), then the executor's word, then whether the run was cancelled.
+/// A task's state: done if it finished; what the queue says while it has the
+/// task (one that ended otherwise is there to run again, unless the run was
+/// cancelled); else how it ended, if it left a record.
 pub fn task_state(files: &TaskFiles, queued: Queued, cancelled: bool) -> TaskState {
+    if files.finished() {
+        return TaskState::Done;
+    }
     match (&files.exit, queued) {
-        _ if files.finished() => TaskState::Done,
-        (Some(exit), _) if exit["stopped"] == true => TaskState::Cancelled,
+        (Some(exit), _) if cancelled && exit["stopped"] == true => TaskState::Cancelled,
+        (Some(_), _) if cancelled => TaskState::Failed,
+        (_, Queued::Pending) => TaskState::Pending,
+        (_, Queued::Running) => TaskState::Running,
+        (_, Queued::Unknown) => TaskState::Unknown,
         (Some(_), _) => TaskState::Failed,
-        (None, Queued::Pending) => TaskState::Pending,
-        (None, Queued::Running) => TaskState::Running,
-        (None, Queued::Unknown) => TaskState::Unknown,
-        (None, Queued::Gone | Queued::Ending) if cancelled => TaskState::Cancelled,
+        (None, _) if cancelled => TaskState::Cancelled,
         (None, Queued::Ending) => TaskState::Ending,
         (None, Queued::Gone) => TaskState::Lost,
     }
@@ -284,7 +288,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_tasks_own_files_outrank_the_queue() {
+    fn a_tasks_state_is_its_own_record_unless_it_runs_again() {
         use serde_json::json;
         use Queued::*;
         use TaskState as S;
@@ -293,14 +297,23 @@ mod tests {
             exit: Some(exit),
         };
         let none = TaskFiles::default();
-        // exit.json decides whatever the queue says
+        // a finished task is done whatever the queue says
         let done = ended(json!({"exit_code": 0, "finished": true}));
         assert_eq!(task_state(&done, Running, true), S::Done);
-        let failed = ended(json!({"exit_code": 0, "finished": false}));
-        assert_eq!(task_state(&failed, Running, false), S::Failed);
-        // stopped by scancel or a cancel, however the run was cancelled
+        // one that ended otherwise failed, unless it is queued to run again
+        // (stopped: told to stop, by the run's cancel or else by Slurm)
+        let failed = ended(json!({"exit_code": 1, "finished": false}));
         let stopped = ended(json!({"exit_code": null, "stopped": true}));
-        assert_eq!(task_state(&stopped, Gone, false), S::Cancelled);
+        for exit in [&failed, &stopped] {
+            assert_eq!(task_state(exit, Pending, false), S::Pending);
+            assert_eq!(task_state(exit, Running, false), S::Running);
+            assert_eq!(task_state(exit, Gone, false), S::Failed);
+            assert_eq!(task_state(exit, Unknown, false), S::Unknown);
+        }
+        // nothing of a cancelled run runs again
+        assert_eq!(task_state(&failed, Running, true), S::Failed);
+        assert_eq!(task_state(&stopped, Running, true), S::Cancelled);
+        assert_eq!(task_state(&stopped, Gone, true), S::Cancelled);
         assert_eq!(task_state(&none, Pending, false), S::Pending);
         assert_eq!(task_state(&none, Running, true), S::Running);
         assert_eq!(task_state(&none, Unknown, false), S::Unknown);
@@ -312,23 +325,17 @@ mod tests {
     }
 
     #[test]
-    fn a_task_gone_from_the_queue_is_ending_while_it_wrote_moments_ago() {
+    fn an_exit_record_is_found_in_a_listing() {
         let dir = tempfile::tempdir().unwrap();
         let run = RunDir(dir.path().to_owned());
-        // never wrote a file: gone
         let mut files = TaskFiles::default();
-        assert_eq!(run.recheck_gone(0, &mut files), Queued::Gone);
-        // wrote its log just now, exit.json not seen: ending
+        run.look_for_exit(0, &mut files); // no folder
         std::fs::create_dir_all(run.task_dir(0)).unwrap();
-        std::fs::write(run.task_file(0, "log"), "x").unwrap();
-        assert_eq!(run.recheck_gone(0, &mut files), Queued::Ending);
-        // its exit.json is listed: read, and the state comes from it
-        write_json(
-            &run.task_file(0, "exit.json"),
-            &serde_json::json!({"finished": true}),
-        )
-        .unwrap();
-        assert_eq!(run.recheck_gone(0, &mut files), Queued::Gone);
+        run.look_for_exit(0, &mut files);
+        assert!(files.exit.is_none());
+        let exit = serde_json::json!({"finished": true});
+        write_json(&run.task_file(0, "exit.json"), &exit).unwrap();
+        run.look_for_exit(0, &mut files);
         assert!(files.finished());
     }
 

@@ -76,12 +76,21 @@ fn wrap(run: &RunDir, index: usize) -> Result<()> {
         .tasks
         .get(index)
         .with_context(|| format!("the run has {} tasks, not {}", spec.tasks.len(), index + 1))?;
-    let dir = run.task_dir(index);
-    std::fs::create_dir_all(&dir)?;
-    ensure!(
-        !run.task_file(index, "exit.json").exists(),
-        "task {index} already ran (resubmit moves an attempt aside before it runs again)"
-    );
+    let earlier = run.task_files(index);
+    if earlier.finished() {
+        log::info!("task {index} already finished");
+        return Ok(());
+    }
+    // Slurm runs the task again
+    if std::env::var("SLURM_RESTART_COUNT").is_ok_and(|n| n != "0") {
+        run.retire_attempt(index)?;
+    } else {
+        ensure!(
+            earlier.exit.is_none(),
+            "task {index} already ran (resubmit moves an attempt aside before it runs again)"
+        );
+    }
+    std::fs::create_dir_all(run.task_dir(index))?;
     let node = hostname();
     let slurm_job = std::env::var("SLURM_ARRAY_JOB_ID")
         .or_else(|_| std::env::var("SLURM_JOB_ID"))
@@ -196,7 +205,7 @@ fn upstream_finished(run: &RunDir, j: usize) -> bool {
     let start = Instant::now();
     loop {
         let mut files = run.task_files(j);
-        run.recheck_gone(j, &mut files);
+        run.look_for_exit(j, &mut files);
         if files.exit.is_some() {
             return files.finished();
         }
