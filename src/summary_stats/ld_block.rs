@@ -1,6 +1,7 @@
 use crate::io::genotype::GenotypeMatrix;
+use crate::linalg::dmatrix::scale_columns_inplace;
 use crate::linalg::masked::{center_scale_observed, fill_missing_with_means};
-use crate::linalg::traits::{MatOps, RandomizedAlgs};
+use crate::linalg::rsvd::rsvd;
 use anyhow::{Context, Result};
 use log::{info, warn};
 use nalgebra::DMatrix;
@@ -96,9 +97,9 @@ pub fn estimate_ld_blocks(
         x_landmarks.set_column(j, &genotypes.column(snp_idx));
     }
     fill_missing_with_means(&mut x_landmarks);
-    x_landmarks.scale_columns_inplace();
+    scale_columns_inplace(&mut x_landmarks);
 
-    let (u, _sigma, _v) = x_landmarks.rsvd(num_components)?;
+    let (u, _sigma, _v) = rsvd(&x_landmarks, num_components)?;
     // U is N x k basis for individual PC space
 
     info!("Computed rSVD basis: {} x {}", u.nrows(), u.ncols());
@@ -552,7 +553,7 @@ pub fn block_genotypes(geno: &GenotypeMatrix, block: &LdBlock) -> DMatrix<f32> {
         // standardized on its observed rows, a missing call at the mean (0)
         center_scale_observed(&mut x_block);
     } else {
-        x_block.scale_columns_inplace();
+        scale_columns_inplace(&mut x_block);
     }
     x_block
 }
@@ -574,11 +575,9 @@ pub(crate) fn test_block(c: usize, start: usize, m: usize) -> LdBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::genomics::annotations::GeneId;
-    use crate::genomics::coordinates::Strand;
     use crate::io::genotype::test_genotypes;
-    use crate::linalg::masked::{Masked, MaskedMatOps};
-    use crate::linalg::traits::SampleOps;
+    use crate::linalg::dmatrix::{rnorm_seeded, scale_columns};
+    use crate::linalg::masked::fill_missing_with_means;
 
     #[test]
     fn traits_go_to_the_block_of_their_tss() {
@@ -594,11 +593,10 @@ mod tests {
         let blocks = vec![block(0, 0, 3), block(1, 3, 6)];
         let chromosomes: Vec<Box<str>> = vec!["1".into(); 6];
         let gene = |id: &str, name: &str, chr: &str, tss: u64| Gene {
-            gene_id: GeneId::Ensembl(id.into()),
+            gene_id: Some(id.into()),
             gene_name: Some(name.into()),
             chromosome: chr.into(),
             tss,
-            strand: Strand::Forward,
         };
         let genes = vec![
             gene("ENSG01.3", "A", "chr1", 250), // in block 0
@@ -711,10 +709,8 @@ mod tests {
         for (i, j) in [(3, 0), (50, 17), (51, 17), (99, 200), (7, 239)] {
             g[(i, j)] = f32::NAN;
         }
-        let masked = Masked::<DMatrix<f32>>::from_nan(&g).unwrap();
-        let filled = masked
-            .fill_columns(&masked.column_means().unwrap())
-            .unwrap();
+        let mut filled = g.clone();
+        fill_missing_with_means(&mut filled);
         let positions: Vec<u64> = (0..m as u64).map(|i| i * 1000).collect();
         let chromosomes: Vec<Box<str>> = vec![Box::from("chr1"); m];
         let params = LdBlockParams {
@@ -734,7 +730,7 @@ mod tests {
     fn test_estimate_ld_blocks_synthetic() {
         let n = 100;
         let m = 200;
-        let genotypes = DMatrix::<f32>::rnorm(n, m);
+        let genotypes = rnorm_seeded::<f32>(n, m, 1);
         let positions: Vec<u64> = (0..m as u64).map(|i| i * 1000).collect();
         let chromosomes: Vec<Box<str>> = vec![Box::from("chr1"); m];
 
@@ -767,7 +763,7 @@ mod tests {
     fn a_block_with_missing_calls_is_standardized_on_observed_rows() {
         let mut g = DMatrix::<f32>::from_fn(9, 3, |i, j| ((i + 2 * j) % 3) as f32);
         let complete = block_genotypes(&test_genotypes(g.clone()), &test_block(0, 0, 3));
-        assert_eq!(complete, g.scale_columns());
+        assert_eq!(complete, scale_columns(&g));
         g[(4, 1)] = f32::NAN;
         g[(7, 1)] = f32::NAN;
         let x = block_genotypes(&test_genotypes(g.clone()), &test_block(0, 0, 3));

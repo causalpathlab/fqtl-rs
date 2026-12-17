@@ -12,7 +12,7 @@
 //! Correlations are over the individuals called at both variants; a
 //! neighbour's own missing calls count as its mean in the regression.
 
-use crate::linalg::masked::{Masked, MaskedMatOps};
+use crate::linalg::masked::{center_scale_observed, Masked};
 use crate::progress::Progress;
 use anyhow::Result;
 use nalgebra::{DMatrix, DVector};
@@ -67,10 +67,10 @@ pub fn impute_ld(x: &DMatrix<f32>, params: &LdImputeParams) -> Result<Vec<Call>>
     if missing.is_empty() {
         return Ok(Vec::new());
     }
-    let (means, z) = {
-        let masked = Masked::<DMatrix<f32>>::from_nan(x)?;
-        (masked.column_means()?, masked.center_scale_columns()?)
-    };
+    let mut z = Masked::from_nan(x);
+    let means = z.column_means();
+    z.values.copy_from(x);
+    center_scale_observed(&mut z.values);
     let z2 = z.values.map(|v| v * v);
     // chunks in parallel: each one's products run on one core
     let chunks: Vec<&[usize]> = missing.chunks(CHUNK).collect();
@@ -152,7 +152,7 @@ fn top_neighbours(mut corr: Vec<(usize, f64)>, k: usize) -> Vec<usize> {
 /// individual is called at enough of the neighbours' weight.
 fn predict_variant(
     x: &DMatrix<f32>,
-    z: &Masked<DMatrix<f32>>,
+    z: &Masked<f32>,
     mean: f64,
     j: usize,
     neighbours: &[usize],

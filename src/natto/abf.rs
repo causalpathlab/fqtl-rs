@@ -16,7 +16,8 @@ use crate::stats::{chi2_2df_to_z, sigmoid};
 pub struct Aggregate {
     pub theta: f64,
     pub var: f64,
-    /// Joint Wald z, with the sign of `theta`.
+    /// Joint Wald z, with the sign of `theta`; NaN without a cut, as nothing is
+    /// then tested.
     pub z: f64,
     /// `log BF` of effects at the cuts against none; `-inf` without a cut.
     pub log_bf: f64,
@@ -27,7 +28,7 @@ pub struct Aggregate {
 /// The `cuts` (`None` = dropped) together, under independent `N(0, w0)` priors
 /// on their effects: `theta = sum w_c theta_c`, the weights `w_c` proportional
 /// to the cuts' Bayes factors and held fixed in its variance. With no cut,
-/// `theta` and `z` are 0 and the variance is infinite.
+/// `theta` is 0, the variance infinite and `z` NaN.
 pub fn aggregate(cuts: &[Option<Contrast>; NUM_CUTS], w0: f64) -> Aggregate {
     let one = |c: &Contrast, weights| Aggregate {
         theta: c.theta,
@@ -40,7 +41,7 @@ pub fn aggregate(cuts: &[Option<Contrast>; NUM_CUTS], w0: f64) -> Aggregate {
         [None, None] => Aggregate {
             theta: 0.0,
             var: f64::INFINITY,
-            z: 0.0,
+            z: f64::NAN,
             log_bf: f64::NEG_INFINITY,
             weights: [0.0, 0.0],
         },

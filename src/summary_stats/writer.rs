@@ -7,6 +7,10 @@ use super::ld_block::LdBlock;
 use super::ld_score::LdScoreRecord;
 use super::marginal_ols::SumstatRecord;
 
+/// The first line of a marginal summary statistics file.
+pub(crate) const SUMSTAT_HEADER: &str =
+    "#chr\tstart\tend\tsnp_id\ta1\ta2\ttrait\tn\tbeta\tse\tz\tpvalue";
+
 /// Shared SNP metadata for constructing streaming writers.
 pub struct SnpWriterParams<'a> {
     pub path: &'a str,
@@ -35,10 +39,7 @@ impl SumstatWriter {
     /// `trait_names[trait_idx]`.
     pub fn new(params: &SnpWriterParams, trait_names: &[Box<str>]) -> Result<Self> {
         let mut writer = open_bgzf_writer(params.path)?;
-        writeln!(
-            writer,
-            "#chr\tstart\tend\tsnp_id\ta1\ta2\ttrait\tn\tbeta\tse\tz\tpvalue"
-        )?;
+        writeln!(writer, "{SUMSTAT_HEADER}")?;
 
         Ok(Self {
             writer,

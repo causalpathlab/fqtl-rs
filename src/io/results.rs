@@ -155,8 +155,7 @@ fn write_rows_by_block<R>(
         .collect();
     let mut writer = TableWriter::create(out_file, schema, &bloom)?;
     for group in rows.chunk_by(|a, b| block(a) == block(b)) {
-        let group = columns(group);
-        writer.write_row_group(&group.iter().map(ColumnData::as_column).collect::<Vec<_>>())?;
+        writer.write_columns(&columns(group))?;
     }
     writer.close()
 }
@@ -385,7 +384,11 @@ pub fn read_parameters(out: &str) -> Result<serde_json::Value> {
 /// Arguments that say where a run writes, which part of it runs, or how fast,
 /// but not what it computes: left out of the run key, so the shards of one
 /// run share it.
-const NOT_IN_RUN_KEY: [&str; 3] = ["output", "shard", "threads"];
+pub const NOT_IN_RUN_KEY: [&str; 3] = ["output", "shard", "threads"];
+
+/// Arguments that take the output prefix of a finished run, whose parameters
+/// file is then an input.
+const RUN_PREFIX_ARGS: [&str; 2] = ["single-trait", "multi-trait"];
 
 /// Stands for the fitted chromosome (the `chromosome` argument) in an input
 /// path, e.g. a leave-one-chromosome-out covariate table.
@@ -395,8 +398,9 @@ pub const CHROMOSOME_PLACEHOLDER: &str = "{chr}";
 /// its arguments (but for `NOT_IN_RUN_KEY`) and the size and modification
 /// time of each input file they name. A string argument names an input file
 /// if it is a file, or a PLINK prefix with `.bed`, `.bim` or `.fam` files,
-/// once [`CHROMOSOME_PLACEHOLDER`] is replaced by the `chromosome` argument.
-/// Shards of one run on the same inputs share it.
+/// once [`CHROMOSOME_PLACEHOLDER`] is replaced by the `chromosome` argument;
+/// those that take a finished run's prefix name its parameters file. Shards of one
+/// run on the same inputs share it.
 pub fn compute_run_key(command: &str, args: &serde_json::Value) -> String {
     let mut args = args.clone();
     if let Some(map) = args.as_object_mut() {
@@ -447,7 +451,12 @@ pub fn resolve_chromosome_path(path: &str, chromosome: &str) -> String {
 pub fn input_files(args: &serde_json::Value) -> Vec<String> {
     let mut inputs = Vec::new();
     for (key, value) in args.as_object().into_iter().flatten() {
-        if !NOT_IN_RUN_KEY.contains(&key.as_str()) {
+        if NOT_IN_RUN_KEY.contains(&key.as_str()) {
+            continue;
+        }
+        if RUN_PREFIX_ARGS.contains(&key.as_str()) {
+            inputs.extend((value.as_str()).map(|prefix| output_path(prefix, PARAMETERS_FILE)));
+        } else {
             collect_input_files(value, args["chromosome"].as_str(), &mut inputs);
         }
     }
@@ -580,5 +589,21 @@ mod tests {
         let before = key();
         std::fs::write(format!("{prefix}.bim"), "ab").unwrap();
         assert_ne!(before, key());
+    }
+
+    #[test]
+    fn a_finished_fit_is_an_input_of_a_command_that_takes_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("fit").to_str().unwrap().to_owned();
+        let file = output_path(&prefix, PARAMETERS_FILE);
+        std::fs::write(&file, "a").unwrap();
+        let key = |flag: &str| compute_run_key("switch", &json!({flag: prefix}));
+        let before = ["single-trait", "multi-trait", "bed-prefix"].map(key);
+        std::fs::write(&file, "ab").unwrap();
+        let after = ["single-trait", "multi-trait", "bed-prefix"].map(key);
+        assert_ne!(before[0], after[0]);
+        assert_ne!(before[1], after[1]);
+        // its genotypes may share the prefix, but the run is not one's input
+        assert_eq!(before[2], after[2]);
     }
 }

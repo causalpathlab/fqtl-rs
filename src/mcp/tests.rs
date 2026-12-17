@@ -128,7 +128,9 @@ fn commands_come_from_the_command_line_definition() {
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"fit-susie") && names.contains(&"sim"));
+    for command in ["fit-susie", "sim", "switch"] {
+        assert!(names.contains(&command), "{command}");
+    }
     assert!(!names.contains(&"mcp"));
 
     let one = call("commands", json!({"command": "fit-susie-rss"}));

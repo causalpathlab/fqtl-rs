@@ -150,7 +150,6 @@ impl RssBlockFitter for McmcSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linalg::dmatrix::{subset_columns, subset_rows};
     use rand::prelude::*;
     use rand_distr::StandardNormal;
 
@@ -238,8 +237,8 @@ mod tests {
         assert_eq!(both.pip.column(0), full.pip.column(0));
 
         let obs: Vec<usize> = (0..p).filter(|j| !missing.contains(j)).collect();
-        let x_obs = subset_columns(&x, obs.iter().copied()).unwrap();
-        let z_obs = subset_rows(&z.columns(1, 1).into_owned(), obs.iter().copied()).unwrap();
+        let x_obs = x.select_columns(&obs);
+        let z_obs = z.columns(1, 1).select_rows(&obs);
         // the second trait is fitted with seed + 1
         let alone = sampler
             .fit_block(&x_obs, &z_obs, None, &rss, seed + 1)

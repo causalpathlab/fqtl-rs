@@ -68,7 +68,9 @@ existing code in line with them; new code follows them from the start.
   next run on the prefix.
 - `run_key` hashes the command, version, arguments (but `output`, `shard` and
   `threads`) and the size and mtime of each input file; the shards of one run
-  share it, and `merge` checks it.
+  share it, and `merge` checks it. An argument that takes a finished run's
+  prefix goes in `RUN_PREFIX_ARGS` (`io/results.rs`), so the key follows that run;
+  not `merge`'s shards, as a merged run keeps their key.
 - A fit command with `--shard I/N` writes under `{out}.shard-I-of-N`, and its
   files must merge by block: every table a fine-mapping command writes is
   parquet with a `block` column, rows in block order, one row group per block
@@ -88,6 +90,7 @@ existing code in line with them; new code follows them from the start.
     (`io::results::results_schema`).
     - `pos` is the `.bim` position (1-based).
     - `pip` = 1 − Πₗ(1 − αₗⱼ).
+    - `z_marginal` is NaN for a variant that could not be tested on the trait.
     - `block` is the variant's LD block (its index in the run's block list).
     - `cs` is the number (1, 2, …) of the effect whose credible set holds the
       variant, null for none, within the block, so (trait, block, cs) names
@@ -142,6 +145,16 @@ existing code in line with them; new code follows them from the start.
       NaN where too few individuals have either. Where too few have two copies,
       `effect_1` is of one or two against none, and where too few have none,
       `effect_2v1` is of two against one or none.
+- `switch` writes `{out}.results.parquet` and `{out}.credible_sets.parquet` with the rows of
+  one of its two fits for each trait in each LD block, and a last column `fit` (`single` or
+  `multi`) naming it; columns that only the multi-trait fit has (`pip_any`) are left out, and
+  the fit's other tables stay with the fit. In a credible set with `fit` = `single`, `cs` numbers
+  that trait's own effects. `{out}.shared_sets.parquet` has `block trait_1 cs_1 trait_2 cs_2
+  log_bf`: two traits' single-trait sets with a variant in common, and the natural log of the
+  Bayes factor of one shared causal variant against two distinct ones, a lower bound since
+  weight outside the sets counts as not in common. Each trait's causal variant is one of those
+  tested for it, and with the same single variant tested for both the Bayes factor is infinite.
+  Two sets with no variant in common have no row.
 - Other tables are `{out}.<what>.parquet`. The variant column is always
   `snp_id`.
 - Simulations write `{out}.ground_truth.tsv.gz`, `{out}.pheno.tsv.gz` and

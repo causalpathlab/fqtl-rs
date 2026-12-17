@@ -21,9 +21,8 @@
 //! `γ_jt = 1`. With one trait, `q` drops out and `BF_j = ABF_j1`: the
 //! single-trait step.
 
-use crate::linalg::masked::{Masked, MaskedMatOps};
+use crate::linalg::masked::Masked;
 use crate::stats::log_sum_exp;
-use anyhow::Result;
 use nalgebra::DMatrix;
 
 /// Below this `d_j`, `log(1 - e^(-d_j))` is computed from `log d_j`, which
@@ -171,12 +170,12 @@ pub struct TraitCorrelation {
 /// degrees of freedom. A joint fit takes the traits as independent given the
 /// covariates; a shared environment they miss raises this, and so do shared
 /// genetic effects.
-pub fn trait_correlation(resid: &DMatrix<f64>, num_regressed: usize) -> Result<TraitCorrelation> {
-    let resid = Masked::<DMatrix<f64>>::from_nan(resid)?.center_columns()?;
+pub fn trait_correlation(resid: &DMatrix<f64>, num_regressed: usize) -> TraitCorrelation {
+    let resid = Masked::from_nan(resid).center_columns();
     // over the samples two traits share: their products, the count, and the
     // first's sum of squares
-    let (cross, count) = resid.tr_mul(&resid)?;
-    let square = resid.sq_tr_mul_mask(&resid.mask)?;
+    let (cross, count) = resid.tr_mul(&resid);
+    let square = resid.sq_tr_mul_mask(&resid.mask);
     let (mut sum, mut weight) = (0.0, 0.0);
     let mut closest: Option<(usize, usize, f64)> = None;
     for t in 0..resid.values.ncols() {
@@ -200,5 +199,5 @@ pub fn trait_correlation(resid: &DMatrix<f64>, num_regressed: usize) -> Result<T
     } else {
         0.0
     };
-    Ok(TraitCorrelation { typical, closest })
+    TraitCorrelation { typical, closest }
 }

@@ -5,7 +5,6 @@ use super::mediation::{split_discovery_replication, standardize_dvector};
 use super::{stream, MediationSim, Simulation};
 use crate::io::results::output_path;
 use crate::io::text::{open_bgzf_writer, open_buf_writer, write_id_table};
-use crate::linalg::dmatrix::subset_rows;
 use crate::linalg::rand::mix_seed;
 use crate::summary_stats::{
     ld_block::LdBlock,
@@ -400,7 +399,7 @@ pub fn write_sumstats(
         );
         let path = output_path(prefix, "collider_biased.sumstats.bed.gz");
         let mut writer = SumstatWriter::new(&snp_params(sim, &path, keep.len()), &sim.trait_names)?;
-        let ys = subset_rows(&y, keep.iter().copied())?;
+        let ys = y.select_rows(&keep);
         write_gwas(
             &g.genotypes,
             Some(&keep),
@@ -468,7 +467,7 @@ pub fn write_sumstats(
 /// Gene ids, by gene index.
 fn gene_ids(m: &MediationSim) -> Vec<Box<str>> {
     (m.genes.genes.iter())
-        .map(|gene| gene.gene_id.to_string().into())
+        .map(|gene| gene.gene_id.clone().unwrap_or_else(|| ".".into()))
         .collect()
 }
 

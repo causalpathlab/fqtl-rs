@@ -1,4 +1,4 @@
-//! Chromosome names and strand.
+//! Chromosome names and transcription start sites.
 
 /// A chromosome's name in fqtl's one form, whatever the convention it came
 /// in: no `chr` prefix (any case), and PLINK's human numeric codes and other
@@ -27,38 +27,13 @@ pub fn chr_eq(a: &str, b: &str) -> bool {
     canonical_chr(a) == canonical_chr(b)
 }
 
-/// Strand of a gene or feature: `+` (forward) or `-` (backward).
-#[derive(Hash, PartialEq, Eq, PartialOrd, Ord, Clone, Debug, Copy, Default)]
-pub enum Strand {
-    #[default]
-    Forward,
-    Backward,
-}
-
-impl Strand {
-    /// Transcription start site of a feature spanning `start..=end`: its
-    /// start on the forward strand, its end on the backward strand.
-    pub fn tss(self, start: u64, end: u64) -> u64 {
-        match self {
-            Strand::Forward => start,
-            Strand::Backward => end,
-        }
-    }
-}
-
-impl std::fmt::Display for Strand {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let x: Box<str> = (*self).into();
-        write!(f, "{}", x)
-    }
-}
-
-impl From<Strand> for Box<str> {
-    fn from(strand: Strand) -> Self {
-        match strand {
-            Strand::Forward => Box::from("+"),
-            Strand::Backward => Box::from("-"),
-        }
+/// Transcription start site of a gene spanning `start..=end`: its end on the
+/// `-` strand, else (`+`, or `.` for unknown) its start.
+pub fn tss(strand: &str, start: u64, end: u64) -> u64 {
+    if strand == "-" {
+        end
+    } else {
+        start
     }
 }
 
@@ -67,9 +42,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_tss_is_the_start_on_the_forward_strand_and_the_end_on_the_backward() {
-        assert_eq!(Strand::Forward.tss(100, 200), 100);
-        assert_eq!(Strand::Backward.tss(100, 200), 200);
+    fn the_tss_is_the_start_but_on_the_backward_strand_the_end() {
+        let got = ["+", ".", "-"].map(|strand| tss(strand, 100, 200));
+        assert_eq!(got, [100, 100, 200]);
     }
 
     #[test]

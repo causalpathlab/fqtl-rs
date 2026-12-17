@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use log::{info, warn};
 use nalgebra::DMatrix;
 use rustc_hash::FxHashMap as HashMap;
@@ -8,12 +8,11 @@ use crate::io::text::open_buf_reader;
 
 use crate::genomics::alleles::{alleles_match, AlleleMatch};
 use crate::genomics::coordinates::canonical_chr;
+use crate::summary_stats::writer::SUMSTAT_HEADER;
 
 /// Column indices parsed from a sumstat header.
 struct SumstatColumns {
     chr: usize,
-    /// "start" column (0-based BED coordinate).
-    _start: Option<usize>,
     /// "end" column (1-based position).
     end: usize,
     snp_id: Option<usize>,
@@ -26,36 +25,6 @@ struct SumstatColumns {
     n: Option<usize>,
     z: usize,
 }
-
-/// Default fixed-column layout (matches our writer output):
-/// chr(0) start(1) end(2) snp_id(3) a1(4) a2(5) trait_idx(6) n(7) beta(8) se(9) z(10) pvalue(11)
-const DEFAULT_COLS: SumstatColumns = SumstatColumns {
-    chr: 0,
-    _start: Some(1),
-    end: 2,
-    snp_id: Some(3),
-    a1: Some(4),
-    a2: Some(5),
-    trait_idx: Some(6),
-    trait_named: false,
-    n: Some(7),
-    z: 10,
-};
-
-/// Old fixed-column layout (no allele columns):
-/// chr(0) start(1) end(2) snp_id(3) trait_idx(4) n(5) beta(6) se(7) z(8) pvalue(9)
-const LEGACY_COLS: SumstatColumns = SumstatColumns {
-    chr: 0,
-    _start: Some(1),
-    end: 2,
-    snp_id: Some(3),
-    a1: None,
-    a2: None,
-    trait_idx: Some(4),
-    trait_named: false,
-    n: Some(5),
-    z: 8,
-};
 
 /// The columns a header line (starting with '#') names; an error if it lacks
 /// one that is needed, rather than a guess. `None` for a comment: a line of
@@ -89,7 +58,6 @@ fn parse_header(line: &str) -> Result<Option<SumstatColumns>> {
 
     Ok(Some(SumstatColumns {
         chr,
-        _start: find(&["start"]),
         end,
         snp_id: find(&["snp_id", "snp", "rsid", "id", "variant_id"]),
         a1: find(&["a1", "ea", "effect_allele", "alt"]),
@@ -101,17 +69,15 @@ fn parse_header(line: &str) -> Result<Option<SumstatColumns>> {
     }))
 }
 
-/// The layout of a file without a header, by its number of columns: only
-/// fqtl's own two are known.
+/// The layout of a file without a header, whose rows have `num_fields`
+/// columns: only fqtl's own is known.
 fn headerless_columns(num_fields: usize) -> Result<SumstatColumns> {
-    match num_fields {
-        12 => Ok(DEFAULT_COLS),
-        10 => Ok(LEGACY_COLS),
-        n => anyhow::bail!(
-            "no header, and {n} columns, so which holds the z-scores is unknown: start the file \
-             with a header line such as '#chr\tpos\tsnp_id\ta1\ta2\tn\tz'"
-        ),
-    }
+    ensure!(
+        num_fields == SUMSTAT_HEADER.split('\t').count(),
+        "no header, and {num_fields} columns, so which holds the z-scores is unknown: start \
+         the file with a header line such as '#chr\tpos\tsnp_id\ta1\ta2\tn\tz'"
+    );
+    parse_header(SUMSTAT_HEADER)?.context("fqtl's own header names no z-scores")
 }
 
 /// Z-scores read from a summary statistics file.
@@ -429,9 +395,32 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// fqtl's own file, cut to a region without its header line: its trait
+    /// column holds names, numbers among them.
     #[test]
-    fn test_read_sumstat_zscores_legacy_format() {
-        // Old format without allele columns
+    fn a_file_of_fqtls_own_columns_needs_no_header() {
+        let rows = [
+            "chr1\t99\t100\trs1\tA\tC\t7157\t100\t0.1\t0.05\t2.0\t0.05",
+            "chr1\t99\t100\trs1\tA\tC\t672\t100\t0.2\t0.05\t4.0\t0.001",
+        ];
+        let read = |lines: &[&str]| {
+            let path = write_bgzf(lines);
+            let ss = read_sumstat_zscores_with_n(&path, &["rs1".into()], &[], &[], &[], &[]);
+            std::fs::remove_file(&path).unwrap();
+            ss
+        };
+        let with_header = read(&[SUMSTAT_HEADER, rows[0], rows[1]]).unwrap();
+        let without = read(&rows).unwrap();
+        assert_eq!(without.trait_names, ["7157".into(), "672".into()]);
+        assert_eq!(without.trait_names, with_header.trait_names);
+        assert_eq!(without.zscores, with_header.zscores);
+        // any other number of columns needs one
+        let err = read(&["chr1\t99\t100\trs1\t0\t100\t0.1\t0.05\t2.0\t0.05"]).err();
+        assert!(format!("{:#}", err.unwrap()).contains("no header"));
+    }
+
+    #[test]
+    fn a_file_without_allele_columns_is_read_as_it_is() {
         let path = write_bgzf(&[
             "#chr\tstart\tend\tsnp_id\ttrait_idx\tn\tbeta\tse\tz\tpvalue",
             "chr1\t99\t100\trs1\t0\t100\t0.1\t0.05\t2.0\t0.05",

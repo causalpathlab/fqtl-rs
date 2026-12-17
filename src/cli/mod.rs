@@ -12,3 +12,4 @@ pub mod ld_svd;
 pub mod merge;
 pub mod pca;
 pub mod sim;
+pub mod switch;

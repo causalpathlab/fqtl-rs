@@ -131,7 +131,7 @@ fn stronger_cut_dominates() {
 #[test]
 fn nothing_available_is_null() {
     let a = aggregate(&[None, None], 0.04);
-    assert_eq!(a.z, 0.0);
+    assert!(a.z.is_nan());
 }
 /// A strong cut on many degrees of freedom keeps its strength next to a
 /// null cut on few: each cut is referred to its own `t`, and the two are

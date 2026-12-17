@@ -8,7 +8,8 @@
 
 use crate::genomics::coordinates::canonical_chr;
 use crate::io::genotype::GenotypeMatrix;
-use crate::linalg::traits::{MatOps, RandomizedAlgs};
+use crate::linalg::dmatrix::scale_columns;
+use crate::linalg::rsvd::rsvd;
 use anyhow::{ensure, Context, Result};
 use log::info;
 use nalgebra::DMatrix;
@@ -38,7 +39,7 @@ pub fn compute_pcs(z: &DMatrix<f64>, k: usize) -> Result<PcScores> {
         total.is_finite() && total > 0.0,
         "PCs of a matrix with a missing or infinite value, or no variation"
     );
-    let (u, d, _) = z.rsvd(k)?;
+    let (u, d, _) = rsvd(z, k)?;
     let mut scores = u.columns(0, k).into_owned();
     for (mut c, s) in scores.column_iter_mut().zip(d.iter()) {
         c *= *s;
@@ -48,12 +49,6 @@ pub fn compute_pcs(z: &DMatrix<f64>, k: usize) -> Result<PcScores> {
         scores,
         variance_explained,
     })
-}
-
-/// Top `k` principal-component scores (n × k, `U D`) of the standardized
-/// dosage matrix `g` (n × m), by randomized SVD.
-pub fn compute_genotype_pcs(g: &DMatrix<f64>, k: usize) -> Result<DMatrix<f64>> {
-    Ok(compute_pcs(&g.scale_columns(), k)?.scores)
 }
 
 /// Top `k` PCs of the genome-wide genotypes `gw`, for the individuals of
@@ -107,7 +102,7 @@ pub fn compute_ancestry_pcs(
     let g = DMatrix::from_fn(rows.len(), cols.len(), |r, c| {
         gw.genotypes[(rows[r], cols[c])] as f64
     });
-    let pcs = compute_genotype_pcs(&g, k)?;
+    let pcs = compute_pcs(&scale_columns(&g), k)?.scores;
     info!("ancestry PCs: {k} PCs from {} variants", cols.len());
     Ok(pcs)
 }
@@ -159,11 +154,8 @@ mod tests {
             42,
         )
         .unwrap();
-        let pcs = compute_genotype_pcs(
-            &sim.background.as_ref().unwrap().genotypes.map(f64::from),
-            2,
-        )
-        .unwrap();
+        let g = sim.background.as_ref().unwrap().genotypes.map(f64::from);
+        let pcs = compute_pcs(&scale_columns(&g), 2).unwrap().scores;
         // regress each ancestry column on the 2 PCs: high R^2
         let x = {
             let mut x = DMatrix::from_element(pcs.nrows(), 3, 1.0);

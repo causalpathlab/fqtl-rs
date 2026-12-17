@@ -909,7 +909,6 @@ dependencies = [
  "log",
  "memmap2",
  "nalgebra 0.34.2",
- "nalgebra-sparse",
  "noodles-bgzf",
  "num-traits",
  "parquet",
@@ -1737,16 +1736,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "nalgebra-sparse"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df054d7815152d4e66955fc59a1f97f4036e5103134a381b6b54ec55babfa6b7"
-dependencies = [
- "nalgebra 0.34.2",
- "num-traits",
 ]
 
 [[package]]

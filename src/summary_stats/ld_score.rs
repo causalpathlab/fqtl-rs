@@ -71,7 +71,7 @@ pub fn compute_block_ld_scores(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linalg::traits::SampleOps;
+    use crate::linalg::dmatrix::rnorm_seeded;
 
     #[test]
     fn test_ld_scores_identity() {
@@ -79,7 +79,7 @@ mod tests {
         // (only r^2_{jj} = 1 contributes)
         let n = 5000;
         let m = 20;
-        let x = DMatrix::<f32>::rnorm(n, m);
+        let x = rnorm_seeded::<f32>(n, m, 1);
 
         let scores = compute_block_ld_scores(&x, 0);
         assert_eq!(scores.len(), m);
@@ -101,8 +101,8 @@ mod tests {
         // Create correlated SNPs (should have higher LD scores)
         let n = 1000;
         let m = 10;
-        let base = DMatrix::<f32>::rnorm(n, 1);
-        let noise = DMatrix::<f32>::rnorm(n, m);
+        let base = rnorm_seeded::<f32>(n, 1, 2);
+        let noise = rnorm_seeded::<f32>(n, m, 3);
 
         // All SNPs are correlated with the base
         let mut x = noise * 0.3;
@@ -127,7 +127,7 @@ mod tests {
     fn test_ld_scores_offset() {
         let n = 100;
         let m = 5;
-        let x = DMatrix::<f32>::rnorm(n, m);
+        let x = rnorm_seeded::<f32>(n, m, 4);
 
         let scores = compute_block_ld_scores(&x, 500);
 

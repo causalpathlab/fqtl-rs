@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use candle_core::{Device, Tensor};
-use fqtl_rs::linalg::traits::{ConvertMatOps, MatOps};
+use fqtl_rs::linalg::dmatrix::{scale_columns_inplace, to_tensor};
 use fqtl_rs::susie::ibss::{fit_susie_ibss, IbssParams};
 use fqtl_rs::susie::rss::{IbssRss, RssBlockFitter, RssParams};
 use nalgebra::DMatrix;
@@ -32,7 +32,7 @@ fn generate_x_with_ld(n: usize, p: usize, block_size: usize, rng: &mut StdRng) -
             j = end;
         }
     }
-    x.scale_columns_inplace();
+    scale_columns_inplace(&mut x);
     x
 }
 
@@ -137,7 +137,7 @@ fn sweep(method: &str, mut fit: impl FnMut(usize) -> Result<Vec<f32>>) -> Result
 #[test]
 fn test_ibss_fp_vs_num_components() -> Result<()> {
     let (x, y) = simulate();
-    let x_t = x.to_tensor(&Device::Cpu)?;
+    let x_t = to_tensor(&x, &Device::Cpu)?;
     let y_t = Tensor::from_slice(y.as_slice(), N, &Device::Cpu)?;
     sweep("IBSS SuSiE", |l| {
         let params = IbssParams {

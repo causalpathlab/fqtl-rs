@@ -23,7 +23,7 @@ pub use logistic::LogitParams;
 pub use multi_trait::{
     fit_mt_natto, joint_test_inflation, CopyEffects, EffectShape, MtNattoParams, MtNattoResult,
 };
-pub use pcs::{compute_ancestry_pcs, compute_genotype_pcs, compute_pcs, PcScores};
+pub use pcs::{compute_ancestry_pcs, compute_pcs, PcScores};
 pub use rounds::{
     bonferroni_cutoff, unusable_outcomes, Estimator, NattoParams, NattoTraits, PipModel, RoundStats,
 };

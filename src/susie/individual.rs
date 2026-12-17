@@ -10,7 +10,7 @@
 //! SuSiE on all the traits together ([`fit_block_mt_susie`]).
 
 use crate::finemap::result::{BlockFitResult, ElboMean};
-use crate::linalg::traits::ConvertMatOps;
+use crate::linalg::dmatrix::to_tensor;
 use crate::stats::multi_trait::{trait_correlation, TraitCorrelation};
 use crate::stats::{mean_sd_sample, mixture_mean_se};
 use crate::summary_stats::marginal_ols::{compute_block_sumstats, compute_yty_diagonal};
@@ -197,7 +197,7 @@ fn fit_group(
     let g = prepare(x, y, w, group)?;
     ensure!(!g.kept.is_empty(), "no variant has variance left");
     let x32 = g.x.map(|v| v as f32);
-    let fits = fit_susie_ibss_traits(&g.x.to_tensor(&Device::Cpu)?, &g.y, params)?;
+    let fits = fit_susie_ibss_traits(&to_tensor(&g.x, &Device::Cpu)?, &g.y, params)?;
     let (mut fit, num_fitted) = ibss_block_result(fits, &x32, &group.cols);
     // per allele, as susieR's coef and susie_get_posterior_sd
     for (r, &sd) in g.csd.iter().enumerate() {
@@ -370,7 +370,8 @@ pub fn estimate_trait_correlation(y: &DMatrix<f64>, w: &DMatrix<f64>) -> Result<
         w.nrows() == y.nrows(),
         "y and the covariates differ in rows"
     );
-    trait_correlation(&CovariateProjection::new(y, w).residuals(y), w.ncols())
+    let resid = CovariateProjection::new(y, w).residuals(y);
+    Ok(trait_correlation(&resid, w.ncols()))
 }
 
 #[cfg(test)]

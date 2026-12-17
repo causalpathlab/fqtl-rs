@@ -50,6 +50,7 @@ pub fn report_top_hits(
 /// Result rows: one per variant and fitted trait of each block, labelled by
 /// trait name, by position and then trait within each block (`results` are
 /// in block order), so a block's row group bounds its positions.
+/// [`crate::finemap::switching`] reads the rows by that order.
 fn variant_rows(
     results: &[(usize, BlockTraitFit)],
     blocks: &[LdBlock],

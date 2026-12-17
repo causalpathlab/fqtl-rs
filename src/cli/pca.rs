@@ -10,8 +10,8 @@ use fqtl_rs::genomics::coordinates::canonical_chr;
 use fqtl_rs::io::genotype::GenotypeReader;
 use fqtl_rs::io::plink::BedReader;
 use fqtl_rs::io::results::output_path;
+use fqtl_rs::linalg::dmatrix::scale_columns_inplace;
 use fqtl_rs::linalg::masked::center_scale_observed;
-use fqtl_rs::linalg::traits::MatOps;
 use fqtl_rs::natto::compute_pcs;
 use log::{info, warn};
 use nalgebra::DMatrix;
@@ -175,7 +175,7 @@ pub fn run(args: &PcaArgs) -> Result<serde_json::Value> {
 fn ancestry(prefix: &str, loco: bool) -> Result<Source> {
     let geno = BedReader::new(prefix)?.read(None, None)?;
     let mut z = geno.genotypes.map(f64::from);
-    z.scale_columns_inplace();
+    scale_columns_inplace(&mut z);
     Ok(Source {
         ids: geno.individual_ids,
         z,

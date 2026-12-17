@@ -86,10 +86,16 @@ fn with_evidence(fit: &Fit, round: &Round, change: impl Fn(&mut Evidence)) -> Ro
     round
 }
 
+/// The values to compare exactly, NaN with NaN.
+fn bits(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|v| v.to_bits()).collect()
+}
+
 /// Equal up to the order their terms were summed in; an unusable variant's
-/// infinite se equals itself.
+/// infinite se and NaN z equal themselves.
 fn same(a: &[f64], b: &[f64]) -> bool {
-    a.iter().zip(b).all(|(a, b)| a == b || (a - b).abs() < 1e-9)
+    let same = |a: f64, b: f64| a == b || (a - b).abs() < 1e-9 || a.is_nan() && b.is_nan();
+    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| same(a, b))
 }
 
 /// Each trait's part of a round is that of the trait by itself: in the first
@@ -117,12 +123,11 @@ fn a_traits_round_is_its_own() {
         }
         z.push(round.stats[0].z.clone());
     }
-    // variant 2 only tags variant 0: the first effect takes its signal away;
-    // the second keeps the first's adjustment, and takes variant 7's
-    assert!(
-        z[0][2].abs() > 4.0 && z[1][2].abs() < 2.5 && z[2][2].abs() < 2.5,
-        "{z:?}"
-    );
+    // variant 2 only tags variant 0, too closely to be tested given it; the
+    // second effect keeps that adjustment, and adds variant 7's
+    assert!(z[0][2].abs() > 4.0 && z[0][7].abs() > 3.0, "{z:?}");
+    assert!(z[1][2].is_nan() && z[1][7].abs() > 3.0, "{z:?}");
+    assert!(z[2][2].is_nan() && z[2][7].is_nan(), "{z:?}");
     // and the first round is the one fitted for every trait at once
     let first = first(&fit);
     let again = fit.round(&[]);
@@ -211,7 +216,7 @@ fn an_effects_modes_are_those_of_its_bayes_factor() {
         let o = Owned::new(&traits, &g);
         let fit = o.fit(&params);
         let round = Rc::new(fit.round(&[7]));
-        assert!(round.stats[1].z.iter().all(|z| *z == 0.0), "not tested");
+        assert!(round.stats[1].z.iter().all(|z| z.is_nan()), "not tested");
         // selected given variant 7, reported beside variant 5
         let effects = [effect(&round, 0), effect(&round, 5)];
         let modes = fit.shape(&effects, 0).modes;
@@ -277,7 +282,7 @@ fn an_effect_adds_its_top_variants_genotype() {
     // every variant is then adjusted for that genotype: its own copies at once
     let given = fit.given(std::iter::once(&e));
     let same_round = fit.round(&[e.cs[0]]);
-    assert_eq!(given.stats[0].z, same_round.stats[0].z);
+    assert_eq!(bits(&given.stats[0].z), bits(&same_round.stats[0].z));
     assert!(given.p_value[..2].iter().all(|p| p.is_nan()));
 }
 

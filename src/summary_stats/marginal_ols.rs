@@ -139,7 +139,7 @@ pub fn compute_yty_diagonal(phenotypes: &DMatrix<f32>) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linalg::traits::SampleOps;
+    use crate::linalg::dmatrix::rnorm_seeded;
 
     #[test]
     fn two_individuals_leave_no_degree_of_freedom() {
@@ -162,8 +162,8 @@ mod tests {
         let m = 50;
         let t = 3;
 
-        let x = DMatrix::<f32>::rnorm(n, m);
-        let y = DMatrix::<f32>::rnorm(n, t);
+        let x = rnorm_seeded::<f32>(n, m, 1);
+        let y = rnorm_seeded::<f32>(n, t, 2);
         let yty = compute_yty_diagonal(&y);
 
         let records = compute_block_sumstats(x.as_view(), &y, &yty, 0);
@@ -192,9 +192,9 @@ mod tests {
         let n = 500;
         let m = 10;
 
-        let x = DMatrix::<f32>::rnorm(n, m);
+        let x = rnorm_seeded::<f32>(n, m, 3);
         // Y = X[:,0] * 2.0 + noise (strong signal on first SNP)
-        let mut y = DMatrix::<f32>::rnorm(n, 1);
+        let mut y = rnorm_seeded::<f32>(n, 1, 4);
         for i in 0..n {
             y[(i, 0)] += 2.0 * x[(i, 0)];
         }

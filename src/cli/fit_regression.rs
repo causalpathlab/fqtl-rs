@@ -1,7 +1,7 @@
 use anyhow::Result;
-use candle_core::{DType, Device, Tensor};
+use candle_core::{Device, Tensor};
 use clap::{Args, ValueEnum};
-use fqtl_rs::io::tensor::IoOps;
+use fqtl_rs::io::tensor::{read_delimited, read_parquet};
 use log::info;
 use serde::Serialize;
 
@@ -25,27 +25,12 @@ fn load_tensor(path: &Path, device: &Device, with_row_names: bool) -> Result<Loa
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Invalid path"))?;
     let (tensor, col_names) = match TableFormat::from_path(path_str) {
-        TableFormat::Csv => (Tensor::from_csv(path_str, None)?, None),
+        TableFormat::Csv => (read_delimited(path_str, ',')?, None),
         TableFormat::Parquet => {
-            let mat_with_names = if with_row_names {
-                Tensor::from_parquet(path_str)?
-            } else {
-                Tensor::from_parquet_no_row_names(path_str)?
-            };
-            let cols = if mat_with_names.cols.is_empty() {
-                None
-            } else {
-                Some(mat_with_names.cols)
-            };
-            (mat_with_names.mat, cols)
+            let (tensor, names) = read_parquet(path_str, with_row_names)?;
+            (tensor, Some(names))
         }
-        TableFormat::Text => (Tensor::from_tsv(path_str, None)?, None),
-    };
-    // Convert to f32 on CPU before moving to device (Metal doesn't support f64->f32 conversion)
-    let tensor = if tensor.dtype() != DType::F32 {
-        tensor.to_dtype(DType::F32)?
-    } else {
-        tensor
+        TableFormat::Text => (read_delimited(path_str, '\t')?, None),
     };
     let tensor = tensor.to_device(device)?;
     Ok(LoadedTensor { tensor, col_names })

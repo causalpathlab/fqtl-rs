@@ -10,7 +10,7 @@
 use crate::finemap::blocks::fit_blocks;
 use crate::finemap::output::{report_top_hits, write_fine_mapping};
 use crate::finemap::result::{observed_results, BlockFitResult, ElboMean};
-use crate::linalg::traits::ConvertMatOps;
+use crate::linalg::dmatrix::to_tensor;
 use crate::summary_stats::input::SumstatInput;
 use crate::summary_stats::ld_block::block_genotypes;
 use crate::summary_stats::rss::{fittable_groups, LdscFit, ObservedGroup, RssEigenBasis, RssSvd};
@@ -48,7 +48,7 @@ impl RssBlockFitter for IbssRss {
             self.params.num_components,
             |x_obs, svd, y, group, prior_var| {
                 params.prior_variance = prior_var.into();
-                let design = svd.x_design().to_tensor(&Device::Cpu)?;
+                let design = to_tensor(svd.x_design(), &Device::Cpu)?;
                 let fits = fit_susie_ibss_traits(&design, &y.map(f64::from), &params)?;
                 Ok(ibss_block_result(fits, x_obs, &group.cols))
             },
@@ -91,7 +91,7 @@ where
     let mut out = BlockFitResult::zeros(p, t, 0.0);
     let mut elbo = ElboMean::default();
     for group in fittable_groups(z_block) {
-        let (x_obs, z_obs) = group.subset(x_block, z_block)?;
+        let (x_obs, z_obs) = group.subset(x_block, z_block);
         // the cached basis is of every variant: only the full group's
         let cached = basis.take_if(|_| group.rows.len() == p);
         let svd = RssSvd::from_basis_or_genotypes(cached, &x_obs, rss.max_rank, rss.lambda)?;
@@ -314,10 +314,7 @@ impl SumstatInput {
 mod tests {
     use super::*;
     use crate::io::genotype::test_genotypes;
-    use crate::linalg::dmatrix::{
-        concatenate_horizontal, concatenate_vertical, subset_columns, subset_rows,
-    };
-    use crate::linalg::traits::MatOps;
+    use crate::linalg::dmatrix::{scale_columns, scale_columns_inplace};
     use crate::summary_stats::ld_block::test_block;
     use rand::prelude::*;
     use rand_distr::StandardNormal;
@@ -332,7 +329,7 @@ mod tests {
             0.3 * x[(i, 7)] + rng.sample::<f32, _>(StandardNormal)
         });
         let mut xs = x.clone();
-        xs.scale_columns_inplace();
+        scale_columns_inplace(&mut xs);
         let z = xs.transpose() * &y / (n as f32).sqrt();
         (xs, z)
     }
@@ -402,8 +399,8 @@ mod tests {
         }
         let both = fitter().fit_block(&x, &z, None, &rss(300), 0).unwrap();
         let obs: Vec<usize> = (0..15).filter(|j| !missing.contains(j)).collect();
-        let x_obs = subset_columns(&x, obs.iter().copied()).unwrap();
-        let z_obs = subset_rows(&z.columns(1, 1).into_owned(), obs.iter().copied()).unwrap();
+        let x_obs = x.select_columns(&obs);
+        let z_obs = z.columns(1, 1).select_rows(&obs);
         let alone = fitter()
             .fit_block(&x_obs, &z_obs, None, &rss(300), 0)
             .unwrap();
@@ -438,7 +435,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(seed);
         let u = DMatrix::<f32>::from_fn(n, m + 1, |_, _| rng.sample(rand_distr::StandardNormal));
         let g = DMatrix::from_fn(n, m, |i, j| u[(i, j)] + 0.7 * u[(i, j + 1)]);
-        let x = g.scale_columns();
+        let x = scale_columns(&g);
         let y = DMatrix::<f32>::from_fn(n, t, |i, _| {
             causal.map_or(0.0, |c| 0.3 * x[(i, c)])
                 + rng.sample::<f32, _>(rand_distr::StandardNormal)
@@ -450,8 +447,8 @@ mod tests {
     /// One input holding the given (genotypes, z-scores) blocks side by side.
     fn input_of(blocks: &[&(DMatrix<f32>, DMatrix<f32>)]) -> SumstatInput {
         let n = blocks[0].0.nrows();
-        let g: Vec<_> = blocks.iter().map(|b| b.0.clone()).collect();
-        let z: Vec<_> = blocks.iter().map(|b| b.1.clone()).collect();
+        let g: Vec<_> = blocks.iter().flat_map(|b| b.0.column_iter()).collect();
+        let z: Vec<_> = blocks.iter().flat_map(|b| b.1.row_iter()).collect();
         let mut start = 0;
         let lds = blocks
             .iter()
@@ -462,8 +459,8 @@ mod tests {
             })
             .collect();
         SumstatInput {
-            geno: test_genotypes(concatenate_horizontal(&g).unwrap()),
-            zscores: concatenate_vertical(&z).unwrap(),
+            geno: test_genotypes(DMatrix::from_columns(&g)),
+            zscores: DMatrix::from_rows(&z),
             trait_names: (0..blocks[0].1.ncols())
                 .map(|t| format!("t{t}").into())
                 .collect(),
