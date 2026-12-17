@@ -44,7 +44,9 @@ they ran out); `batch_cancel` stops the run. `results {output}` reads the merged
 A typical sequence: sim (or your own data) -> impute (missing calls from LD, \
 optional) -> pca (ancestry or expression PCs, given to the fits as --covar) and ld-svd (LD \
 bases, given to fit-susie-rss as --ld-svd) -> fit-natto / fit-mtnatto / fit-susie / fit-mtsusie / fit-susie-rss -> \
-job_wait -> results. Jobs end when this server ends; batch runs do not.";
+job_wait -> results. After a single-trait and a multi-trait fit of one method on the same data, \
+`switch` takes each trait's result in each LD block from one of the two, by whether its \
+credible sets are shared with other traits. Jobs end when this server ends; batch runs do not.";
 
 /// An MCP server writing its messages to `out`.
 pub struct Server {

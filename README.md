@@ -127,6 +127,17 @@ leave-one-out PCs.
   share, left out of `--covar`, gives false credible sets. The run logs the correlation the
   covariates leave between traits (`trait_correlation` in the parameters file), and warns when
   it is above 0.2, or above 0.5 for one pair of traits; shared genetic effects raise it too
+- **`switch`**: after a single-trait and a multi-trait fit of one method (`fit-susie` and
+  `fit-mtsusie`, or `fit-natto` and `fit-mtnatto`) on the same data, each trait's result in each
+  LD block from one of the two; neither fit changes. Two traits share a causal variant when their
+  single-trait credible sets say so: one shared variant is likelier than two distinct ones
+  (coloc's H4 against H3, as a Bayes factor above 1). A trait with a shared set takes the
+  multi-trait result, and one whose sets are all its own the single-trait result. A trait with no
+  set takes the multi-trait result only if other traits in the block share. The tables are the
+  fits' own with a `fit` column (`single` or `multi`), and `{out}.shared_sets.parquet` has the log
+  Bayes factor of every two sets with a variant in common. A trait takes one result for the whole
+  block, and a variant whose name its LD block repeats (`.`, say) counts as in common with none:
+  `fqtl switch --single-trait one --multi-trait all -o switched`
 - **`fit-susie-rss`** — SuSiE from GWAS z-scores and an LD reference panel
   (`--algorithm ibss|mcmc`, IBSS as susieR's `susie_rss`). `--ld-svd FILE` reads each block's LD
   eigen basis from `ld-svd` instead of computing it

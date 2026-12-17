@@ -144,8 +144,9 @@ pub struct RoundStats {
     pub theta: Vec<f64>,
     pub se: Vec<f64>,
     /// The z that selects: the joint Wald test of the cuts, with the sign of
-    /// `theta` (0 without a cut). It is not `theta / se`, which is too wide
-    /// without an effect, as the weights favour the cut with the larger |z|.
+    /// `theta`; NaN without a cut, as the variant is then not tested. It is
+    /// not `theta / se`, which is too wide without an effect, as the weights
+    /// favour the cut with the larger |z|.
     pub z: Vec<f64>,
     /// `[cut][variant]`; NaN where the cut was dropped.
     pub theta_cut: [Vec<f64>; NUM_CUTS],
@@ -846,7 +847,13 @@ pub(super) fn round_stats(fits: &[VariantFit]) -> RoundStats {
     RoundStats {
         theta: all(&|f| f.agg.theta),
         se: all(&|f| f.agg.var.sqrt()),
-        z: all(&|f| f.agg.z),
+        z: all(&|f| {
+            if f.agg.var.is_finite() {
+                f.agg.z
+            } else {
+                f64::NAN
+            }
+        }),
         theta_cut: per_cut(&|(theta, _, _)| theta),
         se_cut: per_cut(&|(_, se, _)| se),
         z_cut: per_cut(&|(_, _, z)| z),

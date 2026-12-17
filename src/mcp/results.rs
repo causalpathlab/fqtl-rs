@@ -3,7 +3,7 @@
 
 use anyhow::{bail, Result};
 use fqtl_rs::io::parquet::ColumnData::{OptI32, Str, F32, I32, I64};
-use fqtl_rs::io::parquet::{ensure_format, for_each_row_group};
+use fqtl_rs::io::parquet::{ensure_format, row_groups};
 use fqtl_rs::io::results::{
     output_files, output_path, read_parameters, CREDIBLE_SETS_FILE, RESULTS_FILE,
 };
@@ -91,7 +91,8 @@ fn read_sets(path: &str) -> Result<(Vec<Set>, usize)> {
     // the (trait, block, cs) of the set being read
     let mut key: Option<(Box<str>, i32, i32)> = None;
     let names = ["trait", "block", "cs", "snp_id", "alpha", "cum_alpha"];
-    for_each_row_group(path, &names, |group| {
+    for group in row_groups(path, Some(&names))? {
+        let group = group?;
         let [(_, Str(traits)), (_, I32(blocks)), (_, I32(cs)), (_, Str(snps)), (_, F32(alpha)), (_, F32(cum))] =
             &group[..]
         else {
@@ -123,8 +124,7 @@ fn read_sets(path: &str) -> Result<(Vec<Set>, usize)> {
                 }
             }
         }
-        Ok(())
-    })?;
+    }
     Ok((sets, count))
 }
 
@@ -159,7 +159,8 @@ fn read_results(path: &str, sets: &[Set]) -> Result<(Vec<Value>, Vec<Value>)> {
         "posterior_mean",
         "posterior_se",
     ];
-    for_each_row_group(path, &names, |group| {
+    for group in row_groups(path, Some(&names))? {
+        let group = group?;
         let [(_, Str(chr)), (_, I64(pos)), (_, Str(traits)), (_, I32(blocks)), (_, Str(snps)), (_, F32(pips)), (_, OptI32(cs)), (_, F32(mean)), (_, F32(se))] =
             &group[..]
         else {
@@ -186,8 +187,7 @@ fn read_results(path: &str, sets: &[Set]) -> Result<(Vec<Value>, Vec<Value>)> {
                 floor = keep_top(&mut top);
             }
         }
-        Ok(())
-    })?;
+    }
     keep_top(&mut top);
     let members = (slots.into_iter())
         .map(|k| match &rows[k] {

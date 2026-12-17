@@ -388,21 +388,18 @@ impl Round {
     /// expected outcomes `mus`.
     fn new(selected: Vec<usize>, fits: &[Vec<VariantFit>], mus: Vec<ExpectedOutcome>) -> Self {
         let stats: Vec<RoundStats> = fits.iter().map(|f| round_stats(f)).collect();
-        let usable = |v: &dyn Fn(usize, usize) -> f64| {
-            DMatrix::from_fn(fits[0].len(), fits.len(), |j, t| {
+        let num_variants = fits[0].len();
+        Self {
+            selected,
+            log_bf: DMatrix::from_fn(num_variants, fits.len(), |j, t| {
                 if stats[t].selectable[j] {
-                    v(j, t)
+                    fits[t][j].agg.log_bf
                 } else {
                     f64::NAN
                 }
-            })
-        };
-        let z = usable(&|j, t| stats[t].z[j]);
-        Self {
-            selected,
-            log_bf: usable(&|j, t| fits[t][j].agg.log_bf),
-            p_value: (z.row_iter())
-                .map(|z| joint_p_value(z.iter().copied()))
+            }),
+            p_value: (0..num_variants)
+                .map(|j| joint_p_value(stats.iter().map(|s| s.z[j])))
                 .collect(),
             stats,
             mus,

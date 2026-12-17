@@ -40,12 +40,17 @@ fn hajek() -> NattoParams {
     }
 }
 
+/// The values to compare exactly, NaN with NaN.
+fn bits(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|v| v.to_bits()).collect()
+}
+
 fn assert_same(a: &NattoResult, b: &NattoResult) {
     assert_eq!(a.credible_sets, b.credible_sets);
     assert_eq!(a.pip, b.pip);
     assert_eq!(a.history.len(), b.history.len());
     for (x, y) in a.history.iter().zip(&b.history) {
-        assert_eq!(x.z, y.z);
+        assert_eq!(bits(&x.z), bits(&y.z));
         assert_eq!(x.theta, y.theta);
         assert_eq!(x.se, y.se);
     }
@@ -534,7 +539,8 @@ fn a_cut_with_a_thin_observed_arm_is_left_out() {
     for st in &res.history {
         assert!(st.theta_cut[c][0].is_nan(), "cut {c} kept");
         assert!(st.theta.iter().all(|v| v.is_finite()));
-        assert!(st.z.iter().all(|v| v.is_finite()));
+        // a z for every variant tested, and for no other
+        assert!((st.z.iter().zip(&st.selectable)).all(|(z, &tested)| z.is_finite() == tested));
     }
     assert!(res.pip.iter().all(|v| v.is_finite()));
 }

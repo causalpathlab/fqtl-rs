@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 /// The format of the tables fqtl writes, in each file's key-value metadata
 /// under [`FORMAT_KEY`]; raised when a column changes meaning or type.
-pub const FORMAT_VERSION: &str = "3";
+pub const FORMAT_VERSION: &str = "4";
 /// The key-value metadata key of [`FORMAT_VERSION`].
 pub const FORMAT_KEY: &str = "fqtl.format";
 
@@ -767,16 +767,19 @@ fn read_optional<T: parquet::data_type::DataType>(
 
 /// Read a whole table: each column's name and values, in order.
 pub fn read_table(path: &str) -> anyhow::Result<Table> {
-    let reader = open_table(path)?;
-    let columns = table_columns(&reader, path, None)?;
-    let mut table: Table = Vec::new();
-    for g in 0..reader.num_row_groups() {
-        let group = read_row_group(&reader, path, g, &columns)?;
-        if table.is_empty() {
-            table = group;
-            continue;
-        }
-        for ((_, all), (_, part)) in table.iter_mut().zip(group) {
+    let groups = row_groups(path, None)?;
+    let empty = |ty| match ty {
+        ColumnType::Str => ColumnData::Str(vec![]),
+        ColumnType::F32 => ColumnData::F32(vec![]),
+        ColumnType::I32 => ColumnData::I32(vec![]),
+        ColumnType::I64 => ColumnData::I64(vec![]),
+        ColumnType::OptI32 => ColumnData::OptI32(vec![]),
+    };
+    let mut table: Table = (groups.schema().into_iter())
+        .map(|(name, ty)| (name, empty(ty)))
+        .collect();
+    for group in groups {
+        for ((_, all), (_, part)) in table.iter_mut().zip(group?) {
             match (all, part) {
                 (ColumnData::Str(a), ColumnData::Str(p)) => a.extend(p),
                 (ColumnData::F32(a), ColumnData::F32(p)) => a.extend(p),
@@ -787,36 +790,48 @@ pub fn read_table(path: &str) -> anyhow::Result<Table> {
             }
         }
     }
-    if table.is_empty() {
-        let empty = |ty| match ty {
-            ColumnType::Str => ColumnData::Str(vec![]),
-            ColumnType::F32 => ColumnData::F32(vec![]),
-            ColumnType::I32 => ColumnData::I32(vec![]),
-            ColumnType::I64 => ColumnData::I64(vec![]),
-            ColumnType::OptI32 => ColumnData::OptI32(vec![]),
-        };
-        table = columns
-            .into_iter()
-            .map(|leaf| (leaf.name, empty(leaf.ty)))
-            .collect();
-    }
     Ok(table)
 }
 
-/// Call `f` with each row group of the table at `path` in turn: the columns
-/// named in `select`, in that order (an error, before any row is read, if
-/// the table lacks one). Only one row group is held at a time.
-pub fn for_each_row_group(
-    path: &str,
-    select: &[&str],
-    mut f: impl FnMut(Table) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+/// A table's row groups in turn, one read at a time.
+pub struct RowGroups {
+    reader: SerializedFileReader<File>,
+    path: String,
+    columns: Vec<Leaf>,
+    next: usize,
+}
+
+/// The row groups of the table at `path`: all its columns, or those named in
+/// `select`, in that order (an error if the table lacks one).
+pub fn row_groups(path: &str, select: Option<&[&str]>) -> anyhow::Result<RowGroups> {
     let reader = open_table(path)?;
-    let columns = table_columns(&reader, path, Some(select))?;
-    for g in 0..reader.num_row_groups() {
-        f(read_row_group(&reader, path, g, &columns)?)?;
+    let columns = table_columns(&reader, path, select)?;
+    Ok(RowGroups {
+        reader,
+        path: path.to_owned(),
+        columns,
+        next: 0,
+    })
+}
+
+impl RowGroups {
+    /// The columns read, by name and type.
+    pub fn schema(&self) -> Vec<(Box<str>, ColumnType)> {
+        (self.columns.iter())
+            .map(|leaf| (leaf.name.clone(), leaf.ty))
+            .collect()
     }
-    Ok(())
+}
+
+impl Iterator for RowGroups {
+    type Item = anyhow::Result<Table>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let index = self.next;
+        self.next += 1;
+        (index < self.reader.num_row_groups())
+            .then(|| read_row_group(&self.reader, &self.path, index, &self.columns))
+    }
 }
 
 /// An error unless a table's key-value metadata `kv` name this fqtl's
@@ -1069,12 +1084,11 @@ mod tests {
         rg.close().unwrap();
         fw.close().unwrap();
 
-        let mut seen = vec![];
-        for_each_row_group(&path, &["v", "k"], |g| {
-            seen = g.into_iter().map(|(_, d)| d).collect();
-            Ok(())
-        })
-        .unwrap();
+        let mut groups = row_groups(&path, Some(&["v", "k"])).unwrap();
+        let seen: Vec<ColumnData> = (groups.next().unwrap().unwrap().into_iter())
+            .map(|(_, data)| data)
+            .collect();
+        assert!(groups.next().is_none());
         assert_eq!(
             seen,
             [
@@ -1147,18 +1161,17 @@ mod tests {
 
         // a reader may take a few columns, a row group at a time
         let mut seen = Vec::new();
-        for_each_row_group(&path, &["v", "x"], |group| {
+        for group in row_groups(&path, Some(&["v", "x"])).unwrap() {
+            let group = group.unwrap();
             let names: Vec<&str> = group.iter().map(|(n, _)| n.as_ref()).collect();
             assert_eq!(names, ["v", "x"]);
             let ColumnData::Str(x) = &group[1].1 else {
                 panic!("x is a string column")
             };
             seen.push(x.join(""));
-            Ok(())
-        })
-        .unwrap();
+        }
         assert_eq!(seen, ["ab", "cd", "e"]);
-        let err = for_each_row_group(&path, &["x", "y"], |_| Ok(())).unwrap_err();
+        let err = row_groups(&path, Some(&["x", "y"])).err().unwrap();
         assert!(err.to_string().contains("no y column"), "{err}");
 
         // rows not in block order are refused, and leave no file behind

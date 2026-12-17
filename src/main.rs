@@ -13,6 +13,7 @@ use cli::ld_svd::LdSvdArgs;
 use cli::merge::MergeArgs;
 use cli::pca::PcaArgs;
 use cli::sim::SimArgs;
+use cli::switch::SwitchArgs;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -79,6 +80,8 @@ enum Commands {
     FitMtsusie(FitMtsusieArgs),
     /// SuSiE fine-mapping from GWAS summary statistics and an LD reference (IBSS or MCMC)
     FitSusieRss(FitSusieRssArgs),
+    /// After both fits of one method: each trait's single-trait or multi-trait result, by whether its credible sets are shared
+    Switch(SwitchArgs),
     /// Generic SGVB regression (Gaussian/NB/Poisson likelihoods × mean-field/SuSiE variational)
     FitRegression(FitRegressionArgs),
     /// Join the shards of a fit or ld-svd run with --shard I/N into the outputs of the whole run
@@ -110,6 +113,7 @@ impl Commands {
             Commands::FitSusie(a) => a.shard.output(&a.run.output),
             Commands::FitMtsusie(a) => a.shard.output(&a.run.output),
             Commands::FitSusieRss(a) => a.shard.output(&a.run.output),
+            Commands::Switch(a) => a.output.to_string(),
             Commands::FitRegression(a) => a.run.output.to_string(),
             Commands::Merge(a) => a.output.to_string(),
             Commands::Mcp(_) | Commands::Task(_) => return None,
@@ -131,6 +135,7 @@ impl Commands {
             | Commands::FitSusie(_)
             | Commands::FitMtsusie(_)
             | Commands::FitSusieRss(_) => results::FIT_FILES.to_vec(),
+            Commands::Switch(_) => cli::switch::files(),
             Commands::FitRegression(_) => cli::fit_regression::FILES.to_vec(),
             Commands::Merge(_) => cli::merge::files(),
             Commands::Mcp(_) | Commands::Task(_) => vec![],
@@ -149,6 +154,7 @@ impl Commands {
             Commands::FitSusie(a) => cli::fit_susie::run(a),
             Commands::FitMtsusie(a) => cli::fit_mtsusie::run(a),
             Commands::FitSusieRss(a) => cli::fit_susie_rss::run(a),
+            Commands::Switch(a) => cli::switch::run(a),
             Commands::FitRegression(a) => cli::fit_regression::run(a),
             Commands::Merge(a) => cli::merge::run(a),
             Commands::Mcp(_) => mcp::serve().map(|()| serde_json::Value::Null),

@@ -10,6 +10,11 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rand_distr::{Distribution, StandardNormal};
 
+/// The values to compare exactly, NaN with NaN.
+fn bits(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|v| v.to_bits()).collect()
+}
+
 /// Dosages (n × p) in LD (neighbours share half their alleles' draws), one
 /// confounder, and `m` traits with effects `b` (variant, trait, size).
 fn data(
@@ -91,7 +96,8 @@ fn one_trait_is_fit_natto_exactly() {
                 .chain(mt.last.iter().filter(|_| !mt.alpha.is_empty()));
             assert_eq!(rounds.clone().count(), one.history.len());
             for (a, b) in rounds.zip(&one.history) {
-                assert_eq!((&a.z, &a.theta, &a.se), (&b.z, &b.theta, &b.se));
+                assert_eq!(bits(&a.z), bits(&b.z));
+                assert_eq!((&a.theta, &a.se), (&b.theta, &b.se));
             }
         }
     }
@@ -163,7 +169,7 @@ fn each_traits_part_of_a_fit() {
             .collect();
         assert_eq!(part.history.len(), rounds.len());
         for (a, b) in part.history.iter().zip(rounds) {
-            assert_eq!(a.z, b.z);
+            assert_eq!(bits(&a.z), bits(&b.z));
         }
         for (l, e) in part.effects.iter().enumerate() {
             let acts = b.iter().any(|&(j, s, _)| (j, s) == (e.variant, t));
@@ -363,7 +369,7 @@ fn every_block_is_fitted_as_if_alone() {
         assert_eq!(got.alpha, want.alpha);
         assert_eq!(got.credible_sets, want.credible_sets);
         for (a, b) in got.last.iter().zip(&want.last) {
-            assert_eq!(a.z, b.z);
+            assert_eq!(bits(&a.z), bits(&b.z));
         }
     }
 }
