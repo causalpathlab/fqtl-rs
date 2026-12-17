@@ -1,8 +1,7 @@
 //! `fqtl switch`: each trait's single-trait or multi-trait result, against
 //! the two fits' own tables.
 
-use fqtl_rs::io::parquet::ColumnData::{Str, F32, I32};
-use fqtl_rs::io::parquet::{read_table, ColumnData, Table};
+use fqtl_rs::io::parquet::{column, f32_column, i32_column, read_table, str_column, Table};
 use fqtl_rs::io::text::read_lines;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -90,33 +89,16 @@ impl Files {
     }
 }
 
-fn column<'a>(table: &'a Table, name: &str) -> &'a ColumnData {
-    &table
-        .iter()
-        .find(|(n, _)| &**n == name)
-        .unwrap_or_else(|| panic!("no {name}"))
-        .1
-}
-
 fn text<'a>(table: &'a Table, name: &str) -> &'a [Box<str>] {
-    let Str(v) = column(table, name) else {
-        panic!("{name}")
-    };
-    v
+    str_column(table, name).unwrap()
 }
 
 fn ints<'a>(table: &'a Table, name: &str) -> &'a [i32] {
-    let I32(v) = column(table, name) else {
-        panic!("{name}")
-    };
-    v
+    i32_column(table, name).unwrap()
 }
 
 fn floats<'a>(table: &'a Table, name: &str) -> &'a [f32] {
-    let F32(v) = column(table, name) else {
-        panic!("{name}")
-    };
-    v
+    f32_column(table, name).unwrap()
 }
 
 type Key = (i32, String);
@@ -207,7 +189,7 @@ fn check(files: &Files, single: &str, multi: &str, switched: &str) -> (usize, us
             for i in 0..text(t, "trait").len() {
                 let key = (ints(t, "block")[i], text(t, "trait")[i].to_string());
                 let row: Vec<String> = (names[..names.len() - 1].iter())
-                    .map(|n| format!("{:?}", column(t, n).as_column().slice(i..i + 1)))
+                    .map(|n| format!("{:?}", column(t, n).unwrap().as_column().slice(i..i + 1)))
                     .collect();
                 if let Some(fit) = fit {
                     let want = if chosen.contains(&key) {

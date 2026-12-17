@@ -69,7 +69,8 @@ existing code in line with them; new code follows them from the start.
 - `run_key` hashes the command, version, arguments (but `output`, `shard` and
   `threads`) and the size and mtime of each input file; the shards of one run
   share it, and `merge` checks it. An argument that takes a finished run's
-  prefix goes in `RUN_PREFIX_ARGS` (`io/results.rs`), so the key follows that run.
+  prefix goes in `RUN_PREFIX_ARGS` (`io/results.rs`), so the key follows that run;
+  not `merge`'s shards, as a merged run keeps their key.
 - A fit command with `--shard I/N` writes under `{out}.shard-I-of-N`, and its
   files must merge by block: every table a fine-mapping command writes is
   parquet with a `block` column, rows in block order, one row group per block

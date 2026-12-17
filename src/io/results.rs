@@ -155,8 +155,7 @@ fn write_rows_by_block<R>(
         .collect();
     let mut writer = TableWriter::create(out_file, schema, &bloom)?;
     for group in rows.chunk_by(|a, b| block(a) == block(b)) {
-        let group = columns(group);
-        writer.write_row_group(&group.iter().map(ColumnData::as_column).collect::<Vec<_>>())?;
+        writer.write_columns(&columns(group))?;
     }
     writer.close()
 }
@@ -400,7 +399,8 @@ pub const CHROMOSOME_PLACEHOLDER: &str = "{chr}";
 /// time of each input file they name. A string argument names an input file
 /// if it is a file, or a PLINK prefix with `.bed`, `.bim` or `.fam` files,
 /// once [`CHROMOSOME_PLACEHOLDER`] is replaced by the `chromosome` argument;
-/// those that take a finished run's prefix name its parameters file. Shards of one run on the same inputs share it.
+/// those that take a finished run's prefix name its parameters file. Shards of one
+/// run on the same inputs share it.
 pub fn compute_run_key(command: &str, args: &serde_json::Value) -> String {
     let mut args = args.clone();
     if let Some(map) = args.as_object_mut() {

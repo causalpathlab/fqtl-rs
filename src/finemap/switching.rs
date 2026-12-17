@@ -21,7 +21,8 @@
 //! same single variant tested for both, no two are distinct: BF is infinite.
 
 use crate::io::parquet::{
-    ensure_format, read_table, row_groups, ColumnData, ColumnType, Table, TableWriter,
+    column, ensure_format, f32_column, i32_column, read_table, row_groups, str_column, ColumnData,
+    ColumnType, Table, TableWriter,
 };
 use crate::io::results::{credible_sets_schema, output_path, CREDIBLE_SETS_FILE, RESULTS_FILE};
 use anyhow::{bail, ensure, Context, Result};
@@ -31,6 +32,15 @@ use rustc_hash::FxHashMap as HashMap;
 /// The Bayes factors behind a switched run's choices:
 /// `{out}.shared_sets.parquet`.
 pub const SHARED_SETS_FILE: &str = "shared_sets.parquet";
+/// The columns of [`SHARED_SETS_FILE`].
+const SHARED_SETS_SCHEMA: [(&str, ColumnType); 6] = [
+    ("block", ColumnType::I32),
+    ("trait_1", ColumnType::Str),
+    ("cs_1", ColumnType::I32),
+    ("trait_2", ColumnType::Str),
+    ("cs_2", ColumnType::I32),
+    ("log_bf", ColumnType::F32),
+];
 
 /// One trait's credible set in an LD block.
 pub struct TraitSet {
@@ -198,7 +208,6 @@ pub fn switch_fits(single: &str, multi: &str, out: &str) -> Result<SwitchCounts>
     }
     let groups = row_groups(&output_path(single, RESULTS_FILE), None)?;
     let columns = groups.schema();
-    let columns: Vec<(&str, ColumnType)> = columns.iter().map(|(n, ty)| (&**n, *ty)).collect();
     // the multi-trait fit has columns of its own
     let names: Vec<&str> = columns.iter().map(|c| c.0).collect();
     let mut multi_groups = row_groups(&output_path(multi, RESULTS_FILE), Some(&names))?;
@@ -216,17 +225,9 @@ pub fn switch_fits(single: &str, multi: &str, out: &str) -> Result<SwitchCounts>
         &output_path(out, CREDIBLE_SETS_FILE),
         &credible_sets_schema(&["trait"]),
     )?;
-    let shared_columns = [
-        ("block", ColumnType::I32),
-        ("trait_1", ColumnType::Str),
-        ("cs_1", ColumnType::I32),
-        ("trait_2", ColumnType::Str),
-        ("cs_2", ColumnType::I32),
-        ("log_bf", ColumnType::F32),
-    ];
     let mut shared = TableWriter::create(
         &output_path(out, SHARED_SETS_FILE),
-        &shared_columns,
+        &SHARED_SETS_SCHEMA,
         &["trait_1", "trait_2"],
     )?;
 
@@ -263,10 +264,12 @@ pub fn switch_fits(single: &str, multi: &str, out: &str) -> Result<SwitchCounts>
         // by trait, each one's sets in the order of its fit's table
         let mut rows: Vec<(usize, Fit, usize)> = Vec::new();
         for (k, fit) in [Fit::SingleTrait, Fit::MultiTrait].into_iter().enumerate() {
-            let traits = text(&set_tables[k], "trait")?;
+            let traits = str_column(&set_tables[k], "trait")?;
             for &i in sets_here(k) {
                 let t = block.trait_idx(&traits[i])?;
-                rows.extend((fits[t] == fit).then_some((t, fit, i)));
+                if fits[t] == fit {
+                    rows.push((t, fit, i));
+                }
             }
         }
         rows.sort_by_key(|&(t, ..)| t);
@@ -274,27 +277,7 @@ pub fn switch_fits(single: &str, multi: &str, out: &str) -> Result<SwitchCounts>
         let [single, multi] = &mut set_tables;
         write(&mut credible, [single, multi], rows)?;
 
-        let side = |of: fn(&SetPair) -> usize| {
-            let sets: Vec<&TraitSet> = pairs.iter().map(|pair| &sets[of(pair)]).collect();
-            let names = sets.iter().map(|s| block.traits[s.trait_idx].into());
-            let numbers = sets.iter().map(|s| s.cs);
-            (
-                ColumnData::Str(names.collect()),
-                ColumnData::I32(numbers.collect()),
-            )
-        };
-        let ((trait_1, cs_1), (trait_2, cs_2)) = (side(|p| p.sets.0), side(|p| p.sets.1));
-        let log_bf = pairs.iter().map(|pair| pair.log_bf as f32).collect();
-        let blocks = ColumnData::I32(vec![block.number; pairs.len()]);
-        let pairs = [
-            blocks,
-            trait_1,
-            cs_1,
-            trait_2,
-            cs_2,
-            ColumnData::F32(log_bf),
-        ];
-        shared.write_row_group(&pairs.each_ref().map(ColumnData::as_column))?;
+        shared.write_columns(&shared_sets_columns(&block, &sets, &pairs))?;
 
         // last: it takes the rows out of the tables that `block` reads
         let rows = block.trait_of_row.iter().enumerate();
@@ -336,12 +319,9 @@ struct Block<'a> {
 
 impl<'a> Block<'a> {
     fn new(group: &'a Table) -> Result<Self> {
-        let ColumnData::I32(blocks) = column(group, "block")? else {
-            bail!("the block column is not an integer's");
-        };
         let mut traits: Vec<&str> = Vec::new();
         let mut trait_index: HashMap<&str, usize> = HashMap::default();
-        let trait_of_row: Vec<usize> = (text(group, "trait")?.iter())
+        let trait_of_row: Vec<usize> = (str_column(group, "trait")?.iter())
             .map(|name| {
                 *trait_index.entry(name).or_insert_with(|| {
                     traits.push(name);
@@ -349,11 +329,9 @@ impl<'a> Block<'a> {
                 })
             })
             .collect();
-        let ColumnData::F32(z) = column(group, "z_marginal")? else {
-            bail!("the z_marginal column is not a number's");
-        };
+        let z = f32_column(group, "z_marginal")?;
         // by variant, and then by trait: as many rows for each variant
-        let names = text(group, "snp_id")?.chunks(traits.len());
+        let names = str_column(group, "snp_id")?.chunks(traits.len());
         let mut variants: HashMap<&str, Option<usize>> = HashMap::default();
         for (j, names) in names.enumerate() {
             (variants.entry(&names[0]))
@@ -367,7 +345,7 @@ impl<'a> Block<'a> {
             }
         }
         Ok(Self {
-            number: blocks[0],
+            number: i32_column(group, "block")?[0],
             tested,
             traits,
             trait_index,
@@ -383,12 +361,8 @@ impl<'a> Block<'a> {
 
     /// The credible sets in `rows` of `table`.
     fn sets(&self, table: &Table, rows: &[usize]) -> Result<Vec<TraitSet>> {
-        let (traits, names) = (text(table, "trait")?, text(table, "snp_id")?);
-        let (ColumnData::I32(cs), ColumnData::F32(alpha)) =
-            (column(table, "cs")?, column(table, "alpha")?)
-        else {
-            bail!("the cs or the alpha column is not a number's");
-        };
+        let (traits, names) = (str_column(table, "trait")?, str_column(table, "snp_id")?);
+        let (cs, alpha) = (i32_column(table, "cs")?, f32_column(table, "alpha")?);
         (rows.chunk_by(|&i, &k| (&traits[i], cs[i]) == (&traits[k], cs[k])))
             .map(|set| {
                 let members = (set.iter())
@@ -409,27 +383,10 @@ impl<'a> Block<'a> {
     }
 }
 
-fn column<'a>(table: &'a Table, name: &str) -> Result<&'a ColumnData> {
-    let found = table.iter().find(|(n, _)| &**n == name);
-    found
-        .map(|(_, c)| c)
-        .with_context(|| format!("no {name} column"))
-}
-
-fn text<'a>(table: &'a Table, name: &str) -> Result<&'a [Box<str>]> {
-    match column(table, name)? {
-        ColumnData::Str(values) => Ok(values),
-        _ => bail!("the {name} column is not text"),
-    }
-}
-
 /// The rows of each LD block of a credible-sets table, in order.
 fn rows_by_block(table: &Table) -> Result<HashMap<i32, Vec<usize>>> {
-    let ColumnData::I32(blocks) = column(table, "block")? else {
-        bail!("the block column is not an integer's");
-    };
     let mut rows: HashMap<i32, Vec<usize>> = HashMap::default();
-    for (i, &block) in blocks.iter().enumerate() {
+    for (i, &block) in i32_column(table, "block")?.iter().enumerate() {
         rows.entry(block).or_default().push(i);
     }
     Ok(rows)
@@ -468,12 +425,26 @@ fn write(writer: &mut TableWriter, tables: [&mut Table; 2], rows: Vec<(Fit, usiz
         })
         .collect::<Result<Vec<_>>>()?;
     columns.push(Str(rows.iter().map(|row| row.0.name().into()).collect()));
-    writer.write_row_group(
-        &columns
-            .iter()
-            .map(ColumnData::as_column)
-            .collect::<Vec<_>>(),
-    )
+    writer.write_columns(&columns)
+}
+
+/// The columns of [`SHARED_SETS_FILE`] for the `pairs` of a block's `sets`.
+fn shared_sets_columns(block: &Block, sets: &[TraitSet], pairs: &[SetPair]) -> [ColumnData; 6] {
+    let traits = |of: fn(&SetPair) -> usize| {
+        let name = |pair| block.traits[sets[of(pair)].trait_idx].into();
+        ColumnData::Str(pairs.iter().map(name).collect())
+    };
+    let numbers = |of: fn(&SetPair) -> usize| {
+        ColumnData::I32(pairs.iter().map(|pair| sets[of(pair)].cs).collect())
+    };
+    [
+        ColumnData::I32(vec![block.number; pairs.len()]),
+        traits(|pair| pair.sets.0),
+        numbers(|pair| pair.sets.0),
+        traits(|pair| pair.sets.1),
+        numbers(|pair| pair.sets.1),
+        ColumnData::F32(pairs.iter().map(|pair| pair.log_bf as f32).collect()),
+    ]
 }
 
 #[cfg(test)]

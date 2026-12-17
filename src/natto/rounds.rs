@@ -847,13 +847,7 @@ pub(super) fn round_stats(fits: &[VariantFit]) -> RoundStats {
     RoundStats {
         theta: all(&|f| f.agg.theta),
         se: all(&|f| f.agg.var.sqrt()),
-        z: all(&|f| {
-            if f.agg.var.is_finite() {
-                f.agg.z
-            } else {
-                f64::NAN
-            }
-        }),
+        z: all(&|f| f.agg.z),
         theta_cut: per_cut(&|(theta, _, _)| theta),
         se_cut: per_cut(&|(_, se, _)| se),
         z_cut: per_cut(&|(_, _, z)| z),

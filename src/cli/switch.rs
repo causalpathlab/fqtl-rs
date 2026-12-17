@@ -44,7 +44,8 @@ pub struct SwitchArgs {
     pub output: Box<str>,
 }
 
-/// The files it writes, as names after the output prefix.
+/// The files that must not be there, as names after the output prefix: those
+/// it writes, and any other a fit would.
 pub fn files() -> Vec<&'static str> {
     [&FIT_FILES[..], &[SHARED_SETS_FILE]].concat()
 }
@@ -111,4 +112,25 @@ fn differing_args(a: &Value, b: &Value) -> Vec<String> {
         .filter(|(key, value)| b.get(*key).is_some_and(|other| other != *value))
         .map(|(key, _)| key.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fqtl_rs::io::results::{input_files, output_path, PARAMETERS_FILE};
+
+    /// The run key follows both fits, by the names this command's flags have.
+    #[test]
+    fn both_fits_are_inputs() {
+        let args = SwitchArgs {
+            single_trait: "one".into(),
+            multi_trait: "all".into(),
+            output: "out".into(),
+        };
+        let inputs = input_files(&serde_json::to_value(args).unwrap());
+        assert_eq!(
+            inputs,
+            ["one", "all"].map(|p| output_path(p, PARAMETERS_FILE))
+        );
+    }
 }

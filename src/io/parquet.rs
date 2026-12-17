@@ -80,6 +80,37 @@ impl Column<'_> {
 /// A table's columns by name, in order, as [`read_table`] returns them.
 pub type Table = Vec<(Box<str>, ColumnData)>;
 
+/// The column `name` of `table`.
+pub fn column<'a>(table: &'a Table, name: &str) -> anyhow::Result<&'a ColumnData> {
+    (table.iter().find(|(n, _)| &**n == name))
+        .map(|(_, data)| data)
+        .with_context(|| format!("no {name} column"))
+}
+
+/// The text column `name` of `table`.
+pub fn str_column<'a>(table: &'a Table, name: &str) -> anyhow::Result<&'a [Box<str>]> {
+    match column(table, name)? {
+        ColumnData::Str(values) => Ok(values),
+        _ => anyhow::bail!("the {name} column is not text"),
+    }
+}
+
+/// The integer column `name` of `table`, without nulls.
+pub fn i32_column<'a>(table: &'a Table, name: &str) -> anyhow::Result<&'a [i32]> {
+    match column(table, name)? {
+        ColumnData::I32(values) => Ok(values),
+        _ => anyhow::bail!("the {name} column is not of integers"),
+    }
+}
+
+/// The float column `name` of `table`.
+pub fn f32_column<'a>(table: &'a Table, name: &str) -> anyhow::Result<&'a [f32]> {
+    match column(table, name)? {
+        ColumnData::F32(values) => Ok(values),
+        _ => anyhow::bail!("the {name} column is not of floats"),
+    }
+}
+
 /// An owned column of a table, as [`read_table`] returns it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColumnData {
@@ -330,6 +361,12 @@ impl TableWriter {
         }
         rg.close()?;
         Ok(())
+    }
+
+    /// [`Self::write_row_group`] of owned columns.
+    pub fn write_columns(&mut self, columns: &[ColumnData]) -> anyhow::Result<()> {
+        let columns: Vec<Column> = columns.iter().map(ColumnData::as_column).collect();
+        self.write_row_group(&columns)
     }
 
     /// Finish the file and put it in place.
@@ -776,7 +813,7 @@ pub fn read_table(path: &str) -> anyhow::Result<Table> {
         ColumnType::OptI32 => ColumnData::OptI32(vec![]),
     };
     let mut table: Table = (groups.schema().into_iter())
-        .map(|(name, ty)| (name, empty(ty)))
+        .map(|(name, ty)| (name.into(), empty(ty)))
         .collect();
     for group in groups {
         for ((_, all), (_, part)) in table.iter_mut().zip(group?) {
@@ -816,9 +853,9 @@ pub fn row_groups(path: &str, select: Option<&[&str]>) -> anyhow::Result<RowGrou
 
 impl RowGroups {
     /// The columns read, by name and type.
-    pub fn schema(&self) -> Vec<(Box<str>, ColumnType)> {
+    pub fn schema(&self) -> Vec<(&str, ColumnType)> {
         (self.columns.iter())
-            .map(|leaf| (leaf.name.clone(), leaf.ty))
+            .map(|leaf| (&*leaf.name, leaf.ty))
             .collect()
     }
 }
