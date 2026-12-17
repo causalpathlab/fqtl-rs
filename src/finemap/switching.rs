@@ -5,18 +5,20 @@
 //! when each trait has its own. So the single-trait fits' credible sets are
 //! compared first, in each LD block: do two traits' sets hold one shared causal
 //! variant, or a distinct one for each? With a and b the two effects' posterior
-//! weights, and every configuration of the block's p tested variants equally
-//! likely, the Bayes factor of the first against the second is
+//! weights, p₁ and p₂ the numbers of variants tested for each trait, p₁₂ that
+//! of the variants tested for both, and every configuration equally likely,
+//! the Bayes factor of the first against the second is
 //!
-//! BF = (1/p) Σⱼ aⱼbⱼ / ((1/(p(p−1))) Σⱼ≠ₖ aⱼbₖ) = (p − 1) S / (1 − S),
-//! S = Σⱼ aⱼbⱼ,
+//! BF = (1/p₁₂) Σⱼ aⱼbⱼ / ((1/(p₁p₂ − p₁₂)) Σⱼ≠ₖ aⱼbₖ)
+//!    = (p₁p₂ − p₁₂)/p₁₂ · S / (1 − S),  S = Σⱼ aⱼbⱼ,
 //!
-//! coloc's H4 against H3 (Giambartolomei et al., 2014). The fits write no
+//! coloc's H4 against H3 (Giambartolomei et al., 2014); with the same p
+//! variants tested for both, it is (p − 1) S / (1 − S). The fits write no
 //! weight outside the credible sets, so that weight counts as not in common:
 //! S, and with it BF, is a lower bound, whatever the sets' coverage. Rescaling
 //! the sets' weights to sum to 1 would overstate it. Two sets are taken as
-//! shared when BF > 1, so two with no variant in common never are. In a block
-//! with one tested variant no two are distinct, and BF is infinite.
+//! shared when BF > 1, so two with no variant in common never are. With the
+//! same single variant tested for both, no two are distinct: BF is infinite.
 
 use crate::io::parquet::{
     ensure_format, read_table, row_groups, ColumnData, ColumnType, Table, TableWriter,
@@ -52,19 +54,64 @@ impl TraitSet {
     }
 }
 
+/// The variants of an LD block tested for one trait, so those that could be
+/// causal for it, as bits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tested(Vec<u64>);
+
+impl Tested {
+    fn insert(&mut self, variant: usize) {
+        let word = variant / 64;
+        if self.0.len() <= word {
+            self.0.resize(word + 1, 0);
+        }
+        self.0[word] |= 1 << (variant % 64);
+    }
+
+    /// The number of variants tested for both traits.
+    fn num_common(&self, other: &Self) -> usize {
+        (self.0.iter().zip(&other.0))
+            .map(|(a, b)| (a & b).count_ones() as usize)
+            .sum()
+    }
+}
+
+impl FromIterator<usize> for Tested {
+    fn from_iter<I: IntoIterator<Item = usize>>(variants: I) -> Self {
+        let mut tested = Self::default();
+        variants.into_iter().for_each(|v| tested.insert(v));
+        tested
+    }
+}
+
 /// Two sets of different traits, as indices into the sets compared.
 pub struct SetPair {
     pub sets: (usize, usize),
     /// Natural log of the Bayes factor of one shared causal variant against
     /// two distinct ones, a lower bound; infinite if both effects are on the
-    /// same variant for certain, or the block has no second one.
+    /// same variant for certain, or no second one was tested.
     pub log_bf: f64,
 }
 
 /// The pairs of `sets` of different traits with a variant in common, in
-/// order; a pair with none in common counts as distinct. `num_tested` is the
-/// number of variants of the LD block that could be causal.
-pub fn compare_sets(sets: &[TraitSet], num_tested: usize) -> Vec<SetPair> {
+/// order; a pair with none in common counts as distinct. `tested` has each
+/// trait's tested variants; a set's members count as tested for its trait.
+pub fn compare_sets(sets: &[TraitSet], mut tested: Vec<Tested>) -> Vec<SetPair> {
+    for set in sets {
+        for &(variant, _) in &set.weights {
+            tested[set.trait_idx].insert(variant);
+        }
+    }
+    let num_tested: Vec<usize> = tested.iter().map(|t| t.num_common(t)).collect();
+    let log_bf = |t: usize, u: usize, s: f64| {
+        let shared = tested[t].num_common(&tested[u]);
+        let distinct = num_tested[t] * num_tested[u] - shared;
+        if s < 1.0 && distinct > 0 {
+            (distinct as f64 / shared as f64 * s / (1.0 - s)).ln()
+        } else {
+            f64::INFINITY
+        }
+    };
     let mut sets_of: HashMap<usize, Vec<(usize, f64)>> = HashMap::default();
     let mut pairs = Vec::new();
     for (b, set) in sets.iter().enumerate() {
@@ -81,11 +128,7 @@ pub fn compare_sets(sets: &[TraitSet], num_tested: usize) -> Vec<SetPair> {
         }
         pairs.extend(overlap.into_iter().map(|(a, s)| SetPair {
             sets: (a, b),
-            log_bf: if s < 1.0 && num_tested > 1 {
-                ((num_tested as f64 - 1.0) * s / (1.0 - s)).ln()
-            } else {
-                f64::INFINITY
-            },
+            log_bf: log_bf(sets[a].trait_idx, set.trait_idx, s),
         }));
     }
     pairs.sort_unstable_by_key(|pair| pair.sets);
@@ -212,7 +255,7 @@ pub fn switch_fits(single: &str, multi: &str, out: &str) -> Result<SwitchCounts>
                 .map_or(&[][..], Vec::as_slice)
         };
         let sets = block.sets(&set_tables[0], sets_here(0))?;
-        let pairs = compare_sets(&sets, block.num_tested);
+        let pairs = compare_sets(&sets, block.tested.clone());
         let known: usize = sets.iter().map(|set| set.weights.len()).sum();
         num_unknown += sets_here(0).len() - known;
         let fits = choose_fits(&sets, &pairs, block.traits.len());
@@ -280,8 +323,8 @@ pub fn switch_fits(single: &str, multi: &str, out: &str) -> Result<SwitchCounts>
 /// One LD block of a results table.
 struct Block<'a> {
     number: i32,
-    /// Variants with a z-score, for any trait.
-    num_tested: usize,
+    /// Each trait's variants with a z-score.
+    tested: Vec<Tested>,
     /// The traits, in the order of their first rows.
     traits: Vec<&'a str>,
     /// Each trait's index in `traits`.
@@ -317,12 +360,15 @@ impl<'a> Block<'a> {
                 .and_modify(|v| *v = None)
                 .or_insert(Some(j));
         }
-        let tested = z
-            .chunks(traits.len())
-            .filter(|z| z.iter().any(|z| !z.is_nan()));
+        let mut tested = vec![Tested::default(); traits.len()];
+        for (j, z) in z.chunks(traits.len()).enumerate() {
+            for (tested, _) in tested.iter_mut().zip(z).filter(|(_, z)| !z.is_nan()) {
+                tested.insert(j);
+            }
+        }
         Ok(Self {
             number: blocks[0],
-            num_tested: tested.count(),
+            tested,
             traits,
             trait_index,
             trait_of_row,

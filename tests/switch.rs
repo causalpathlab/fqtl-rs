@@ -144,17 +144,23 @@ fn sets(t: &Table) -> BTreeMap<Key, BTreeMap<i32, BTreeMap<String, f64>>> {
 /// (block, trait)s that take the multi-trait result.
 fn multi_trait_by_the_rule(results: &Table, credible: &Table) -> BTreeSet<Key> {
     let sets = sets(credible);
-    // those tested for any trait
-    let mut variants: BTreeMap<i32, BTreeSet<&str>> = BTreeMap::new();
+    // those tested for each trait
+    let mut variants: BTreeMap<Key, BTreeSet<&str>> = BTreeMap::new();
     let mut traits: BTreeSet<Key> = BTreeSet::new();
     for (i, &block) in ints(results, "block").iter().enumerate() {
+        let key = (block, text(results, "trait")[i].to_string());
         if !floats(results, "z_marginal")[i].is_nan() {
-            (variants.entry(block).or_default()).insert(&text(results, "snp_id")[i]);
+            (variants.entry(key.clone()).or_default()).insert(&text(results, "snp_id")[i]);
         }
-        traits.insert((block, text(results, "trait")[i].to_string()));
+        traits.insert(key);
     }
     let shares = |x: &Key, y: &Key| {
-        let p = variants[&x.0].len() as f64;
+        // the ways to have one shared causal variant, and two distinct ones
+        let ways = || {
+            let (of_x, of_y) = (&variants[x], &variants[y]);
+            let one = of_x.intersection(of_y).count();
+            (one as f64, (of_x.len() * of_y.len() - one) as f64)
+        };
         x.0 == y.0
             && x.1 != y.1
             && sets.get(x).is_some_and(|a| {
@@ -162,7 +168,8 @@ fn multi_trait_by_the_rule(results: &Table, credible: &Table) -> BTreeSet<Key> {
                     a.values().any(|a| {
                         b.values().any(|b| {
                             let s: f64 = a.iter().map(|(v, w)| w * b.get(v).unwrap_or(&0.0)).sum();
-                            (p - 1.0) * s > 1.0 - s || p == 1.0 && s > 0.0
+                            let (one, two) = ways();
+                            s > 0.0 && (two == 0.0 || two / one * s > 1.0 - s)
                         })
                     })
                 })
@@ -311,6 +318,44 @@ fn untested_variants_have_no_z_and_are_not_counted() {
         files.switch(single, multi, &out);
         check(&files, single, multi, &out);
     }
+}
+
+/// Two traits observed in few individuals are tested at fewer of a block's
+/// variants than the others.
+#[test]
+fn traits_are_compared_over_the_variants_tested_for_each() {
+    let files = Files::simulated(&SHARED);
+    let pheno = read_lines(&files.path("sim.pheno.tsv.gz")).unwrap();
+    let few = |i: usize, line: &str| {
+        let mut fields: Vec<&str> = line.split('\t').collect();
+        if i > 100 {
+            fields[1..3].fill("NA");
+        }
+        fields.join("\t") + "\n"
+    };
+    let path = files.path("few.tsv");
+    std::fs::write(
+        &path,
+        pheno
+            .iter()
+            .enumerate()
+            .map(|(i, line)| few(i, line))
+            .collect::<String>(),
+    )
+    .unwrap();
+    for command in ["fit-natto", "fit-mtnatto"] {
+        files.fit_pheno(command, &path, command, &[]);
+    }
+    let results = files.table("fit-natto.results");
+    let untested = |name: &str| {
+        let z = floats(&results, "z_marginal").iter();
+        (z.zip(text(&results, "trait")))
+            .filter(|(z, t)| z.is_nan() && &***t == name)
+            .count()
+    };
+    assert!(untested("trait1") > untested("trait3"));
+    files.switch("fit-natto", "fit-mtnatto", "switched");
+    check(&files, "fit-natto", "fit-mtnatto", "switched");
 }
 
 #[test]

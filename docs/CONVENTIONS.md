@@ -151,7 +151,8 @@ existing code in line with them; new code follows them from the start.
   that trait's own effects. `{out}.shared_sets.parquet` has `block trait_1 cs_1 trait_2 cs_2
   log_bf`: two traits' single-trait sets with a variant in common, and the natural log of the
   Bayes factor of one shared causal variant against two distinct ones, a lower bound since
-  weight outside the sets counts as not in common; infinite in a block with one tested variant.
+  weight outside the sets counts as not in common. Each trait's causal variant is one of those
+  tested for it, and with the same single variant tested for both the Bayes factor is infinite.
   Two sets with no variant in common have no row.
 - Other tables are `{out}.<what>.parquet`. The variant column is always
   `snp_id`.
